@@ -26,22 +26,14 @@ cargo clippy --all-targets -- -D warnings  # CI runs this and cargo test
 Rust ≥ 1.85 (edition 2024). The code is not rustfmt-formatted and CI does not
 check fmt, so don't reformat whole files.
 
-## Benchmark
+## Output format
 
-startle is scored in a separate repository,
-[startle-benchmarks](https://github.com/luispedro/startle-benchmarks), which
-includes this one as a git submodule. Every modelling step is meant to be
-benchmarked against Prodigal on verified starts, before and after the change,
-and each piece of model complexity has to earn its place there.
+GFF3 with `CDS` features in 1-based inclusive contig coordinates **including
+the stop codon**, and a Prodigal-style `partial=XY` attribute (X/Y: the gene
+runs off the left/right contig edge). Other tools parse this, so keep it
+stable.
 
-- **Output contract** (the benchmark relies on nothing else): GFF3, `CDS`
-  features, 1-based inclusive contig coordinates **including the stop codon**,
-  and a Prodigal-style `partial=XY` attribute (X/Y: runs off the left/right
-  contig edge).
-- Model variants are selected by CLI flags in one binary and registered in the
-  benchmark as `startle-<variant>`.
-- The benchmark keys startle's results on a hash of the binary, so any rebuild
-  invalidates them.
+Model variants are selected by CLI flags in one binary, not separate programs.
 
 ## Architecture
 
