@@ -1,10 +1,11 @@
 //! The α-only model (roadmap Phase 3), so far with coding potential and,
-//! optionally, start-codon priors ([`Features`]).
+//! optionally, start-codon priors and start context ([`Features`]).
 //!
 //! Every (start, stop) pair of an ORF is a candidate gene, scored by the
 //! [coding LLR](crate::coding) of its body plus, with
-//! [`Features::start_prior`], the [weight](crate::starts) of its start codon.
-//! Candidates scoring at most zero
+//! [`Features::start_prior`], the [weight](crate::starts) of its start codon
+//! and, with [`Features::context`], the [weight](crate::context) of the bases
+//! around its start codon. Candidates scoring at most zero
 //! are dropped. In full mode, the genes are the set of candidates with the
 //! largest total score such that no two overlap by more than
 //! [`MAX_OVERLAP`] bp (an exact weighted-interval DP; see [`decode`]). In
@@ -14,9 +15,9 @@
 //! Training is self-training (hard EM): the coding model is first trained on
 //! the long genes of the `longest` baseline, then retrained on its own
 //! predictions until the gene set stops changing or after [`MAX_ROUNDS`]
-//! rounds. The start-codon prior is flat in the first round (the seed's
-//! starts are a rule's, not real ones) and learned from the predictions
-//! after that. All contigs are pooled for training. In oracle-stop mode it is
+//! rounds. The start-codon prior and the start context are flat in the first
+//! round (the seed's starts are a rule's, not real ones) and learned from the
+//! predictions after that. All contigs are pooled for training. In oracle-stop mode it is
 //! trained on the given stops' genes instead, with their starts re-chosen each
 //! round.
 //!
@@ -33,6 +34,7 @@ use crate::code::GeneticCode;
 use crate::coding::{CodingModel, HexamerCounts};
 use crate::orfs::{self, Orf, StopSite, Strand, reverse_complement};
 use crate::starts::{self, StartCounts, StartPrior};
+use crate::context::{ContextCounts, ContextModel};
 
 /// Most training rounds (each: train, then predict).
 pub const MAX_ROUNDS: usize = 5;
@@ -46,12 +48,15 @@ pub const MIN_SEED_LEN: usize = 300;
 pub struct Features {
     /// Learned start-codon weights ([`crate::starts`]).
     pub start_prior: bool,
+    /// Learned base composition around the start ([`crate::context`]).
+    pub context: bool,
 }
 
 /// The trained parameters.
 struct Model {
     coding: CodingModel,
     start: StartPrior,
+    context: ContextModel,
 }
 
 /// A gene with its score.
@@ -172,7 +177,7 @@ fn orf_candidates(o: &Orf, seq: &[u8], model: &Model, n: usize, min_len: usize) 
     }
     for s in &o.starts {
         if o.end - s.pos >= min_len {
-            let score = scores[(s.pos - o.begin) / 3] + model.start.weight(Some(s.codon));
+            let score = scores[(s.pos - o.begin) / 3] + model.start.weight(Some(s.codon)) + model.context.weight(seq, s.pos);
             out.push(Scored { gene: gene(s.pos, Some(s.codon)), score });
         }
     }
@@ -241,14 +246,16 @@ fn background(prepared: &[Prepared]) -> HexamerCounts {
 
 /// Train on `genes` (per contig): counts their bodies as coding, on top of
 /// `bg`, and, if `learn_starts`, their start codons for the start prior
-/// (otherwise flat). Partial genes are skipped.
-fn train(bg: &HexamerCounts, prepared: &[Prepared], genes: &[Vec<Scored>], learn_starts: bool) -> Model {
+/// (otherwise flat) and, if `learn_context`, their start contexts (otherwise
+/// flat). Partial genes are skipped.
+fn train(bg: &HexamerCounts, prepared: &[Prepared], genes: &[Vec<Scored>], learn_starts: bool, learn_context: bool) -> Model {
     let mut counts = bg.clone();
     let mut starts = StartCounts::new();
+    let mut ctx = learn_context.then(ContextCounts::new);
     for (p, gs) in prepared.iter().zip(genes) {
         let n = p.seq.len();
         // ORFs by strand and end (strand coordinates), to find a gene's ORF.
-        let by_end: HashMap<(Strand, usize), &Orf> = if learn_starts {
+        let by_end: HashMap<(Strand, usize), &Orf> = if learn_starts || ctx.is_some() {
             p.orfs.iter().map(|o| ((o.strand, o.end), o)).collect()
         } else {
             HashMap::new()
@@ -261,11 +268,15 @@ fn train(bg: &HexamerCounts, prepared: &[Prepared], genes: &[Vec<Scored>], learn
             counts.add_coding(p.strand_seq(g.strand), a, b - 3);
             if let Some(o) = by_end.get(&(g.strand, b)) {
                 starts.add(o, g.start_codon, p.min_len);
+                if let Some(ctx) = &mut ctx {
+                    ctx.add(p.strand_seq(g.strand), o, g.start_codon.map(|_| a), p.min_len);
+                }
             }
         }
     }
     let start = if learn_starts { starts.prior() } else { StartPrior::flat() };
-    Model { coding: counts.model(), start }
+    let context = ctx.map_or_else(ContextModel::flat, |c| c.model());
+    Model { coding: counts.model(), start, context }
 }
 
 fn predict_contig(p: &Prepared, model: &Model) -> Vec<Scored> {
@@ -281,7 +292,8 @@ fn predict_contig(p: &Prepared, model: &Model) -> Vec<Scored> {
 
 /// Run hard EM from the seed gene sets: train, predict with `predict`, repeat
 /// until the prediction stops changing or after [`MAX_ROUNDS`] rounds. The
-/// start prior (if in `features`) is learned from the second round on.
+/// start prior and start context (if in `features`) are learned from the
+/// second round on.
 fn self_train<F>(prepared: &[Prepared], seed: Vec<Vec<Scored>>, features: Features, predict: F) -> Prediction
 where
     F: Fn(&Prepared, &Model) -> Vec<Scored>,
@@ -290,7 +302,7 @@ where
     let mut genes = seed;
     let mut rounds = Vec::new();
     for round in 0..MAX_ROUNDS {
-        let model = train(&bg, prepared, &genes, features.start_prior && round > 0);
+        let model = train(&bg, prepared, &genes, features.start_prior && round > 0, features.context && round > 0);
         let next: Vec<Vec<Scored>> = prepared.iter().map(|p| predict(p, &model)).collect();
         let stats = round_stats(prepared, &next, &genes, model.start.weights());
         let same = stats.new == 0 && stats.genes == genes.iter().map(Vec::len).sum::<usize>();
@@ -517,8 +529,9 @@ mod tests {
         assert!(coding >= truth.len() / 2, "{coding} exact starts of {}", truth.len());
         // Every planted gene starts with ATG, so a learned start prior
         // penalizes the GTG and TTG starts of the random upstream sequence.
-        let with_prior = exact(Features { start_prior: true });
-        eprintln!("exact starts: coding {coding}, with start prior {with_prior}, of {}", truth.len());
+        let with_prior = exact(Features { start_prior: true, context: false });
+        let with_context = exact(Features { start_prior: true, context: true });
+        eprintln!("exact starts: coding {coding}, with start prior {with_prior}, and context {with_context}, of {}", truth.len());
         assert!(with_prior > coding, "{with_prior} exact starts with the prior, {coding} without");
     }
 

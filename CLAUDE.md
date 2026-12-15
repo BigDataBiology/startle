@@ -8,8 +8,9 @@ startle is a Rust gene predictor for microbial genomes that aims to beat
 Prodigal, mainly at choosing translation start sites. It is early-stage: so far it
 has translation tables, ORF enumeration, two trivial baselines
 (`--model longest|atg`) and the first steps of the Phase 3 model: coding
-potential (`--model coding`) and learned start-codon priors on top of it
-(`--model coding-start`).
+potential (`--model coding`), learned start-codon priors on top of it
+(`--model coding-start`), and a learned model of the bases around the start
+on top of that (`--model coding-start-context`).
 
 `docs/roadmap.md` has the phased plan (the current phase is Phase 3: the α-only
 model, one feature at a time); `docs/design-notes.md` the modelling background (start selection
@@ -95,7 +96,14 @@ Model variants are selected by CLI flags in one binary, not separate programs.
 - `src/starts.rs`: start-codon priors, one weight per ATG/GTG/TTG: the log
   ratio of its frequency among gene starts to that among the candidate
   starts of the genes' ORFs.
-- `src/predict.rs`: the Phase 3 model (`--model coding`, `coding-start`).
+- `src/context.rs`: start context, a position-specific base model of the 30
+  bp before and the 15 bp after the start codon: per offset, the log ratio of
+  base frequencies at gene starts to those at the candidate starts of the
+  genes' ORFs, summed over the window and **centred** (the mean over the
+  training starts subtracted), so it does not inflate every candidate's score
+  and with it the number of spurious genes.
+- `src/predict.rs`: the Phase 3 model (`--model coding`, `coding-start`,
+  `coding-start-context`).
   Which features are on is a `Features` value; each feature is its own
   `--model` variant, so the ablation can show what it adds. Every (start, stop)
   candidate ≥ 90 bp with a positive score; full mode takes the best-scoring
@@ -103,8 +111,8 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   intervals shrunk by 30 bp at each end); oracle mode the best start per
   stop. Self-trained (hard EM, ≤ 5 rounds, all contigs pooled) from the
   `longest` baseline's genes ≥ 300 bp, or in oracle mode from the given
-  stops' genes; the start prior is flat in the first round and learned from
-  the predictions after that. It predicts a whole genome at once, not contig by contig.
+  stops' genes; the start prior and the start context are flat in the first
+  round and learned from the predictions after that. It predicts a whole genome at once, not contig by contig.
   `predict` and `predict_at_stops` return a `Prediction`: the genes plus one
   `Round` of statistics per EM round (start weights, genes and how many are
   new, start codons, upstream starts skipped), which `-v` prints.

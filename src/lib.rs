@@ -2,11 +2,13 @@
 //!
 //! So far: translation tables ([`code`]), ORF enumeration ([`orfs`]), the
 //! trivial baselines ([`baseline`]) and the Phase 3 model ([`predict`]) with
-//! coding potential ([`coding`]) and start-codon priors ([`starts`]).
+//! coding potential ([`coding`]), start-codon priors ([`starts`]) and the
+//! start context ([`context`]).
 
 pub mod baseline;
 pub mod code;
 pub mod coding;
+pub mod context;
 pub mod orfs;
 pub mod predict;
 pub mod starts;

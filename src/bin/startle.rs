@@ -22,6 +22,9 @@ enum Model {
     /// As `coding`, plus start-codon (ATG/GTG/TTG) weights learned per
     /// genome.
     CodingStart,
+    /// As `coding-start`, plus learned weights for the bases around the start
+    /// codon (30 bp upstream, 15 bp downstream).
+    CodingStartContext,
 }
 
 /// Predict protein-coding genes in a microbial genome.
@@ -75,8 +78,11 @@ fn main() -> Result<()> {
         stops.as_mut().map(|s| contigs.iter().map(|c| s.remove(&c.id).unwrap_or_default()).collect());
     let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
     let (genes, missing): (Vec<Vec<Gene>>, Vec<Vec<StopSite>>) = match (args.model, &given) {
-        (Model::Coding | Model::CodingStart, _) => {
-            let features = predict::Features { start_prior: matches!(args.model, Model::CodingStart) };
+        (Model::Coding | Model::CodingStart | Model::CodingStartContext, _) => {
+            let features = predict::Features {
+                start_prior: !matches!(args.model, Model::Coding),
+                context: matches!(args.model, Model::CodingStartContext),
+            };
             let (prediction, missing) = match &given {
                 None => (predict::predict(&seqs, &code, features), vec![]),
                 Some(given) => predict::predict_at_stops(&seqs, &code, given, features),
