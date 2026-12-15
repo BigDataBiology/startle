@@ -45,6 +45,16 @@ These set the floor that any real model has to beat.
 - **Exit:** baselines run on E. coli and the table-4 genome. Their numbers
   bracket the problem: how far "longest ORF" is from Prodigal.
 
+Status (2026-12-15): ORF enumeration and both baselines are done
+(`--model longest|atg`; overlaps of up to 60 bp allowed on either strand).
+A first standalone evaluation with the benchmark's evaluator, start accuracy
+on verified starts, `longest` / `atg` (Prodigal): E. coli 64% / 75% (98%),
+*M. tuberculosis* 59% / 58% (89%), *R. denitrificans* 60% / 77% (95%),
+*H. salinarum* 50% / 81% (97%), *N. pharaonis* 65% / 87% (98%). 3′
+sensitivity 51–97%, precision 37–68%. On *M. genitalium*, table 11 instead
+of 4 gives 1564 instead of 657 genes (median length 207 vs 675 bp). Not done
+yet: oracle-stop mode and circular replicons.
+
 ### Phase 3: α-only model with self-training
 
 Add features one at a time and benchmark each:

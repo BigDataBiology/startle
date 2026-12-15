@@ -5,9 +5,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 startle is a Rust gene predictor for microbial genomes that aims to beat
-Prodigal, mainly at choosing translation start sites. It is early-stage: the
-CLI still writes a GFF3 header with no features; the library has translation
-tables and ORF enumeration.
+Prodigal, mainly at choosing translation start sites. It is early-stage: so far it
+has translation tables, ORF enumeration and two trivial baselines
+(`--model longest|atg`), but no real model.
 
 `docs/roadmap.md` has the phased plan (the current phase is Phase 2: trivial
 baselines); `docs/design-notes.md` the modelling background (start selection
@@ -19,7 +19,7 @@ as a chain DP rather than the general QUBO sketched in `GOALS.md`).
 cargo build --release                      # binary: target/release/startle
 cargo test                                 # all tests
 cargo test orfs::                          # tests in one module
-cargo test --test cli writes_empty_gff3    # one integration test
+cargo test --test cli rejects_unknown_table # one integration test
 cargo clippy --all-targets -- -D warnings  # CI runs this and cargo test
 ```
 
@@ -30,15 +30,16 @@ check fmt, so don't reformat whole files.
 
 GFF3 with `CDS` features in 1-based inclusive contig coordinates **including
 the stop codon**, and a Prodigal-style `partial=XY` attribute (X/Y: the gene
-runs off the left/right contig edge). Other tools parse this, so keep it
-stable.
+runs off the left/right contig edge; gaps count as edges), plus `ID`
+(`<contig>_<n>`) and `start_type` (`ATG`/`GTG`/`TTG`, or `Edge` for 5'-partial
+genes). Other tools parse this, so keep it stable.
 
 Model variants are selected by CLI flags in one binary, not separate programs.
 
 ## Architecture
 
-- `src/bin/startle.rs`: clap CLI (`-i`, `-o`, `-g` table, `--stops` oracle-stop
-  file, unused so far). Keep it thin; logic belongs in the library.
+- `src/bin/startle.rs`: clap CLI (`-i`, `-o`, `-g` table, `--model`, `--stops`
+  oracle-stop file, unused so far). Keep it thin; logic belongs in the library.
 - `src/lib.rs`: FASTA reading (needletail; sequences upper-cased, ID = first
   header word) and GFF writing.
 - `src/code.rs`: translation tables **as data** (stop set + start set; tables
@@ -57,6 +58,11 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   - Runs of ≥ `MIN_GAP` (50) ambiguous bases act as contig edges; shorter runs
     are read through.
   - Contigs are linear: origin-spanning genes are not built.
+- `src/baseline.rs`: the Phase 2 baselines. One start per ORF by a fixed rule
+  (`longest`: most upstream start; `atg`: most upstream ATG, else most
+  upstream start; 5'-open ORFs give a partial gene from the edge), genes
+  ≥ 90 bp, then greedy overlap resolution, longest first, allowing overlaps up
+  to 60 bp on either strand (Prodigal's same-strand limit).
 - Tests: unit tests per module, including invariants checked on random
   sequences in `orfs.rs`; CLI tests in `tests/cli.rs` run the built binary.
 

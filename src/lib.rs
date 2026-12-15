@@ -1,8 +1,9 @@
 //! startle: a gene predictor for microbial genomes.
 //!
-//! So far: translation tables ([`code`]) and ORF enumeration ([`orfs`]). The
-//! CLI still writes a GFF3 file with no features.
+//! So far: translation tables ([`code`]), ORF enumeration ([`orfs`]) and the
+//! trivial baselines ([`baseline`]).
 
+pub mod baseline;
 pub mod code;
 pub mod orfs;
 
@@ -11,6 +12,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
+pub use baseline::Gene;
 pub use code::{GeneticCode, SUPPORTED_TABLES};
 
 /// One input sequence (contig, chromosome or plasmid).
@@ -48,9 +50,57 @@ pub fn write_gff_header<W: Write>(out: &mut W, contigs: &[Contig]) -> Result<()>
     Ok(())
 }
 
+/// Write the genes of one contig as GFF3 `CDS` lines: 1-based inclusive
+/// coordinates including the stop codon, IDs `<contig>_<n>` (n from 1, in the
+/// order given) and Prodigal-style `partial=XY` and `start_type` attributes
+/// (`Edge` for 5'-partial genes).
+pub fn write_gff_genes<W: Write>(out: &mut W, contig_id: &str, genes: &[Gene]) -> Result<()> {
+    for (i, g) in genes.iter().enumerate() {
+        let (pl, pr) = g.partial_left_right();
+        let start_type = g.start_codon.map_or("Edge", |c| c.as_str());
+        writeln!(
+            out,
+            "{contig_id}\tstartle\tCDS\t{}\t{}\t.\t{}\t0\tID={contig_id}_{};partial={}{};start_type={start_type}",
+            g.left + 1,
+            g.right,
+            g.strand.as_str(),
+            i + 1,
+            pl as u8,
+            pr as u8,
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::orfs::Strand;
+
+    #[test]
+    fn gff_lines() {
+        let genes = vec![
+            Gene { strand: Strand::Forward, left: 0, right: 90, partial_5p: true, partial_3p: false, start_codon: None },
+            Gene { strand: Strand::Reverse, left: 100, right: 190, partial_5p: true, partial_3p: false, start_codon: None },
+            Gene {
+                strand: Strand::Reverse,
+                left: 200,
+                right: 302,
+                partial_5p: false,
+                partial_3p: true,
+                start_codon: Some(code::StartCodon::Gtg),
+            },
+        ];
+        let mut buf = Vec::new();
+        write_gff_genes(&mut buf, "c", &genes).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert_eq!(
+            text,
+            "c\tstartle\tCDS\t1\t90\t.\t+\t0\tID=c_1;partial=10;start_type=Edge\n\
+             c\tstartle\tCDS\t101\t190\t.\t-\t0\tID=c_2;partial=01;start_type=Edge\n\
+             c\tstartle\tCDS\t201\t302\t.\t-\t0\tID=c_3;partial=10;start_type=GTG\n"
+        );
+    }
 
     #[test]
     fn header_lists_every_contig() {

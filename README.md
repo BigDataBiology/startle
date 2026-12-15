@@ -3,8 +3,9 @@
 A gene predictor for microbial genomes that aims to improve on Prodigal,
 especially in the choice of translation start sites.
 
-**Status: early development.** The CLI currently reads a genome and writes a
-GFF3 file with no genes; see `docs/roadmap.md` for what comes next.
+**Status: early development.** So far there are only trivial baselines
+(`--model longest` and `--model atg`), far below Prodigal; see
+`docs/roadmap.md` for what comes next.
 
 ## Build
 
@@ -26,11 +27,12 @@ startle -i genome.fna[.gz] -o genes.gff -g 11
 | `-i`, `--input` | FASTA, optionally gzipped: one genome, possibly several contigs |
 | `-o`, `--output` | output GFF3 |
 | `-g`, `--table` | translation table: 11 (default), 4 or 25 |
+| `--model` | `longest` (default; most upstream start of each ORF) or `atg` (most upstream ATG, else GTG/TTG); both keep genes ≥ 90 bp and resolve overlaps greedily by length |
 | `--stops` | oracle-stop mode: a file of known stops; only start sites are chosen (not used yet) |
 
 Output: GFF3 with `CDS` features in 1-based inclusive coordinates that
-**include the stop codon**, with a `partial` attribute for genes that run off a
-contig edge.
+**include the stop codon**, with Prodigal-style `partial=XY` (the gene runs off
+the left/right contig edge) and `start_type` attributes.
 
 ## Documentation
 
