@@ -2,6 +2,8 @@
 name = "startle"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+description = "A gene predictor for microbial genomes"
 
 [dependencies]
 anyhow = "1.0.105"
