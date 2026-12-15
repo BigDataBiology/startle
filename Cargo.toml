@@ -1,0 +1,9 @@
+[package]
+name = "startle"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+needletail = { version = "0.7.4", default-features = false, features = ["flate2"] }
