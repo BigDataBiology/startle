@@ -98,60 +98,61 @@ Decoding:
 **Exit:** α-only results across the Phase 1–2 genomes, with an ablation showing
 the contribution of each feature.
 
-Status (2026-12-15): steps 1–2 are done, each its own `--model` variant,
-and benchmarked (startle-benchmarks, startle `1053eaa`):
+Status (2026-12-16): steps 1–2 are done, each its own `--model` variant,
+and benchmarked (startle-benchmarks, startle `b09f3b6`):
 
-- step 1, coding potential (`--model coding`): an in-frame LLR against an
-  all-frames background (at first the sum of hexamer LLRs; since
-  2026-12-16 a first-order Markov chain on codons, see below), self-trained (hard EM, at most 5
-  rounds) from the `longest` baseline's genes ≥ 300 bp. In full mode every
-  (start, stop) pair is a candidate and the decoder is the exact weighted
-  interval DP.
+- step 1, coding potential (`--model coding`): an in-frame LLR of a
+  first-order Markov chain on codons, `ln P(c_1) + Σ ln P(c_{j+1} | c_j)`,
+  coding against an all-frames background, both from hexamer counts;
+  self-trained (hard EM, at most 5 rounds) from the `longest` baseline's
+  genes ≥ 300 bp. In full mode every (start, stop) pair is a candidate and
+  the decoder is the exact weighted interval DP.
 - step 2, start-codon priors (`--model coding-start`): per codon type,
   `ln P(type | gene start) − ln P(type | candidate start of a gene's ORF)`,
   added to the coding score; learned in the EM loop from the second round
   on (flat in the first, as the seed's starts are the `longest` rule's).
 
-Ablation so far, full mode, start accuracy on verified starts:
+Ablation so far, full mode, start accuracy on verified starts (last column
+but one: `coding-start` with the first coding score, the sum of hexamer
+LLRs, startle `1053eaa`):
 
-| Genome | `atg` | `coding` | `coding-start` | Prodigal |
-|---|---|---|---|---|
-| E. coli K-12 | 75.0% | 73.7% | 78.7% | 97.7% |
-| *M. tuberculosis* H37Rv | 57.9% | 66.8% | 72.8% | 89.0% |
-| *R. denitrificans* | 76.9% | 70.9% | 78.5% | 95.1% |
-| *H. salinarum* | 80.8% | 80.8% | 89.8% | 97.2% |
-| *N. pharaonis* | 86.7% | 88.3% | 92.4% | 98.4% |
-| pooled (2841 genes) | 72.9% | 74.4% | 80.8% | 95.0% |
-| silver, pooled (6537) | 82.8% | 67.0% | 72.7% | 93.7% |
+| Genome | `atg` | `coding` | `coding-start` | (hexamer sum) | Prodigal |
+|---|---|---|---|---|---|
+| E. coli K-12 | 75.0% | 76.8% | 83.6% | 78.7% | 97.7% |
+| *M. tuberculosis* H37Rv | 57.9% | 65.8% | 76.9% | 72.8% | 89.0% |
+| *R. denitrificans* | 76.9% | 70.6% | 81.0% | 78.5% | 95.1% |
+| *H. salinarum* | 80.8% | 82.8% | 92.8% | 89.8% | 97.2% |
+| *N. pharaonis* | 86.7% | 88.6% | 93.3% | 92.4% | 98.4% |
+| pooled (2841 genes) | 72.9% | 75.4% | 84.3% | 80.8% | 95.0% |
+| silver, pooled (6537) | 82.8% | 67.8% | 78.8% | 72.7% | 93.7% |
 
-Silver per genome, `coding` → `coding-start`: *B. fragilis* 61.6 → 68.6%,
-*C. glutamicum* 66.4 → 71.4%, *S. acidocaldarius* 82.4 → 85.5%.
+Silver per genome, `atg` / `coding` / `coding-start` (hexamer sum):
+*B. fragilis* 91.4 / 61.9 / 75.8% (68.6%), *C. glutamicum* 72.5 / 68.0 /
+78.1% (71.4%), *S. acidocaldarius* 76.2 / 83.0 / 87.9% (85.5%).
 
 - **Finding genes:** coding potential fixes most of the baselines' 3′
-  problem: sensitivity 93–99% (Prodigal 94–99%), precision 72–95%
-  (baselines 37–68%; Prodigal 90–98%). The start prior barely changes it
-  (precision up by at most 1.2 points).
-- **Starts:** the start prior adds 3–9 points everywhere, in oracle-stop
-  mode too (E. coli 74.8 → 80.6%), mostly by removing too-long starts. The
-  errors left are mostly **too short** (Mtb: 50 too long, 138 too short;
-  *B. fragilis* silver: 200 / 818): the coding score keeps favouring a
-  downstream start. That is why both models are *below* the `atg` baseline
-  on the silver set, by far on *B. fragilis* (non-SD; `atg` 91.4%).
-  Upstream signals (RBS, step 3) are the expected fix; a positional prior
-  (distance from the most upstream start) is an alternative worth trying.
-- **Coding score as a codon Markov chain (2026-12-16; not benchmarked yet,
-  the table above is the old score).** Summing overlapping hexamer LLRs
-  counts every codon twice, so the coding score was about twice as
-  confident as it should be next to the start weights: doubling the start
-  weights instead gave nearly the same gains. The score is now
-  `ln P(c_1) + Σ ln P(c_{j+1} | c_j)`, coding minus background, from the
-  same hexamer counts. Quickscore, full mode, `coding-start`, old → new:
-  verified E. coli 78.7 → 83.6%, Mtb 72.8 → 76.9%, R. den 78.5 → 81.0%,
-  H. sal 89.8 → 92.8%, N. pha 92.4 → 93.3%; silver B. fra 68.6 → 75.8%,
-  C. glu 71.4 → 78.1%, S. aci 85.5 → 87.9%. 3′ sensitivity up by up to
-  1.7 points, precision within −1.3/+2.4. B. fragilis is still far below
-  `atg` (91.4%). More EM rounds (15) or seeding the start prior from the
-  `atg` rule changed little (≤ 1.6 points).
+  problem: `coding-start` sensitivity 94–99.6% (Prodigal 94–99%), precision
+  76–95% (baselines 37–68%; Prodigal 90–98%). The start prior raises
+  precision by up to 3.4 points.
+- **Starts:** the start prior adds 5–14 points everywhere, in oracle-stop
+  mode too (E. coli 77.1 → 84.3%), removing too-long and too-short starts
+  (E. coli 81 / 97 → 42 / 84; *B. fragilis* silver 246 / 991 → 111 / 673). The
+  errors left are mostly **too short** (Mtb: 34 too long, 126 too short):
+  the coding score still favours a
+  downstream start. So `coding-start` is still *below* the `atg` baseline
+  on the silver set, by far on *B. fragilis* (non-SD). Upstream signals
+  (RBS, step 3, but *B. fragilis* has no SD; an upstream-composition model
+  may do there) are the expected fix; a positional prior (distance from the
+  most upstream start) is an alternative worth trying.
+- **Why the coding score is a Markov chain:** the first version summed the
+  LLRs of the codon-aligned hexamers, which overlap, so it counted every
+  codon twice and was about twice as confident as it should be next to the
+  start weights. Doubling the start weights instead gave nearly the same
+  gains. The Markov chain, from the same counts, added 1–7 points of start
+  accuracy with the start prior (column "hexamer sum" above) and changed
+  3′ metrics little (sensitivity up by up to 1.7 points, precision −1.3 to
+  +2.4). More EM rounds (15) or seeding the start prior from the `atg`
+  rule changed little (≤ 1.6 points).
 - A genome takes 0.07–0.8 s of CPU time, 2.4–5× the baselines (see
   "Speed" below).
 
