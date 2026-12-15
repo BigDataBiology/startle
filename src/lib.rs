@@ -1,11 +1,17 @@
 //! startle: a gene predictor for microbial genomes.
 //!
-//! Phase 0: reads a FASTA file and writes a GFF3 file with no features.
+//! So far: translation tables ([`code`]) and ORF enumeration ([`orfs`]). The
+//! CLI still writes a GFF3 file with no features.
+
+pub mod code;
+pub mod orfs;
 
 use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+
+pub use code::{GeneticCode, SUPPORTED_TABLES};
 
 /// One input sequence (contig, chromosome or plasmid).
 pub struct Contig {
@@ -13,16 +19,6 @@ pub struct Contig {
     pub id: String,
     /// Upper-cased nucleotide sequence.
     pub seq: Vec<u8>,
-}
-
-/// Translation tables accepted on the command line.
-pub const SUPPORTED_TABLES: &[u8] = &[4, 11, 25];
-
-pub fn check_table(table: u8) -> Result<()> {
-    if !SUPPORTED_TABLES.contains(&table) {
-        bail!("unsupported translation table {table} (supported: {SUPPORTED_TABLES:?})");
-    }
-    Ok(())
 }
 
 /// Read all records of a FASTA file (optionally gzipped).
@@ -66,12 +62,5 @@ mod tests {
         write_gff_header(&mut buf, &contigs).unwrap();
         let text = String::from_utf8(buf).unwrap();
         assert_eq!(text, "##gff-version 3\n##sequence-region a 1 4\n##sequence-region b 1 2\n");
-    }
-
-    #[test]
-    fn tables() {
-        assert!(check_table(11).is_ok());
-        assert!(check_table(4).is_ok());
-        assert!(check_table(1).is_err());
     }
 }

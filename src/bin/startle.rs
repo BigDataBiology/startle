@@ -25,7 +25,7 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    startle::check_table(args.table)?;
+    let _code = startle::GeneticCode::new(args.table)?;
     let contigs = startle::read_fasta(&args.input)?;
     let file = File::create(&args.output)
         .with_context(|| format!("cannot create {}", args.output.display()))?;
