@@ -100,6 +100,26 @@ fn oracle_stops() {
 }
 
 #[test]
+fn verbose_prints_rounds() {
+    let seq = format!("{FLANK}GTG{}ATG{}TAA{FLANK}", "AAA".repeat(30), "AAA".repeat(30));
+    let dir = std::env::temp_dir().join(format!("startle-test-verbose-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (fasta, gff, stops) = (dir.join("in.fna"), dir.join("out.gff"), dir.join("stops.tsv"));
+    std::fs::write(&fasta, format!(">c\n{seq}\n")).unwrap();
+    std::fs::write(&stops, "c\t+\t201\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["-i", fasta.to_str().unwrap(), "-o", gff.to_str().unwrap(), "--model", "coding-start", "-v"])
+        .args(["--stops", stops.to_str().unwrap()])
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(out.status.success());
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.starts_with("startle: round 1: start weights ATG +0.000 GTG +0.000 TTG +0.000; 1 genes, "), "{err}");
+    assert!(err.lines().all(|l| l.starts_with("startle: round ")), "{err}");
+}
+
+#[test]
 fn coding_models_run() {
     // Too little sequence to train on: full mode may call nothing, but it must
     // run on several contigs. Oracle mode gives one gene per stop, on the

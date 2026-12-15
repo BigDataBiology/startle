@@ -45,6 +45,12 @@ struct Args {
     /// base on its strand (GFF end on +, GFF start on -).
     #[arg(long)]
     stops: Option<PathBuf>,
+    /// Print what each self-training round did to stderr (`coding` models
+    /// only): its start-codon weights, the genes it predicted and how many
+    /// are new, their start codons, and how far their starts are downstream
+    /// of their ORF's most upstream start.
+    #[arg(short, long)]
+    verbose: bool,
 }
 
 fn main() -> Result<()> {
@@ -70,13 +76,16 @@ fn main() -> Result<()> {
     let (genes, missing): (Vec<Vec<Gene>>, Vec<Vec<StopSite>>) = match (args.model, &given) {
         (Model::Coding | Model::CodingStart, _) => {
             let features = predict::Features { start_prior: matches!(args.model, Model::CodingStart) };
-            match &given {
-                None => (predict::predict(&seqs, &code, features).into_iter().map(unscored).collect(), vec![]),
-                Some(given) => {
-                    let (genes, missing) = predict::predict_at_stops(&seqs, &code, given, features);
-                    (genes.into_iter().map(unscored).collect(), missing)
+            let (prediction, missing) = match &given {
+                None => (predict::predict(&seqs, &code, features), vec![]),
+                Some(given) => predict::predict_at_stops(&seqs, &code, given, features),
+            };
+            if args.verbose {
+                for (i, r) in prediction.rounds.iter().enumerate() {
+                    eprintln!("startle: {}", describe_round(i + 1, r));
                 }
             }
+            (prediction.genes.into_iter().map(unscored).collect(), missing)
         }
         (Model::Longest | Model::Atg, _) => {
             let rule = if matches!(args.model, Model::Longest) { StartRule::Longest } else { StartRule::Atg };
@@ -117,6 +126,21 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// One line of `--verbose` output.
+fn describe_round(i: usize, r: &predict::Round) -> String {
+    let [a, g, t] = r.start_weights;
+    let [na, ng, nt] = r.start_codons;
+    let per_gene = |x: usize| if r.n_with_start() == 0 { 0.0 } else { x as f64 / r.n_with_start() as f64 };
+    format!(
+        "round {i}: start weights ATG {a:+.3} GTG {g:+.3} TTG {t:+.3}; {} genes, {} new; \
+         starts ATG {na} GTG {ng} TTG {nt}; per gene, {:.2} upstream starts skipped, {:.1} bp trimmed",
+        r.genes,
+        r.new,
+        per_gene(r.upstream_starts),
+        per_gene(r.trimmed_bp)
+    )
 }
 
 fn unscored(genes: Vec<predict::Scored>) -> Vec<Gene> {

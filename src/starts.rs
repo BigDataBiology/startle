@@ -12,7 +12,8 @@
 use crate::code::StartCodon;
 use crate::orfs::Orf;
 
-fn index(c: StartCodon) -> usize {
+/// Index of a start codon type in per-type arrays: ATG, GTG, TTG.
+pub(crate) fn index(c: StartCodon) -> usize {
     match c {
         StartCodon::Atg => 0,
         StartCodon::Gtg => 1,
@@ -77,6 +78,11 @@ impl StartPrior {
     /// The weight of a start codon; zero for none (a 5'-partial gene).
     pub fn weight(&self, codon: Option<StartCodon>) -> f64 {
         codon.map_or(0.0, |c| self.w[index(c)])
+    }
+
+    /// All weights, in the order ATG, GTG, TTG.
+    pub fn weights(&self) -> [f64; 3] {
+        self.w
     }
 }
 

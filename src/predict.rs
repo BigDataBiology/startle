@@ -20,6 +20,8 @@
 //! trained on the given stops' genes instead, with their starts re-chosen each
 //! round.
 //!
+//! Each round's statistics come back as a [`Round`], for diagnostics.
+//!
 //! As in the baselines, an ORF open at its 5' end gives only a 5'-partial gene
 //! from the edge, genes are at least [`MIN_GENE_LEN`] bp in full mode, and
 //! contigs are linear.
@@ -30,7 +32,7 @@ use crate::baseline::{self, Gene, MAX_OVERLAP, MIN_GENE_LEN, StartRule};
 use crate::code::GeneticCode;
 use crate::coding::{CodingModel, HexamerCounts};
 use crate::orfs::{self, Orf, StopSite, Strand, reverse_complement};
-use crate::starts::{StartCounts, StartPrior};
+use crate::starts::{self, StartCounts, StartPrior};
 
 /// Most training rounds (each: train, then predict).
 pub const MAX_ROUNDS: usize = 5;
@@ -57,6 +59,70 @@ struct Model {
 pub struct Scored {
     pub gene: Gene,
     pub score: f64,
+}
+
+/// A prediction: the genes of each contig, sorted by position, and what each
+/// training round did.
+#[derive(Clone, Debug)]
+pub struct Prediction {
+    pub genes: Vec<Vec<Scored>>,
+    pub rounds: Vec<Round>,
+}
+
+/// What one round of self-training did (train, then predict), for
+/// diagnostics: the CLI prints these with `--verbose`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Round {
+    /// The start-codon weights the round predicted with, in the order ATG,
+    /// GTG, TTG (all zero while the start prior is flat or off).
+    pub start_weights: [f64; 3],
+    /// Genes predicted, partial ones included.
+    pub genes: usize,
+    /// Of those, the ones that the previous round (or the seed, in the first)
+    /// did not predict: a different strand, start or stop.
+    pub new: usize,
+    /// The start codons of the genes that have one (not 5'-partial): ATG,
+    /// GTG, TTG.
+    pub start_codons: [usize; 3],
+    /// Over the same genes, summed: the candidate starts of the gene's ORF
+    /// upstream of its chosen start.
+    pub upstream_starts: usize,
+    /// Over the same genes, summed: the distance in bp from the ORF's most
+    /// upstream start to the chosen one.
+    pub trimmed_bp: usize,
+}
+
+impl Round {
+    /// Genes that have a start codon.
+    pub fn n_with_start(&self) -> usize {
+        self.start_codons.iter().sum()
+    }
+}
+
+/// The statistics of a round that predicted `genes` with start weights
+/// `start_weights`, after `prev`.
+fn round_stats(prepared: &[Prepared], genes: &[Vec<Scored>], prev: &[Vec<Scored>], start_weights: [f64; 3]) -> Round {
+    let key = |i: usize, g: &Gene| (i, g.strand, g.left, g.right);
+    let before: HashSet<_> = prev.iter().enumerate().flat_map(|(i, gs)| gs.iter().map(move |s| key(i, &s.gene))).collect();
+    let mut r = Round { start_weights, genes: 0, new: 0, start_codons: [0; 3], upstream_starts: 0, trimmed_bp: 0 };
+    for (i, (p, gs)) in prepared.iter().zip(genes).enumerate() {
+        let n = p.seq.len();
+        let by_end: HashMap<(Strand, usize), &Orf> = p.orfs.iter().map(|o| ((o.strand, o.end), o)).collect();
+        for g in gs.iter().map(|s| &s.gene) {
+            r.genes += 1;
+            r.new += usize::from(!before.contains(&key(i, g)));
+            let Some(codon) = g.start_codon else { continue };
+            r.start_codons[starts::index(codon)] += 1;
+            let (begin, end) = match g.strand {
+                Strand::Forward => (g.left, g.right),
+                Strand::Reverse => (n - g.right, n - g.left),
+            };
+            let o = by_end[&(g.strand, end)];
+            r.upstream_starts += o.starts.iter().take_while(|s| s.pos < begin).count();
+            r.trimmed_bp += begin - o.starts[0].pos;
+        }
+    }
+    r
 }
 
 /// A contig with its reverse complement and its ORFs.
@@ -216,28 +282,29 @@ fn predict_contig(p: &Prepared, model: &Model) -> Vec<Scored> {
 /// Run hard EM from the seed gene sets: train, predict with `predict`, repeat
 /// until the prediction stops changing or after [`MAX_ROUNDS`] rounds. The
 /// start prior (if in `features`) is learned from the second round on.
-fn self_train<F>(prepared: &[Prepared], seed: Vec<Vec<Scored>>, features: Features, predict: F) -> Vec<Vec<Scored>>
+fn self_train<F>(prepared: &[Prepared], seed: Vec<Vec<Scored>>, features: Features, predict: F) -> Prediction
 where
     F: Fn(&Prepared, &Model) -> Vec<Scored>,
 {
     let bg = background(prepared);
     let mut genes = seed;
+    let mut rounds = Vec::new();
     for round in 0..MAX_ROUNDS {
         let model = train(&bg, prepared, &genes, features.start_prior && round > 0);
         let next: Vec<Vec<Scored>> = prepared.iter().map(|p| predict(p, &model)).collect();
-        let same = next.len() == genes.len()
-            && next.iter().zip(&genes).all(|(a, b)| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.gene == y.gene));
+        let stats = round_stats(prepared, &next, &genes, model.start.weights());
+        let same = stats.new == 0 && stats.genes == genes.iter().map(Vec::len).sum::<usize>();
+        rounds.push(stats);
         genes = next;
         if same {
             break;
         }
     }
-    genes
+    Prediction { genes, rounds }
 }
 
 /// Predict the genes of a genome (one or more contigs, trained together).
-/// Returns the genes of each contig, sorted by position.
-pub fn predict(contigs: &[&[u8]], code: &GeneticCode, features: Features) -> Vec<Vec<Scored>> {
+pub fn predict(contigs: &[&[u8]], code: &GeneticCode, features: Features) -> Prediction {
     let prepared = prepare(contigs, code, MIN_GENE_LEN);
     let seed = contigs
         .iter()
@@ -254,15 +321,15 @@ pub fn predict(contigs: &[&[u8]], code: &GeneticCode, features: Features) -> Vec
 
 /// Oracle-stop mode: one gene per given stop (`stops[i]` for `contigs[i]`),
 /// its start the one with the best score; no length limit, no overlap
-/// resolution. The model is self-trained on these genes. Returns the genes of
-/// each contig sorted by position, and the stops that give no gene (as
+/// resolution. The model is self-trained on these genes. Returns the
+/// prediction, and the stops that give no gene (as
 /// [`baseline::predict_at_stops`]).
 pub fn predict_at_stops(
     contigs: &[&[u8]],
     code: &GeneticCode,
     stops: &[Vec<StopSite>],
     features: Features,
-) -> (Vec<Vec<Scored>>, Vec<Vec<StopSite>>) {
+) -> (Prediction, Vec<Vec<StopSite>>) {
     assert_eq!(contigs.len(), stops.len());
     let mut prepared = prepare(contigs, code, 0);
     let mut missing = Vec::new();
@@ -418,7 +485,8 @@ mod tests {
         let code = GeneticCode::new(11).unwrap();
         let mut state = 5;
         let (seq, truth) = synthetic_genome(&mut state);
-        let genes = predict(&[&seq], &code, Features::default());
+        let Prediction { genes, rounds } = predict(&[&seq], &code, Features::default());
+        check_rounds(&rounds, &genes);
         let stops: HashSet<(Strand, usize)> = genes[0].iter().map(|s| (s.gene.strand, s.gene.right)).collect();
         let found = truth.iter().filter(|&&(_, r)| stops.contains(&(Strand::Forward, r))).count();
         assert!(found >= truth.len() - 1, "found {found} of {}", truth.len());
@@ -433,8 +501,15 @@ mod tests {
         // exact here, the rest mostly too long.
         let sites: Vec<StopSite> = truth.iter().map(|&(_, r)| StopSite { strand: Strand::Forward, pos: r }).collect();
         let exact = |features| {
-            let (oracle, missing) = predict_at_stops(&[&seq], &code, std::slice::from_ref(&sites), features);
+            let (Prediction { genes: oracle, rounds }, missing) =
+                predict_at_stops(&[&seq], &code, std::slice::from_ref(&sites), features);
             assert!(missing[0].is_empty());
+            check_rounds(&rounds, &oracle);
+            if features.start_prior && rounds.len() > 1 {
+                // Learned from the first round's ATG-rich starts.
+                let w = rounds[1].start_weights;
+                assert!(w[0] > 0.0 && w[0] > w[1] && w[0] > w[2], "{w:?}");
+            }
             assert_eq!(oracle[0].len(), truth.len());
             oracle[0].iter().zip(&truth).filter(|(g, t)| g.gene.left == t.0).count()
         };
@@ -454,9 +529,45 @@ mod tests {
         let plus = StopSite { strand: Strand::Forward, pos: 18 };
         let no_start = StopSite { strand: Strand::Forward, pos: 27 };
         let not_a_stop = StopSite { strand: Strand::Forward, pos: 15 };
-        let (genes, missing) = predict_at_stops(&[seq], &code, &[vec![not_a_stop, plus, no_start, plus]], Features::default());
+        let (Prediction { genes, .. }, missing) =
+            predict_at_stops(&[seq], &code, &[vec![not_a_stop, plus, no_start, plus]], Features::default());
         assert_eq!(genes[0].len(), 1);
         assert_eq!((genes[0][0].gene.left, genes[0][0].gene.right), (3, 18));
         assert_eq!(missing[0], vec![not_a_stop, no_start]);
+    }
+
+    /// Invariants of the round statistics of a prediction of `genes`.
+    fn check_rounds(rounds: &[Round], genes: &[Vec<Scored>]) {
+        assert!(!rounds.is_empty() && rounds.len() <= MAX_ROUNDS);
+        assert_eq!(rounds[0].start_weights, [0.0; 3], "the first round's start prior is flat");
+        let last = rounds.last().unwrap();
+        assert_eq!(last.genes, genes.iter().map(Vec::len).sum::<usize>());
+        let with_start = genes.iter().flatten().filter(|s| s.gene.start_codon.is_some()).count();
+        assert_eq!(last.n_with_start(), with_start);
+        for r in rounds {
+            assert!(r.new <= r.genes && r.n_with_start() <= r.genes);
+            assert!(r.trimmed_bp >= 3 * r.upstream_starts);
+        }
+        // It stops early only once the gene set is unchanged.
+        if rounds.len() < MAX_ROUNDS {
+            assert_eq!(last.new, 0);
+        }
+    }
+
+    #[test]
+    fn round_stats_count_upstream_starts() {
+        use crate::code::StartCodon::{Gtg, Ttg};
+        let code = GeneticCode::new(11).unwrap();
+        // One forward ORF: TAA, then TTG at 3, GTG at 9, ATG at 15, stop at 21.
+        let seq = b"TAATTGAAAGTGAAAATGAAATAA";
+        let p = prepare(&[seq], &code, 0);
+        let gene = |left, start_codon| Scored {
+            gene: Gene { strand: Strand::Forward, left, right: 24, partial_5p: false, partial_3p: false, start_codon: Some(start_codon) },
+            score: 1.0,
+        };
+        let r = round_stats(&p, &[vec![gene(15, Atg)]], &[vec![gene(3, Ttg)]], [1.0, 2.0, 3.0]);
+        assert_eq!(r, Round { start_weights: [1.0, 2.0, 3.0], genes: 1, new: 1, start_codons: [1, 0, 0], upstream_starts: 2, trimmed_bp: 12 });
+        let r = round_stats(&p, &[vec![gene(9, Gtg)]], &[vec![gene(9, Gtg)]], [0.0; 3]);
+        assert_eq!((r.new, r.start_codons, r.upstream_starts, r.trimmed_bp), (0, [0, 1, 0], 1, 6));
     }
 }
