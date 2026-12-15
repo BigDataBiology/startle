@@ -46,3 +46,7 @@ startle is evaluated in a separate repository,
 [startle-benchmarks](https://github.com/luispedro/startle-benchmarks), which
 includes this one as a git submodule and compares it with Prodigal, pyrodigal
 and Balrog on genomes with experimentally verified start sites.
+
+## License
+
+MIT; see `LICENSE`.
