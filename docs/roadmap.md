@@ -45,21 +45,34 @@ These set the floor that any real model has to beat.
 - **Exit:** baselines run on E. coli and the table-4 genome. Their numbers
   bracket the problem: how far "longest ORF" is from Prodigal.
 
-Status (2026-12-15): ORF enumeration and both baselines are done
-(`--model longest|atg`; overlaps of up to 60 bp allowed on either strand).
-A first standalone evaluation with the benchmark's evaluator, start accuracy
-on verified starts, `longest` / `atg` (Prodigal): E. coli 64% / 75% (98%),
-*M. tuberculosis* 59% / 58% (89%), *R. denitrificans* 60% / 77% (95%),
-*H. salinarum* 50% / 81% (97%), *N. pharaonis* 65% / 87% (98%). 3′
-sensitivity 51–97%, precision 37–68%. On *M. genitalium*, table 11 instead
-of 4 gives 1564 instead of 657 genes (median length 207 vs 675 bp). Not done
-yet: circular replicons.
+Status (2026-12-15): **done** except circular replicons. ORF enumeration
+and both baselines (`--model longest|atg`; overlaps of up to 60 bp allowed
+on either strand), and oracle-stop mode (`--stops`: one gene per given stop,
+its start by the `--model` rule).
 
-Oracle-stop mode (`--stops`) is done too: one gene per given stop, its start
-by the `--model` rule. Given the stops of all reference, verified and silver
-genes, every verified and silver stop gives a gene, and start accuracy is
-within about 3 points of full mode (the rules are per ORF; only which genes
-are found differs).
+Results from the benchmark (startle-benchmarks, full run of all 13 genomes,
+startle `fb069c8`), full mode, start accuracy on verified starts:
+
+| Genome | `longest` | `atg` | Prodigal | Balrog |
+|---|---|---|---|---|
+| E. coli K-12 | 63.7% | 75.0% | 97.7% | 80.7% |
+| *M. tuberculosis* H37Rv | 58.9% | 57.9% | 89.0% | 73.9% |
+| *R. denitrificans* | 60.4% | 76.9% | 95.1% | 80.2% |
+| *H. salinarum* | 49.8% | 80.8% | 97.2% | 71.3% |
+| *N. pharaonis* | 64.6% | 86.7% | 98.4% | 71.1% |
+
+On the silver starts (StartLink+), `longest` / `atg` / Prodigal / Balrog:
+*B. fragilis* 80.6 / 91.4 / 94.2 / 78.3%, *C. glutamicum* 73.8 / 72.5 /
+92.6 / 80.8%, *S. acidocaldarius* 84.5 / 76.2 / 94.1 / 83.6%. 3′ sensitivity
+of the baselines is 51–98% and precision 37–68% (Prodigal: 94–99% and
+90–98%): greedy overlap resolution keeps many long spurious ORFs, mostly
+in high-GC genomes. On *M. genitalium*, table 11 instead of 4 gives 1564
+instead of 657 genes (median length 207 vs 675 bp), and with table 4
+`longest` finds 94% of the reference stops. In oracle-stop mode every
+verified and silver stop gives a gene, and start accuracy is within about 3
+points of full mode (the rules are per ORF; only which genes are found
+differs). Not done: circular replicons (genes spanning the origin are not
+built; neither does Prodigal).
 
 ### Phase 3: α-only model with self-training
 
@@ -85,52 +98,47 @@ Decoding:
 **Exit:** α-only results across the Phase 1–2 genomes, with an ablation showing
 the contribution of each feature.
 
-Status (2026-12-15): step 1, coding potential, is done (`--model coding`),
-with the hard-EM loop and both decoders already in place: an in-frame
-hexamer LLR against an all-frames background, self-trained from the
-`longest` baseline's genes ≥ 300 bp (at most 5 rounds); in full mode every
-(start, stop) pair is a candidate and the decoder is the exact weighted
-interval DP. Standalone (benchmark evaluator, not yet a benchmark run), full
-mode, 3′ sensitivity / precision / start accuracy on verified starts (`atg`
-baseline start accuracy; Prodigal's):
+Status (2026-12-15): steps 1–2 are done, each its own `--model` variant,
+and benchmarked (startle-benchmarks, startle `1053eaa`):
 
-| Genome | 3′ sens. | 3′ prec. | Start acc. | `atg` | Prodigal |
-|---|---|---|---|---|---|
-| E. coli K-12 | 95.9% | 80.4% | 73.7% | 75% | 97.7% |
-| *M. tuberculosis* H37Rv | 96.6% | 79.5% | 66.8% | 58% | 89.0% |
-| *R. denitrificans* | 97.5% | 85.7% | 70.9% | 77% | 95.1% |
-| *H. salinarum* | 93.1% | 91.0% | 80.8% | 81% | 97.2% |
-| *N. pharaonis* | 98.5% | 94.2% | 88.3% | 87% | 98.4% |
+- step 1, coding potential (`--model coding`): an in-frame hexamer LLR
+  against an all-frames background, self-trained (hard EM, at most 5
+  rounds) from the `longest` baseline's genes ≥ 300 bp. In full mode every
+  (start, stop) pair is a candidate and the decoder is the exact weighted
+  interval DP.
+- step 2, start-codon priors (`--model coding-start`): per codon type,
+  `ln P(type | gene start) − ln P(type | candidate start of a gene's ORF)`,
+  added to the coding score; learned in the EM loop from the second round
+  on (flat in the first, as the seed's starts are the `longest` rule's).
 
-On the other genomes 3′ sensitivity is 93.6–99.4% and precision 72–93%
-(baselines: precision 37–68%); silver start accuracy is 62% (*B. fragilis*),
-66% (*C. glutamicum*) and 82% (*S. acidocaldarius*). Oracle-stop start
-accuracy is within about 2 points of full mode. Wrong starts are mostly too
-short in high-GC genomes and split evenly elsewhere: coding potential alone
-does not place starts; that is the job of steps 2 and 3. A genome takes
-1–9 s.
+Ablation so far, full mode, start accuracy on verified starts:
 
-Step 2, start-codon priors, is done (`--model coding-start`): per codon
-type, `ln P(type | gene start) − ln P(type | candidate start of a gene's
-ORF)`, added to the coding score. It is learned in the hard-EM loop from
-the second round on (flat in the first, as the seed's starts are the
-`longest` rule's). Standalone, start accuracy on verified starts, full mode
-(`coding` → `coding-start`):
+| Genome | `atg` | `coding` | `coding-start` | Prodigal |
+|---|---|---|---|---|
+| E. coli K-12 | 75.0% | 73.7% | 78.7% | 97.7% |
+| *M. tuberculosis* H37Rv | 57.9% | 66.8% | 72.8% | 89.0% |
+| *R. denitrificans* | 76.9% | 70.9% | 78.5% | 95.1% |
+| *H. salinarum* | 80.8% | 80.8% | 89.8% | 97.2% |
+| *N. pharaonis* | 86.7% | 88.3% | 92.4% | 98.4% |
+| pooled (2841 genes) | 72.9% | 74.4% | 80.8% | 95.0% |
+| silver, pooled (6537) | 82.8% | 67.0% | 72.7% | 93.7% |
 
-| Genome | `coding` | `coding-start` | Prodigal |
-|---|---|---|---|
-| E. coli K-12 | 73.7% | 78.7% | 97.7% |
-| *M. tuberculosis* H37Rv | 66.8% | 72.8% | 89.0% |
-| *R. denitrificans* | 70.9% | 78.5% | 95.1% |
-| *H. salinarum* | 80.8% | 89.8% | 97.2% |
-| *N. pharaonis* | 88.3% | 92.4% | 98.4% |
+Silver per genome, `coding` → `coding-start`: *B. fragilis* 61.6 → 68.6%,
+*C. glutamicum* 66.4 → 71.4%, *S. acidocaldarius* 82.4 → 85.5%.
 
-Silver: *B. fragilis* 61.6 → 68.6%, *C. glutamicum* 66.4 → 71.4%,
-*S. acidocaldarius* 82.4 → 85.5%. Oracle-stop mode gains as much (e.g.
-E. coli 74.8 → 80.6%). 3′ sensitivity is unchanged (±0.2 points) and
-precision changes by −0.2 to +1.2 points. Both kinds of error shrink, too-long starts most; the
-remaining errors are mostly too short (e.g. Mtb: 50 too long, 138 too
-short), which is what an RBS term (step 3) should address.
+- **Finding genes:** coding potential fixes most of the baselines' 3′
+  problem: sensitivity 93–99% (Prodigal 94–99%), precision 72–95%
+  (baselines 37–68%; Prodigal 90–98%). The start prior barely changes it
+  (precision up by at most 1.2 points).
+- **Starts:** the start prior adds 3–9 points everywhere, in oracle-stop
+  mode too (E. coli 74.8 → 80.6%), mostly by removing too-long starts. The
+  errors left are mostly **too short** (Mtb: 50 too long, 138 too short;
+  *B. fragilis* silver: 200 / 818): the coding score keeps favouring a
+  downstream start. That is why both models are *below* the `atg` baseline
+  on the silver set, by far on *B. fragilis* (non-SD; `atg` 91.4%).
+  Upstream signals (RBS, step 3) are the expected fix; a positional prior
+  (distance from the most upstream start) is an alternative worth trying.
+- A genome takes about 0.2–1.3 s.
 
 ### Phase 4: first-order chain with soft β (the key experiment)
 
