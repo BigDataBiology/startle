@@ -86,9 +86,11 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   ≥ 90 bp, then greedy overlap resolution, longest first, allowing overlaps up
   to 60 bp on either strand (Prodigal's same-strand limit).
   `predict_at_stops` is the oracle-stop version: the start rule alone.
-- `src/coding.rs`: coding potential, an in-frame hexamer log-likelihood ratio
-  (coding: codon-aligned hexamers of training genes; background: all
-  hexamers of both strands). `suffix_scores` gives the score of every start
+- `src/coding.rs`: coding potential, the log-likelihood ratio of a
+  first-order Markov chain on codons, learned from hexamer counts (coding:
+  codon-aligned hexamers of training genes; background: all hexamers of both
+  strands). Not the plain hexamer ratio, which counts every codon twice and
+  so outweighs the start-codon weights. `suffix_scores` gives the score of every start
   of an ORF in one pass.
 - `src/starts.rs`: start-codon priors, one weight per ATG/GTG/TTG: the log
   ratio of its frequency among gene starts to that among the candidate

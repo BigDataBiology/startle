@@ -101,8 +101,9 @@ the contribution of each feature.
 Status (2026-12-15): steps 1–2 are done, each its own `--model` variant,
 and benchmarked (startle-benchmarks, startle `1053eaa`):
 
-- step 1, coding potential (`--model coding`): an in-frame hexamer LLR
-  against an all-frames background, self-trained (hard EM, at most 5
+- step 1, coding potential (`--model coding`): an in-frame LLR against an
+  all-frames background (at first the sum of hexamer LLRs; since
+  2026-12-16 a first-order Markov chain on codons, see below), self-trained (hard EM, at most 5
   rounds) from the `longest` baseline's genes ≥ 300 bp. In full mode every
   (start, stop) pair is a candidate and the decoder is the exact weighted
   interval DP.
@@ -138,6 +139,19 @@ Silver per genome, `coding` → `coding-start`: *B. fragilis* 61.6 → 68.6%,
   on the silver set, by far on *B. fragilis* (non-SD; `atg` 91.4%).
   Upstream signals (RBS, step 3) are the expected fix; a positional prior
   (distance from the most upstream start) is an alternative worth trying.
+- **Coding score as a codon Markov chain (2026-12-16; not benchmarked yet,
+  the table above is the old score).** Summing overlapping hexamer LLRs
+  counts every codon twice, so the coding score was about twice as
+  confident as it should be next to the start weights: doubling the start
+  weights instead gave nearly the same gains. The score is now
+  `ln P(c_1) + Σ ln P(c_{j+1} | c_j)`, coding minus background, from the
+  same hexamer counts. Quickscore, full mode, `coding-start`, old → new:
+  verified E. coli 78.7 → 83.6%, Mtb 72.8 → 76.9%, R. den 78.5 → 81.0%,
+  H. sal 89.8 → 92.8%, N. pha 92.4 → 93.3%; silver B. fra 68.6 → 75.8%,
+  C. glu 71.4 → 78.1%, S. aci 85.5 → 87.9%. 3′ sensitivity up by up to
+  1.7 points, precision within −1.3/+2.4. B. fragilis is still far below
+  `atg` (91.4%). More EM rounds (15) or seeding the start prior from the
+  `atg` rule changed little (≤ 1.6 points).
 - A genome takes 0.07–0.8 s of CPU time, 2.4–5× the baselines (see
   "Speed" below).
 

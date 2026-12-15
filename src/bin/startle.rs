@@ -15,7 +15,8 @@ enum Model {
     Longest,
     /// Baseline: as `longest`, but the most upstream ATG if there is one.
     Atg,
-    /// Coding potential only (hexamer log-likelihood ratio, self-trained):
+    /// Coding potential only (codon Markov-chain log-likelihood ratio,
+    /// self-trained):
     /// the non-overlapping set of genes with the best total score.
     Coding,
     /// As `coding`, plus start-codon (ATG/GTG/TTG) weights learned per

@@ -1,13 +1,19 @@
-//! Coding potential (roadmap Phase 3, step 1): an in-frame hexamer
-//! (dicodon) log-likelihood ratio, coding against background.
+//! Coding potential (roadmap Phase 3, step 1): a log-likelihood ratio,
+//! coding against background, of a first-order Markov chain on codons.
 //!
-//! The coding model is the frequency of each hexamer at codon-aligned
-//! positions of training genes; the background model is the frequency of
-//! each hexamer at every position of both strands of the genome, i.e. all
-//! six frames, coding or not (as Prodigal's). A stretch of a gene scores the
-//! sum, over its codon-aligned hexamers, of `ln P_coding(h) - ln
-//! P_background(h)`: positive for typical coding sequence, negative for
+//! Both models are learned from hexamer (dicodon) counts: the coding model
+//! from the codon-aligned hexamers of training genes, the background model
+//! from the hexamers at every position of both strands of the genome, i.e.
+//! all six frames, coding or not (as Prodigal's). A stretch of a gene,
+//! codons `c_1 … c_n`, scores
+//! `ln P(c_1) + Σ ln P(c_{j+1} | c_j)` under the coding model minus the same
+//! under the background: positive for typical coding sequence, negative for
 //! non-coding sequence and for shadow frames of real genes.
+//!
+//! Summing the plain hexamer ratios instead, `Σ ln P(c_j c_{j+1})`, counts
+//! every codon twice (each is in two overlapping hexamers), so the coding
+//! score came out about twice as confident as it should: next to the
+//! [start-codon weights](crate::starts) it then pulled starts downstream.
 
 use crate::code::codon_index;
 
@@ -66,53 +72,78 @@ impl HexamerCounts {
         self.coding.iter().sum()
     }
 
-    /// The model, with a pseudocount of one for every hexamer in both
-    /// distributions.
+    /// The model. Each distribution has a pseudocount of one for every
+    /// hexamer; a codon's probability is that of the hexamers it begins
+    /// (the first codon's marginal), and `P(c' | c) = P(c c') / P(c)`.
     pub fn model(&self) -> CodingModel {
         let tc = self.n_coding() as f64 + N_HEXAMERS as f64;
         let tb = self.background.iter().sum::<u64>() as f64 + N_HEXAMERS as f64;
-        let llr = self
+        let hexamer_llr: Vec<f64> = self
             .coding
             .iter()
             .zip(&self.background)
             .map(|(&c, &b)| ((c as f64 + 1.0) / tc).ln() - ((b as f64 + 1.0) / tb).ln())
             .collect();
-        CodingModel { llr }
+        let mut first_c = [0.0f64; 64];
+        let mut first_b = [0.0f64; 64];
+        for h in 0..N_HEXAMERS {
+            first_c[h >> 6] += self.coding[h] as f64 + 1.0;
+            first_b[h >> 6] += self.background[h] as f64 + 1.0;
+        }
+        let codon_llr: Vec<f64> = (0..64).map(|c| (first_c[c] / tc).ln() - (first_b[c] / tb).ln()).collect();
+        let transition_llr = hexamer_llr.iter().enumerate().map(|(h, &l)| l - codon_llr[h >> 6]).collect();
+        CodingModel { codon_llr, transition_llr }
     }
 }
 
-/// Per-hexamer log-likelihood ratios, coding against background.
+/// Log-likelihood ratios, coding against background, of a first-order
+/// Markov chain on codons.
 #[derive(Clone, Debug)]
 pub struct CodingModel {
-    llr: Vec<f64>,
+    /// Per codon (0..64): `ln P(c)`.
+    codon_llr: Vec<f64>,
+    /// Per hexamer (see [`hexamer_index`]), codons `c c'`: `ln P(c' | c)`.
+    transition_llr: Vec<f64>,
 }
 
 impl CodingModel {
-    /// A model with the given ratios (for tests and experiments).
-    pub fn from_llr(llr: Vec<f64>) -> Self {
-        assert_eq!(llr.len(), N_HEXAMERS);
-        CodingModel { llr }
+    /// A model with the given ratios, per codon and per hexamer (for tests
+    /// and experiments).
+    pub fn from_llr(codon_llr: Vec<f64>, transition_llr: Vec<f64>) -> Self {
+        assert_eq!(codon_llr.len(), 64);
+        assert_eq!(transition_llr.len(), N_HEXAMERS);
+        CodingModel { codon_llr, transition_llr }
     }
 
-    /// The ratio of hexamer `h` (see [`hexamer_index`]).
-    pub fn llr(&self, h: usize) -> f64 {
-        self.llr[h]
+    /// The ratio of codon `c` as the first of a stretch.
+    pub fn codon_llr(&self, c: usize) -> f64 {
+        self.codon_llr[c]
+    }
+
+    /// The ratio of the transition between the codons of hexamer `h`.
+    pub fn transition_llr(&self, h: usize) -> f64 {
+        self.transition_llr[h]
     }
 
     /// Coding scores of the genes ending at `body_end` and starting at each
-    /// codon of `[begin, body_end)`: element `k` is the sum of the ratios of
-    /// the codon-aligned hexamers at `begin + 3k`, `begin + 3k + 3`, … that end
-    /// by `body_end`. Hexamers with an ambiguous base score zero. Has
+    /// codon of `[begin, body_end)`: element `k` is the ratio of the codons
+    /// at `begin + 3k`, `begin + 3k + 3`, … up to `body_end`, i.e. the ratio
+    /// of the first plus those of the transitions after it. An ambiguous
+    /// codon, or a transition to or from one, scores zero. Has
     /// `(body_end - begin) / 3 + 1` elements, the last (an empty gene) zero.
     /// `body_end - begin` must be a multiple of 3.
     pub fn suffix_scores(&self, seq: &[u8], begin: usize, body_end: usize) -> Vec<f64> {
         debug_assert_eq!((body_end - begin) % 3, 0);
         let n = (body_end - begin) / 3;
         let mut out = vec![0.0; n + 1];
+        // Sum of the transitions from codon k on.
+        let mut transitions = 0.0;
         for k in (0..n).rev() {
             let i = begin + 3 * k;
-            let s = if i + 6 <= body_end { hexamer_index(seq, i).map_or(0.0, |h| self.llr[h]) } else { 0.0 };
-            out[k] = out[k + 1] + s;
+            if i + 6 <= body_end {
+                transitions += hexamer_index(seq, i).map_or(0.0, |h| self.transition_llr[h]);
+            }
+            out[k] = transitions + codon_index(seq, i).map_or(0.0, |c| self.codon_llr[c]);
         }
         out
     }
@@ -146,22 +177,61 @@ mod tests {
         let m = c.model();
         let tc: f64 = 3.0 + 4096.0;
         let tb: f64 = 3.0 + 4096.0;
+        // Pseudocounts: 64 hexamers begin with each codon.
+        // ATG: 1 + 64 coding, 0 + 64 background.
+        let atg = codon_index(b"ATG", 0).unwrap();
+        let llr_atg = (65.0 / tc).ln() - (64.0 / tb).ln();
+        assert!((m.codon_llr(atg) - llr_atg).abs() < 1e-12);
+        // AAA: 1 + 64 coding (AAACCC), 3 + 64 background.
+        assert!((m.codon_llr(0) - ((65.0 / tc).ln() - (67.0 / tb).ln())).abs() < 1e-12);
+        // Transition ATG -> AAA: the hexamer ratio less that of ATG.
         let h = hexamer_index(b"ATGAAA", 0).unwrap();
-        assert!((m.llr(h) - ((2.0 / tc).ln() - (1.0 / tb).ln())).abs() < 1e-12);
-        assert!((m.llr(0) - ((1.0 / tc).ln() - (4.0 / tb).ln())).abs() < 1e-12);
+        let hexamer = (2.0 / tc).ln() - (1.0 / tb).ln();
+        assert!((m.transition_llr(h) - (hexamer - llr_atg)).abs() < 1e-12);
     }
 
     #[test]
-    fn suffix_scores_sum_codon_aligned_hexamers() {
-        // llr(h) = 1 for hexamers starting with A, else 0: easy to sum by hand.
-        let llr = (0..N_HEXAMERS).map(|h| if h >> 10 == 0 { 1.0 } else { 0.0 }).collect();
-        let m = CodingModel::from_llr(llr);
-        // Codons: ATG CCC AAA ANA GGG | stop. Hexamers at 0 (A..), 3 (C..),
-        // 6 (has N: 0), 9 (has N: 0); 12 has no full hexamer before 15.
+    fn suffix_scores_sum_codon_and_transitions() {
+        // Ratio 1 for codons and transitions out of codons starting with A,
+        // else 0: easy to sum by hand.
+        let codon = (0..64).map(|c| if c >> 4 == 0 { 1.0 } else { 0.0 }).collect();
+        let transition = (0..N_HEXAMERS).map(|h| if h >> 10 == 0 { 1.0 } else { 0.0 }).collect();
+        let m = CodingModel::from_llr(codon, transition);
+        // Codons: ATG CCC AAA ANA GGG | stop. Transitions: ATG→CCC (1),
+        // CCC→AAA (0), AAA→ANA and ANA→GGG (ambiguous: 0). First codons:
+        // ATG 1, CCC 0, AAA 1, ANA 0 (ambiguous), GGG 0.
         let seq = b"ATGCCCAAAANAGGGTAA";
         let s = m.suffix_scores(seq, 0, 15);
-        assert_eq!(s, vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(s, vec![2.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        // Four AAA codons: three transitions after the first, plus the first.
         let s = m.suffix_scores(b"AAAAAAAAAAAA", 0, 12);
-        assert_eq!(s, vec![3.0, 2.0, 1.0, 0.0, 0.0]);
+        assert_eq!(s, vec![4.0, 3.0, 2.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn scores_are_chain_log_likelihood_ratios() {
+        // A trained model's score of a stretch is ln P_coding - ln P_background
+        // of its codons under each Markov chain, computed here from the counts.
+        let mut c = HexamerCounts::new();
+        c.add_background(b"ACGTTGCAAGCTTACGGATCCATGAAACCCGGGTTT");
+        c.add_coding(b"ATGAAACCCGGGTTTTAA", 0, 15);
+        c.add_coding(b"ATGCCCAAAGGGTAA", 0, 12);
+        let m = c.model();
+        let chain = |counts: &[u64], codons: &[usize]| {
+            let total = counts.iter().sum::<u64>() as f64 + N_HEXAMERS as f64;
+            let first = |a: usize| (0..64).map(|b| counts[a << 6 | b] as f64 + 1.0).sum::<f64>();
+            let mut lp = (first(codons[0]) / total).ln();
+            for w in codons.windows(2) {
+                lp += ((counts[w[0] << 6 | w[1]] as f64 + 1.0) / first(w[0])).ln();
+            }
+            lp
+        };
+        let seq = b"ATGAAAGGGCCCTTT";
+        let codons: Vec<usize> = (0..5).map(|k| codon_index(seq, 3 * k).unwrap()).collect();
+        let s = m.suffix_scores(seq, 0, 15);
+        for k in 0..5 {
+            let expect = chain(&c.coding, &codons[k..]) - chain(&c.background, &codons[k..]);
+            assert!((s[k] - expect).abs() < 1e-9, "{k}: {} vs {expect}", s[k]);
+        }
     }
 }
