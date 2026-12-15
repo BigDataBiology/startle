@@ -138,7 +138,8 @@ Silver per genome, `coding` → `coding-start`: *B. fragilis* 61.6 → 68.6%,
   on the silver set, by far on *B. fragilis* (non-SD; `atg` 91.4%).
   Upstream signals (RBS, step 3) are the expected fix; a positional prior
   (distance from the most upstream start) is an alternative worth trying.
-- A genome takes about 0.2–1.3 s.
+- A genome takes 0.07–0.8 s of CPU time, 2.4–5× the baselines (see
+  "Speed" below).
 
 ### Phase 4: first-order chain with soft β (the key experiment)
 
@@ -185,6 +186,43 @@ Silver per genome, `coding` → `coding-start`: *B. fragilis* 61.6 → 68.6%,
 - Performance work: memory layout, parallelism across contigs (rayon), and
   speed/memory comparison with Prodigal on large genomes and metagenomes.
 - Python bindings (PyO3/maturin) if useful for the benchmark or for users.
+
+## Speed
+
+Single-worker timing run (startle-benchmarks, startle `1053eaa`,
+2026-12-15): each tool runs 3 times in a row on each genome, and the
+median is kept. CPU time in seconds (user + system; wall time is within
+a few percent, because every tool here runs on one thread, except Balrog,
+which is up to 8% above wall time):
+
+| Genome | Mb | Prodigal | pyrodigal | Balrog | `longest` | `atg` | `coding` | `coding-start` |
+|---|---|---|---|---|---|---|---|---|
+| *P. fluorescens* | 6.06 | 11.5 | 3.85 | 244 | 0.17 | 0.16 | 0.78 | 0.82 |
+| *B. fragilis* | 5.37 | 12.3 | 4.02 | 155 | 0.16 | 0.15 | 0.61 | 0.61 |
+| E. coli K-12 | 4.64 | 6.77 | 2.72 | 144 | 0.13 | 0.12 | 0.54 | 0.58 |
+| *M. tuberculosis* H37Rv | 4.41 | 12.0 | 2.88 | 179 | 0.12 | 0.12 | 0.60 | 0.61 |
+| *R. denitrificans* | 4.33 | 7.27 | 2.83 | 223 | 0.13 | 0.12 | 0.56 | 0.58 |
+| *B. subtilis* | 4.04 | 5.04 | 2.04 | 114 | 0.12 | 0.11 | 0.42 | 0.46 |
+| *C. crescentus* | 4.02 | 5.25 | 2.15 | 132 | 0.11 | 0.10 | 0.48 | 0.48 |
+| *C. glutamicum* | 3.36 | 5.33 | 2.10 | 144 | 0.11 | 0.10 | 0.40 | 0.41 |
+| *S. aureus* | 2.79 | 2.53 | 1.07 | 67 | 0.09 | 0.09 | 0.26 | 0.27 |
+| *N. pharaonis* | 2.75 | 6.79 | 2.36 | 106 | 0.08 | 0.08 | 0.35 | 0.34 |
+| *H. salinarum* | 2.67 | 7.12 | 2.35 | 126 | 0.08 | 0.08 | 0.32 | 0.33 |
+| *S. acidocaldarius* | 2.23 | 3.27 | 1.15 | 42 | 0.07 | 0.07 | 0.20 | 0.22 |
+| *M. genitalium* | 0.58 | 1.05 | 0.47 | 20 | 0.02 | 0.03 | 0.07 | 0.07 |
+| total (Mb/s) | 47.3 | 86 (0.55) | 30 (1.6) | 1696 (0.03) | 1.4 (34) | 1.3 (35) | 5.6 (8.4) | 5.8 (8.2) |
+
+- `coding-start` is 9–22× faster than Prodigal (median 14×) and faster
+  than pyrodigal (4–7×); the baselines are 28–97× faster than Prodigal
+  (median 54×). The self-trained models cost 2.4–5× the baselines
+  (median 4×).
+- pyrodigal is 2.2–4.2× faster than bioconda's Prodigal 2.6.3 (median
+  2.6×), with identical output.
+- Balrog takes 13–31× Prodigal's time (median 21×; 20 s–4 min per genome).
+- Peak RSS: Balrog 1.9 GiB on every genome, pyrodigal 83–248 MB, Prodigal up
+  to 169 MB, startle-coding up to 55 MB. The benchmark's measurement counts
+  the Python parent's memory at fork (about 43 MB), so smaller values only
+  give an upper bound: the baselines use less than 43 MB.
 
 ## `startle --fast`
 
