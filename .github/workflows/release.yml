@@ -1,0 +1,92 @@
+# Pushing a tag vX.Y.Z (matching `version` in Cargo.toml) builds binaries for
+# Linux and macOS and attaches them to a *draft* GitHub release, to be checked
+# and published by hand. Run by hand (workflow_dispatch), it only builds and
+# keeps the archives as workflow artifacts.
+#
+# Binaries are built with the latest stable Rust: recent compilers give a much
+# faster startle (rustc 1.100 is 4-6x faster than 1.85 or 1.98 on E. coli).
+
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches the Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "startle") | .version')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+
+  build:
+    needs: check-version
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # glibc builds on the oldest available runner, for the oldest glibc.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, test: true }
+          # Static: runs on any Linux (about 10-20% slower than glibc).
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-22.04, test: true }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm, test: true }
+          - { target: aarch64-apple-darwin, os: macos-latest, test: true }
+          # Cross-compiled on Apple silicon; not run there.
+          - { target: x86_64-apple-darwin, os: macos-latest, test: false }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Test
+        if: matrix.test
+        run: cargo test --release --locked --target ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          name="startle-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir "$name"
+          cp "target/${{ matrix.target }}/release/startle" README.md LICENSE "$name/"
+          tar czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: startle-${{ matrix.target }}
+          path: startle-*.tar.gz*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --draft --generate-notes --title "startle $GITHUB_REF_NAME" \
+            startle-*.tar.gz startle-*.tar.gz.sha256

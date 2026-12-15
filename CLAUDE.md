@@ -25,8 +25,21 @@ cargo test --test cli rejects_unknown_table # one integration test
 cargo clippy --all-targets -- -D warnings  # CI runs this and cargo test
 ```
 
-Rust ≥ 1.85 (edition 2024). The code is not rustfmt-formatted and CI does not
-check fmt, so don't reformat whole files.
+Rust ≥ 1.85 (edition 2024). Speed depends a lot on the compiler: rustc 1.100
+builds run 4–6× faster than 1.85 or 1.98 builds (same output), so time with a
+recent one.
+
+GitHub Actions (`.github/workflows/`):
+- `ci.yml`: clippy and tests with `--locked` on Linux and macOS (latest
+  stable), plus tests with Rust 1.85, the MSRV (keep it in step with
+  `rust-version` in `Cargo.toml`).
+- `release.yml`: pushing a tag `vX.Y.Z` that matches the `Cargo.toml` version
+  tests and builds binaries for x86-64/ARM64 Linux (glibc, plus static musl on
+  x86-64) and macOS, and attaches `.tar.gz` archives with SHA-256 files to a
+  **draft** release, to be published by hand. Run by hand, it only builds.
+
+The code is not rustfmt-formatted and CI does not check fmt, so don't reformat
+whole files.
 
 ## Output format
 

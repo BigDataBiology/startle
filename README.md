@@ -9,14 +9,22 @@ only (`--model coding`) or with learned start-codon priors too (`--model
 coding-start`). It finds genes about as well as Prodigal, but its starts are
 still clearly worse; see `docs/roadmap.md` for what comes next.
 
-## Build
+## Install
+
+Released versions have prebuilt binaries for Linux (x86-64 and ARM64; the
+`x86_64-unknown-linux-musl` one is static and runs on any Linux, but is about
+10–20% slower) and macOS (Apple silicon and Intel) on the
+[releases page](https://github.com/luispedro/startle/releases).
+
+To build from source:
 
 ```bash
 cargo build --release      # binary at target/release/startle
 cargo test
 ```
 
-Requires Rust 1.85 or newer.
+Requires Rust 1.85 or newer, but use a recent compiler: on E. coli, a build
+with rustc 1.100 runs 4–6× faster than one with 1.85 or 1.98 (same output).
 
 ## Usage
 
