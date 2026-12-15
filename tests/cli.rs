@@ -98,3 +98,27 @@ fn oracle_stops() {
     assert!(!ok);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn coding_model_runs() {
+    // Too little sequence to train on: full mode may call nothing, but it must
+    // run on several contigs. Oracle mode gives one gene per stop, on the
+    // right contig.
+    let seq = format!("{FLANK}GTG{}ATG{}TAAATGAAATAA{FLANK}", "AAA".repeat(30), "AAA".repeat(30));
+    let fasta = format!(">a\n{FLANK}\n>c\n{seq}\n");
+    let (ok, text) = run("coding", &fasta, &["--model", "coding"]);
+    assert!(ok);
+    assert!(text.starts_with(&format!("##gff-version 3\n##sequence-region a 1 12\n##sequence-region c 1 {}\n", seq.len())));
+    let dir = std::env::temp_dir().join(format!("startle-test-coding-input-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stops = dir.join("stops.tsv");
+    std::fs::write(&stops, "c\t+\t201\nc\t+\t210\nc\t+\t150\n").unwrap();
+    let (ok, text) = run("coding-stops", &fasta, &["--model", "coding", "--stops", stops.to_str().unwrap()]);
+    assert!(ok);
+    let lines: Vec<Vec<&str>> =
+        text.lines().filter(|l| !l.starts_with('#')).map(|l| l.split('\t').collect()).collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert_eq!((lines[0][0], lines[0][4], lines[1][0], lines[1][4]), ("c", "201", "c", "210"));
+    assert!(lines[0][8].starts_with("ID=c_1;partial=00;start_type="));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

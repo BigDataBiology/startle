@@ -1,0 +1,414 @@
+//! The α-only model (roadmap Phase 3), so far with coding potential only.
+//!
+//! Every (start, stop) pair of an ORF is a candidate gene, scored by the
+//! [coding LLR](crate::coding) of its body. Candidates scoring at most zero
+//! are dropped. In full mode, the genes are the set of candidates with the
+//! largest total score such that no two overlap by more than
+//! [`MAX_OVERLAP`] bp (an exact weighted-interval DP; see [`decode`]). In
+//! oracle-stop mode, each given stop takes its best-scoring start, whatever
+//! its score.
+//!
+//! Training is self-training (hard EM): the coding model is first trained on
+//! the long genes of the `longest` baseline, then retrained on its own
+//! predictions until the gene set stops changing or after [`MAX_ROUNDS`]
+//! rounds. All contigs are pooled for training. In oracle-stop mode it is
+//! trained on the given stops' genes instead, with their starts re-chosen each
+//! round.
+//!
+//! As in the baselines, an ORF open at its 5' end gives only a 5'-partial gene
+//! from the edge, genes are at least [`MIN_GENE_LEN`] bp in full mode, and
+//! contigs are linear.
+
+use std::collections::HashSet;
+
+use crate::baseline::{self, Gene, MAX_OVERLAP, MIN_GENE_LEN, StartRule};
+use crate::code::GeneticCode;
+use crate::coding::{CodingModel, HexamerCounts};
+use crate::orfs::{self, Orf, StopSite, Strand, reverse_complement};
+
+/// Most training rounds (each: train, then predict).
+pub const MAX_ROUNDS: usize = 5;
+
+/// Shortest baseline gene, in bp, used to train the first coding model.
+pub const MIN_SEED_LEN: usize = 300;
+
+/// A gene with its score.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scored {
+    pub gene: Gene,
+    pub score: f64,
+}
+
+/// A contig with its reverse complement and its ORFs.
+struct Prepared<'a> {
+    seq: &'a [u8],
+    rc: Vec<u8>,
+    orfs: Vec<Orf>,
+}
+
+impl Prepared<'_> {
+    fn strand_seq(&self, s: Strand) -> &[u8] {
+        match s {
+            Strand::Forward => self.seq,
+            Strand::Reverse => &self.rc,
+        }
+    }
+}
+
+fn prepare<'a>(contigs: &[&'a [u8]], code: &GeneticCode, min_len: usize) -> Vec<Prepared<'a>> {
+    contigs.iter().map(|&seq| Prepared { seq, rc: reverse_complement(seq), orfs: orfs::orfs(seq, code, min_len) }).collect()
+}
+
+/// End of the gene body (strand coordinates): before the stop codon, or the
+/// ORF's end if it has none.
+fn body_end(o: &Orf) -> usize {
+    if o.open_3p { o.end } else { o.end - 3 }
+}
+
+/// The candidate genes of one ORF, each with its coding score: one per start
+/// codon (genes from the edge if the ORF is open at its 5' end), at least
+/// `min_len` bp long.
+fn orf_candidates(o: &Orf, seq: &[u8], model: &CodingModel, n: usize, min_len: usize) -> Vec<Scored> {
+    let be = body_end(o);
+    let scores = model.suffix_scores(seq, o.begin, be);
+    let gene = |begin: usize, start_codon| {
+        let (left, right) = orfs::to_contig(o.strand, begin, o.end, n);
+        Gene { strand: o.strand, left, right, partial_5p: o.open_5p, partial_3p: o.open_3p, start_codon }
+    };
+    let mut out = Vec::new();
+    if o.open_5p {
+        if o.end - o.begin >= min_len {
+            out.push(Scored { gene: gene(o.begin, None), score: scores[0] });
+        }
+        return out;
+    }
+    for s in &o.starts {
+        if o.end - s.pos >= min_len {
+            out.push(Scored { gene: gene(s.pos, Some(s.codon)), score: scores[(s.pos - o.begin) / 3] });
+        }
+    }
+    out
+}
+
+/// The set of genes with the largest total score such that no two overlap by
+/// more than [`MAX_OVERLAP`] bp, on either strand. Returned sorted by contig
+/// position. Every gene must be longer than `MAX_OVERLAP`.
+///
+/// As in [`baseline::resolve_overlaps`], two genes overlap by more than
+/// `MAX_OVERLAP` exactly when their intervals shrunk by `MAX_OVERLAP / 2` at
+/// each end overlap at all, so this is weighted interval scheduling on the
+/// shrunk intervals: exact, in O(n log n). Ties go to the set found first in
+/// a deterministic order (by shrunk end, then position), so the result does
+/// not depend on the input order.
+pub fn decode(mut cands: Vec<Scored>) -> Vec<Scored> {
+    const HALF: usize = MAX_OVERLAP / 2;
+    for c in &cands {
+        assert!(c.gene.len() > MAX_OVERLAP, "gene shorter than MAX_OVERLAP");
+    }
+    let key = |c: &Scored| (c.gene.right - HALF, c.gene.left, c.gene.strand == Strand::Reverse);
+    cands.sort_by_key(key);
+    let ends: Vec<usize> = cands.iter().map(|c| c.gene.right - HALF).collect();
+    // best[i]: the best total over the first i candidates; take[i]: whether
+    // candidate i - 1 is in that best set.
+    let mut best = vec![0.0f64; cands.len() + 1];
+    let mut take = vec![false; cands.len() + 1];
+    let mut prev = vec![0usize; cands.len() + 1];
+    for (i, c) in cands.iter().enumerate() {
+        // Candidates whose shrunk interval ends by this one's shrunk start.
+        let p = ends.partition_point(|&e| e <= c.gene.left + HALF);
+        let with = best[p] + c.score;
+        if with > best[i] {
+            best[i + 1] = with;
+            take[i + 1] = true;
+            prev[i + 1] = p;
+        } else {
+            best[i + 1] = best[i];
+        }
+    }
+    let mut out = Vec::new();
+    let mut i = cands.len();
+    while i > 0 {
+        if take[i] {
+            out.push(i - 1);
+            i = prev[i];
+        } else {
+            i -= 1;
+        }
+    }
+    let mut genes: Vec<Scored> = out.into_iter().map(|i| cands[i].clone()).collect();
+    genes.sort_by_key(|c| (c.gene.left, c.gene.right, c.gene.strand == Strand::Reverse));
+    genes
+}
+
+/// Background hexamer counts of all contigs, both strands.
+fn background(prepared: &[Prepared]) -> HexamerCounts {
+    let mut counts = HexamerCounts::new();
+    for p in prepared {
+        counts.add_background(p.seq);
+        counts.add_background(&p.rc);
+    }
+    counts
+}
+
+/// Train on `genes` (per contig): counts their bodies as coding, on top of
+/// `bg`. Partial genes are skipped.
+fn train(bg: &HexamerCounts, prepared: &[Prepared], genes: &[Vec<Scored>]) -> CodingModel {
+    let mut counts = bg.clone();
+    for (p, gs) in prepared.iter().zip(genes) {
+        let n = p.seq.len();
+        for g in gs.iter().map(|s| &s.gene).filter(|g| !g.partial_5p && !g.partial_3p) {
+            let (a, b) = match g.strand {
+                Strand::Forward => (g.left, g.right),
+                Strand::Reverse => (n - g.right, n - g.left),
+            };
+            counts.add_coding(p.strand_seq(g.strand), a, b - 3);
+        }
+    }
+    counts.model()
+}
+
+fn predict_contig(p: &Prepared, model: &CodingModel) -> Vec<Scored> {
+    let n = p.seq.len();
+    let cands = p
+        .orfs
+        .iter()
+        .flat_map(|o| orf_candidates(o, p.strand_seq(o.strand), model, n, MIN_GENE_LEN))
+        .filter(|c| c.score > 0.0)
+        .collect();
+    decode(cands)
+}
+
+/// Run hard EM from the seed gene sets: train, predict with `predict`, repeat
+/// until the prediction stops changing or after [`MAX_ROUNDS`] rounds.
+fn self_train<F>(prepared: &[Prepared], seed: Vec<Vec<Scored>>, predict: F) -> Vec<Vec<Scored>>
+where
+    F: Fn(&Prepared, &CodingModel) -> Vec<Scored>,
+{
+    let bg = background(prepared);
+    let mut genes = seed;
+    for _ in 0..MAX_ROUNDS {
+        let model = train(&bg, prepared, &genes);
+        let next: Vec<Vec<Scored>> = prepared.iter().map(|p| predict(p, &model)).collect();
+        let same = next.len() == genes.len()
+            && next.iter().zip(&genes).all(|(a, b)| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.gene == y.gene));
+        genes = next;
+        if same {
+            break;
+        }
+    }
+    genes
+}
+
+/// Predict the genes of a genome (one or more contigs, trained together).
+/// Returns the genes of each contig, sorted by position.
+pub fn predict(contigs: &[&[u8]], code: &GeneticCode) -> Vec<Vec<Scored>> {
+    let prepared = prepare(contigs, code, MIN_GENE_LEN);
+    let seed = contigs
+        .iter()
+        .map(|seq| {
+            baseline::predict(seq, code, StartRule::Longest)
+                .into_iter()
+                .filter(|g| g.len() >= MIN_SEED_LEN)
+                .map(|gene| Scored { gene, score: 0.0 })
+                .collect()
+        })
+        .collect();
+    self_train(&prepared, seed, predict_contig)
+}
+
+/// Oracle-stop mode: one gene per given stop (`stops[i]` for `contigs[i]`),
+/// its start the one with the best coding score; no length limit, no overlap
+/// resolution. The model is self-trained on these genes. Returns the genes of
+/// each contig sorted by position, and the stops that give no gene (as
+/// [`baseline::predict_at_stops`]).
+pub fn predict_at_stops(contigs: &[&[u8]], code: &GeneticCode, stops: &[Vec<StopSite>]) -> (Vec<Vec<Scored>>, Vec<Vec<StopSite>>) {
+    assert_eq!(contigs.len(), stops.len());
+    let mut prepared = prepare(contigs, code, 0);
+    let mut missing = Vec::new();
+    for (p, given) in prepared.iter_mut().zip(stops) {
+        let n = p.seq.len();
+        let wanted: HashSet<StopSite> = given.iter().copied().collect();
+        let mut found = HashSet::new();
+        p.orfs.retain(|o| {
+            let keep = o.stop_site(n).is_some_and(|s| wanted.contains(&s)) && (o.open_5p || !o.starts.is_empty());
+            if keep {
+                found.insert(o.stop_site(n).unwrap());
+            }
+            keep
+        });
+        let mut seen = HashSet::new();
+        missing.push(given.iter().copied().filter(|s| !found.contains(s) && seen.insert(*s)).collect());
+    }
+    // Seed: the most upstream start of each ORF.
+    let seed = prepared
+        .iter()
+        .map(|p| {
+            let (genes, _) = baseline::predict_at_stops(p.seq, code, StartRule::Longest, &p.orfs.iter().filter_map(|o| o.stop_site(p.seq.len())).collect::<Vec<_>>());
+            genes.into_iter().map(|gene| Scored { gene, score: 0.0 }).collect()
+        })
+        .collect();
+    let genes = self_train(&prepared, seed, |p, model| {
+        let n = p.seq.len();
+        let mut genes: Vec<Scored> = p
+            .orfs
+            .iter()
+            .filter_map(|o| {
+                // The first of the best: ties go to the most upstream start.
+                orf_candidates(o, p.strand_seq(o.strand), model, n, 0)
+                    .into_iter()
+                    .reduce(|best, c| if c.score > best.score { c } else { best })
+            })
+            .collect();
+        genes.sort_by_key(|c| (c.gene.left, c.gene.right, c.gene.strand == Strand::Reverse));
+        genes
+    });
+    (genes, missing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::code::StartCodon::Atg;
+
+    fn scored(strand: Strand, left: usize, right: usize, score: f64) -> Scored {
+        Scored { gene: Gene { strand, left, right, partial_5p: false, partial_3p: false, start_codon: Some(Atg) }, score }
+    }
+
+    /// Brute force over all subsets, for small inputs.
+    fn brute_force(cands: &[Scored]) -> f64 {
+        let n = cands.len();
+        let mut best = 0.0f64;
+        for mask in 0u32..(1 << n) {
+            let set: Vec<&Scored> = (0..n).filter(|i| mask >> i & 1 == 1).map(|i| &cands[i]).collect();
+            let ok = set.iter().enumerate().all(|(i, a)| {
+                set[i + 1..].iter().all(|b| a.gene.right.min(b.gene.right).saturating_sub(a.gene.left.max(b.gene.left)) <= MAX_OVERLAP)
+            });
+            if ok {
+                best = best.max(set.iter().map(|c| c.score).sum());
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn decode_small_cases() {
+        use Strand::*;
+        // Two small genes beat one big one that overlaps both.
+        let a = scored(Forward, 0, 300, 5.0);
+        let b = scored(Reverse, 200, 600, 8.0);
+        let c = scored(Forward, 500, 800, 5.0);
+        assert_eq!(decode(vec![b.clone(), c.clone(), a.clone()]), vec![a.clone(), c.clone()]);
+        // Overlaps up to the limit are allowed.
+        let d = scored(Reverse, 300 - MAX_OVERLAP, 500, 1.0);
+        assert_eq!(decode(vec![d.clone(), a.clone()]), vec![a.clone(), d.clone()]);
+        let e = scored(Reverse, 300 - MAX_OVERLAP - 1, 500, 1.0);
+        assert_eq!(decode(vec![e, a.clone()]), vec![a.clone()]);
+        assert!(decode(vec![]).is_empty());
+    }
+
+    #[test]
+    fn decode_matches_brute_force() {
+        let mut state = 3u64;
+        let mut next = |m: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % m
+        };
+        for _ in 0..300 {
+            let n = 1 + next(10) as usize;
+            let cands: Vec<Scored> = (0..n)
+                .map(|_| {
+                    let left = next(1000) as usize;
+                    let len = 61 + next(400) as usize;
+                    let strand = if next(2) == 0 { Strand::Forward } else { Strand::Reverse };
+                    scored(strand, left, left + len, 1.0 + next(100) as f64)
+                })
+                .collect();
+            let got = decode(cands.clone());
+            let total: f64 = got.iter().map(|c| c.score).sum();
+            assert_eq!(total, brute_force(&cands));
+            for (i, a) in got.iter().enumerate() {
+                for b in &got[i + 1..] {
+                    assert!(a.gene.right.min(b.gene.right).saturating_sub(a.gene.left.max(b.gene.left)) <= MAX_OVERLAP);
+                }
+            }
+        }
+    }
+
+    /// A random "genome": genes with a codon usage biased towards a few
+    /// codons, separated by random intergenic sequence. Returns the sequence
+    /// and the genes' contig intervals (forward strand, including the stop).
+    fn synthetic_genome(state: &mut u64) -> (Vec<u8>, Vec<(usize, usize)>) {
+        let mut rnd = |m: u64| {
+            *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (*state >> 33) % m
+        };
+        // Codon usage: every sense codon, the first of each group of four
+        // (in index order) five times as likely as the rest. Using every codon
+        // gives the antisense frames stops at about the random rate.
+        let code = GeneticCode::new(11).unwrap();
+        let mut codons: Vec<[u8; 3]> = Vec::new();
+        for c in 0..64usize {
+            let codon = [b"ACGT"[c >> 4], b"ACGT"[(c >> 2) & 3], b"ACGT"[c & 3]];
+            if !code.is_stop_at(&codon, 0) {
+                for _ in 0..(if c % 4 == 0 { 5 } else { 1 }) {
+                    codons.push(codon);
+                }
+            }
+        }
+        let mut seq = Vec::new();
+        let mut genes = Vec::new();
+        for _ in 0..40 {
+            for _ in 0..(50 + rnd(100)) {
+                seq.push(b"ACGT"[rnd(4) as usize]);
+            }
+            let left = seq.len();
+            seq.extend_from_slice(b"ATG");
+            for _ in 0..(100 + rnd(200)) {
+                seq.extend_from_slice(&codons[rnd(codons.len() as u64) as usize]);
+            }
+            seq.extend_from_slice(b"TAA");
+            genes.push((left, seq.len()));
+        }
+        (seq, genes)
+    }
+
+    #[test]
+    fn finds_synthetic_genes() {
+        let code = GeneticCode::new(11).unwrap();
+        let mut state = 5;
+        let (seq, truth) = synthetic_genome(&mut state);
+        let genes = predict(&[&seq], &code);
+        let stops: HashSet<(Strand, usize)> = genes[0].iter().map(|s| (s.gene.strand, s.gene.right)).collect();
+        let found = truth.iter().filter(|&&(_, r)| stops.contains(&(Strand::Forward, r))).count();
+        assert!(found >= truth.len() - 1, "found {found} of {}", truth.len());
+        // Few genes other than the planted ones.
+        assert!(genes[0].len() <= truth.len() + 4, "{} genes", genes[0].len());
+        for g in &genes[0] {
+            assert!(g.score > 0.0 && g.gene.len() >= MIN_GENE_LEN);
+        }
+
+        // Oracle mode on the true stops. Coding potential alone places starts
+        // only roughly (no start-codon priors or RBS yet): with uniform random
+        // upstream sequence, about 60% are exact here, the rest mostly too
+        // long.
+        let sites: Vec<StopSite> = truth.iter().map(|&(_, r)| StopSite { strand: Strand::Forward, pos: r }).collect();
+        let (oracle, missing) = predict_at_stops(&[&seq], &code, std::slice::from_ref(&sites));
+        assert!(missing[0].is_empty());
+        assert_eq!(oracle[0].len(), truth.len());
+        let exact = oracle[0].iter().zip(&truth).filter(|(g, t)| g.gene.left == t.0).count();
+        assert!(exact >= truth.len() / 2, "{exact} exact starts of {}", truth.len());
+    }
+
+    #[test]
+    fn oracle_missing_stops() {
+        let code = GeneticCode::new(11).unwrap();
+        let seq = b"TAAATGAAAGTGAAATAACCCCCCTAACC";
+        let plus = StopSite { strand: Strand::Forward, pos: 18 };
+        let no_start = StopSite { strand: Strand::Forward, pos: 27 };
+        let not_a_stop = StopSite { strand: Strand::Forward, pos: 15 };
+        let (genes, missing) = predict_at_stops(&[seq], &code, &[vec![not_a_stop, plus, no_start, plus]]);
+        assert_eq!(genes[0].len(), 1);
+        assert_eq!((genes[0][0].gene.left, genes[0][0].gene.right), (3, 18));
+        assert_eq!(missing[0], vec![not_a_stop, no_start]);
+    }
+}

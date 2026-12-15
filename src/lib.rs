@@ -1,11 +1,14 @@
 //! startle: a gene predictor for microbial genomes.
 //!
-//! So far: translation tables ([`code`]), ORF enumeration ([`orfs`]) and the
-//! trivial baselines ([`baseline`]).
+//! So far: translation tables ([`code`]), ORF enumeration ([`orfs`]), the
+//! trivial baselines ([`baseline`]) and the Phase 3 model ([`predict`]) with
+//! coding potential ([`coding`]).
 
 pub mod baseline;
 pub mod code;
+pub mod coding;
 pub mod orfs;
+pub mod predict;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};

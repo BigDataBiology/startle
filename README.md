@@ -3,9 +3,10 @@
 A gene predictor for microbial genomes that aims to improve on Prodigal,
 especially in the choice of translation start sites.
 
-**Status: early development.** So far there are only trivial baselines
-(`--model longest` and `--model atg`), far below Prodigal; see
-`docs/roadmap.md` for what comes next.
+**Status: early development.** So far there are trivial baselines
+(`--model longest` and `--model atg`) and a first model with coding potential
+only (`--model coding`). It finds genes about as well as Prodigal, but its
+starts are still far worse; see `docs/roadmap.md` for what comes next.
 
 ## Build
 
@@ -27,7 +28,7 @@ startle -i genome.fna[.gz] -o genes.gff -g 11
 | `-i`, `--input` | FASTA, optionally gzipped: one genome, possibly several contigs |
 | `-o`, `--output` | output GFF3 |
 | `-g`, `--table` | translation table: 11 (default), 4 or 25 |
-| `--model` | `longest` (default; most upstream start of each ORF) or `atg` (most upstream ATG, else GTG/TTG); both keep genes ≥ 90 bp and resolve overlaps greedily by length |
+| `--model` | `longest` (default; most upstream start of each ORF) or `atg` (most upstream ATG, else GTG/TTG): baselines that keep genes ≥ 90 bp and resolve overlaps greedily by length. `coding`: genes ≥ 90 bp scored by a self-trained hexamer coding log-likelihood ratio; the non-overlapping set with the best total score |
 | `--stops` | oracle-stop mode: one gene per stop in this file, with only its start chosen by `--model` (no length limit, no overlap resolution). Tab-separated: sequence ID, strand (`+`/`-`), 1-based coordinate of the stop codon's last base on its strand (the GFF end on `+`, the GFF start on `-`); `#` lines are comments. Stops that give no gene are reported on stderr |
 
 Output: GFF3 with `CDS` features in 1-based inclusive coordinates that

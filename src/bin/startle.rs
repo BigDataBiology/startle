@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
-use startle::baseline::{self, StartRule};
+use startle::baseline::{self, Gene, StartRule};
+use startle::{StopSite, predict};
 
 /// Gene-calling model.
 #[derive(Clone, Copy, ValueEnum)]
@@ -14,6 +15,9 @@ enum Model {
     Longest,
     /// Baseline: as `longest`, but the most upstream ATG if there is one.
     Atg,
+    /// Coding potential only (hexamer log-likelihood ratio, self-trained):
+    /// the non-overlapping set of genes with the best total score.
+    Coding,
 }
 
 /// Predict protein-coding genes in a microbial genome.
@@ -43,10 +47,6 @@ struct Args {
 fn main() -> Result<()> {
     let args = Args::parse();
     let code = startle::GeneticCode::new(args.table)?;
-    let rule = match args.model {
-        Model::Longest => StartRule::Longest,
-        Model::Atg => StartRule::Atg,
-    };
     let mut stops = match &args.stops {
         Some(p) => {
             let f = File::open(p).with_context(|| format!("cannot open {}", p.display()))?;
@@ -59,29 +59,42 @@ fn main() -> Result<()> {
         .with_context(|| format!("cannot create {}", args.output.display()))?;
     let mut out = BufWriter::new(file);
     startle::write_gff_header(&mut out, &contigs)?;
-    let mut unmatched = 0;
-    for c in &contigs {
-        let genes = match &mut stops {
-            None => baseline::predict(&c.seq, &code, rule),
-            Some(stops) => {
-                let given = stops.remove(&c.id).unwrap_or_default();
-                let (genes, missing) = baseline::predict_at_stops(&c.seq, &code, rule, &given);
-                if let Some(s) = missing.first() {
-                    eprintln!(
-                        "startle: warning: {} stop(s) on {} give no gene (no stop codon there in table {}, \
-                         or no start codon upstream), e.g. {} {}",
-                        missing.len(),
-                        c.id,
-                        args.table,
-                        s.strand.as_str(),
-                        s.pos
-                    );
-                    unmatched += missing.len();
+    // Per contig: the stops given (oracle mode), the genes and the stops that
+    // give none.
+    let given: Option<Vec<Vec<StopSite>>> =
+        stops.as_mut().map(|s| contigs.iter().map(|c| s.remove(&c.id).unwrap_or_default()).collect());
+    let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
+    let (genes, missing): (Vec<Vec<Gene>>, Vec<Vec<StopSite>>) = match (args.model, &given) {
+        (Model::Coding, None) => (predict::predict(&seqs, &code).into_iter().map(unscored).collect(), vec![]),
+        (Model::Coding, Some(given)) => {
+            let (genes, missing) = predict::predict_at_stops(&seqs, &code, given);
+            (genes.into_iter().map(unscored).collect(), missing)
+        }
+        (Model::Longest | Model::Atg, _) => {
+            let rule = if matches!(args.model, Model::Longest) { StartRule::Longest } else { StartRule::Atg };
+            match &given {
+                None => (seqs.iter().map(|s| baseline::predict(s, &code, rule)).collect(), vec![]),
+                Some(given) => {
+                    seqs.iter().zip(given).map(|(s, g)| baseline::predict_at_stops(s, &code, rule, g)).unzip()
                 }
-                genes
             }
-        };
-        startle::write_gff_genes(&mut out, &c.id, &genes)?;
+        }
+    };
+    let mut unmatched = 0;
+    for (i, c) in contigs.iter().enumerate() {
+        if let Some(s) = missing.get(i).and_then(|m| m.first()) {
+            eprintln!(
+                "startle: warning: {} stop(s) on {} give no gene (no stop codon there in table {}, \
+                 or no start codon upstream), e.g. {} {}",
+                missing[i].len(),
+                c.id,
+                args.table,
+                s.strand.as_str(),
+                s.pos
+            );
+            unmatched += missing[i].len();
+        }
+        startle::write_gff_genes(&mut out, &c.id, &genes[i])?;
     }
     out.flush()?;
     if let Some(stops) = &stops {
@@ -96,4 +109,8 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn unscored(genes: Vec<predict::Scored>) -> Vec<Gene> {
+    genes.into_iter().map(|s| s.gene).collect()
 }

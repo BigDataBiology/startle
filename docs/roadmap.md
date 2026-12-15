@@ -85,6 +85,31 @@ Decoding:
 **Exit:** α-only results across the Phase 1–2 genomes, with an ablation showing
 the contribution of each feature.
 
+Status (2026-12-15): step 1, coding potential, is done (`--model coding`),
+with the hard-EM loop and both decoders already in place: an in-frame
+hexamer LLR against an all-frames background, self-trained from the
+`longest` baseline's genes ≥ 300 bp (at most 5 rounds); in full mode every
+(start, stop) pair is a candidate and the decoder is the exact weighted
+interval DP. Standalone (benchmark evaluator, not yet a benchmark run), full
+mode, 3′ sensitivity / precision / start accuracy on verified starts (`atg`
+baseline start accuracy; Prodigal's):
+
+| Genome | 3′ sens. | 3′ prec. | Start acc. | `atg` | Prodigal |
+|---|---|---|---|---|---|
+| E. coli K-12 | 95.9% | 80.4% | 73.7% | 75% | 97.7% |
+| *M. tuberculosis* H37Rv | 96.6% | 79.5% | 66.8% | 58% | 89.0% |
+| *R. denitrificans* | 97.5% | 85.7% | 70.9% | 77% | 95.1% |
+| *H. salinarum* | 93.1% | 91.0% | 80.8% | 81% | 97.2% |
+| *N. pharaonis* | 98.5% | 94.2% | 88.3% | 87% | 98.4% |
+
+On the other genomes 3′ sensitivity is 93.6–99.4% and precision 72–93%
+(baselines: precision 37–68%); silver start accuracy is 62% (*B. fragilis*),
+66% (*C. glutamicum*) and 82% (*S. acidocaldarius*). Oracle-stop start
+accuracy is within about 2 points of full mode. Wrong starts are mostly too
+short in high-GC genomes and split evenly elsewhere: coding potential alone
+does not place starts; that is the job of steps 2 and 3. A genome takes
+1–9 s.
+
 ### Phase 4: first-order chain with soft β (the key experiment)
 
 - A gene-level chain DP over (start, stop) candidates with a look-back window.
