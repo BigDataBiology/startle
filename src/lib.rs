@@ -7,13 +7,15 @@ pub mod baseline;
 pub mod code;
 pub mod orfs;
 
-use std::io::Write;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
 pub use baseline::Gene;
 pub use code::{GeneticCode, SUPPORTED_TABLES};
+pub use orfs::{StopSite, Strand};
 
 /// One input sequence (contig, chromosome or plasmid).
 pub struct Contig {
@@ -39,6 +41,37 @@ pub fn read_fasta(path: &Path) -> Result<Vec<Contig>> {
         contigs.push(Contig { id, seq });
     }
     Ok(contigs)
+}
+
+/// Read a stop list for oracle-stop mode, grouped by sequence ID (in file
+/// order within each). Tab-separated, one stop per line: sequence ID, strand
+/// (`+` or `-`) and the 1-based coordinate of the stop codon's last base on
+/// its strand (see [`StopSite`]: the GFF `end` on `+`, the GFF `start` on
+/// `-`). Empty lines and lines starting with `#` are ignored.
+pub fn read_stops<R: std::io::Read>(input: R) -> Result<HashMap<String, Vec<StopSite>>> {
+    let mut out: HashMap<String, Vec<StopSite>> = HashMap::new();
+    for (i, line) in BufReader::new(input).lines().enumerate() {
+        let line = line?;
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [seqid, strand, pos] = fields[..] else {
+            bail!("line {}: expected 3 tab-separated fields (seqid, strand, stop), got {}", i + 1, fields.len());
+        };
+        let strand = match strand {
+            "+" => Strand::Forward,
+            "-" => Strand::Reverse,
+            _ => bail!("line {}: strand must be + or -, not {strand:?}", i + 1),
+        };
+        let pos: usize = pos.parse().with_context(|| format!("line {}: invalid stop coordinate {pos:?}", i + 1))?;
+        if pos == 0 {
+            bail!("line {}: stop coordinates are 1-based", i + 1);
+        }
+        out.entry(seqid.to_string()).or_default().push(StopSite { strand, pos });
+    }
+    Ok(out)
 }
 
 /// Write the GFF3 header (version and one sequence-region per contig).
@@ -75,7 +108,6 @@ pub fn write_gff_genes<W: Write>(out: &mut W, contig_id: &str, genes: &[Gene]) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::orfs::Strand;
 
     #[test]
     fn gff_lines() {
@@ -100,6 +132,21 @@ mod tests {
              c\tstartle\tCDS\t101\t190\t.\t-\t0\tID=c_2;partial=01;start_type=Edge\n\
              c\tstartle\tCDS\t201\t302\t.\t-\t0\tID=c_3;partial=10;start_type=GTG\n"
         );
+    }
+
+    #[test]
+    fn stop_lists() {
+        let text = "# comment\nc1\t+\t300\n\nc2\t-\t1\r\nc1\t-\t42\n";
+        let m = read_stops(text.as_bytes()).unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!(
+            m["c1"],
+            vec![StopSite { strand: Strand::Forward, pos: 300 }, StopSite { strand: Strand::Reverse, pos: 42 }]
+        );
+        assert_eq!(m["c2"], vec![StopSite { strand: Strand::Reverse, pos: 1 }]);
+        for bad in ["c1\t+\n", "c1\t.\t3\n", "c1\t+\tx\n", "c1\t+\t0\n", "c1 + 3\n"] {
+            assert!(read_stops(bad.as_bytes()).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

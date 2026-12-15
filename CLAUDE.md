@@ -39,9 +39,15 @@ Model variants are selected by CLI flags in one binary, not separate programs.
 ## Architecture
 
 - `src/bin/startle.rs`: clap CLI (`-i`, `-o`, `-g` table, `--model`, `--stops`
-  oracle-stop file, unused so far). Keep it thin; logic belongs in the library.
+  oracle-stop file). Keep it thin; logic belongs in the library.
 - `src/lib.rs`: FASTA reading (needletail; sequences upper-cased, ID = first
-  header word) and GFF writing.
+  header word), stop-list reading and GFF writing.
+- Oracle-stop mode (`--stops`): a stop is a `StopSite` (`orfs.rs`): strand
+  plus the 1-based contig coordinate of the stop codon's last base on its
+  strand, i.e. the GFF `end` on `+` and the GFF `start` on `-`. The file is a
+  TSV `seqid strand stop`. Each given stop gets one gene (its start by the
+  model's rule; no length limit, no overlap resolution); stops that give none
+  are warned about on stderr, not errors.
 - `src/code.rs`: translation tables **as data** (stop set + start set; tables
   11, 4, 25). Codons are 2-bit indices 0..64 (A=0, C=1, G=2, T=3, first base
   most significant); a codon containing a non-ACGT base is neither start nor
@@ -63,6 +69,7 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   upstream start; 5'-open ORFs give a partial gene from the edge), genes
   ≥ 90 bp, then greedy overlap resolution, longest first, allowing overlaps up
   to 60 bp on either strand (Prodigal's same-strand limit).
+  `predict_at_stops` is the oracle-stop version: the start rule alone.
 - Tests: unit tests per module, including invariants checked on random
   sequences in `orfs.rs`; CLI tests in `tests/cli.rs` run the built binary.
 

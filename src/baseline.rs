@@ -10,10 +10,10 @@
 //! Without any allowance, the common 1- and 4-bp overlaps of operon genes
 //! (`ATGA`, `TGATG`) would make one of each pair lose.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::code::{GeneticCode, StartCodon};
-use crate::orfs::{self, Orf, Strand};
+use crate::orfs::{self, Orf, StopSite, Strand};
 
 /// Shortest gene kept, in bp, including the stop codon.
 pub const MIN_GENE_LEN: usize = 90;
@@ -130,6 +130,33 @@ pub fn resolve_overlaps(mut genes: Vec<Gene>) -> Vec<Gene> {
 /// Predict the genes of one contig with a baseline.
 pub fn predict(seq: &[u8], code: &GeneticCode, rule: StartRule) -> Vec<Gene> {
     resolve_overlaps(candidates(seq, code, rule))
+}
+
+/// Oracle-stop mode: one gene per given stop, with its start chosen by
+/// `rule`. No minimum length and no overlap resolution: the stops are taken to
+/// be real genes. Returns the genes sorted by contig position, and the given
+/// stops that give no gene, in input order: those that are not a stop codon
+/// ending an ORF in this table, or that end an ORF closed at its 5' end with
+/// no start codon. Duplicate stops count once.
+pub fn predict_at_stops(seq: &[u8], code: &GeneticCode, rule: StartRule, stops: &[StopSite]) -> (Vec<Gene>, Vec<StopSite>) {
+    let n = seq.len();
+    let wanted: HashSet<StopSite> = stops.iter().copied().collect();
+    let mut found = HashSet::new();
+    let mut genes = Vec::new();
+    for o in orfs::orfs(seq, code, 0) {
+        let Some(site) = o.stop_site(n) else { continue };
+        if !wanted.contains(&site) {
+            continue;
+        }
+        let Some((begin, start_codon)) = choose_start(&o, rule) else { continue };
+        let (left, right) = orfs::to_contig(o.strand, begin, o.end, n);
+        genes.push(Gene { strand: o.strand, left, right, partial_5p: o.open_5p, partial_3p: false, start_codon });
+        found.insert(site);
+    }
+    genes.sort_by_key(|g| (g.left, g.right, g.strand == Strand::Reverse));
+    let mut seen = HashSet::new();
+    let missing = stops.iter().copied().filter(|s| !found.contains(s) && seen.insert(*s)).collect();
+    (genes, missing)
 }
 
 #[cfg(test)]
@@ -257,6 +284,67 @@ mod tests {
                 if len >= 5000 {
                     assert!(!genes.is_empty());
                 }
+            }
+        }
+    }
+    #[test]
+    fn oracle_stops() {
+        use Strand::*;
+        let code = t11();
+        // + : TAA ATG AAA GTG AAA TAA (stop ends at 18, 1-based); a short ORF
+        // that the baselines would drop. Then a TAA whose ORF has no start.
+        let seq = b"TAAATGAAAGTGAAATAACCCCCCTAACC";
+        let n = seq.len();
+        let plus = StopSite { strand: Forward, pos: 18 };
+        let no_start = StopSite { strand: Forward, pos: 27 };
+        let not_a_stop = StopSite { strand: Forward, pos: 15 };
+        let stops = [not_a_stop, plus, no_start, plus];
+        let (genes, missing) = predict_at_stops(seq, &code, StartRule::Longest, &stops);
+        assert_eq!(genes, vec![Gene { strand: Forward, left: 3, right: 18, partial_5p: false, partial_3p: false, start_codon: Some(Atg) }]);
+        assert_eq!(missing, vec![not_a_stop, no_start]);
+        // The same contig reverse-complemented: the gene is on '-', its stop at
+        // the GFF start.
+        let rc = reverse_complement(seq);
+        let minus = StopSite { strand: Reverse, pos: n - 18 + 1 };
+        let (genes, missing) = predict_at_stops(&rc, &code, StartRule::Longest, &[minus]);
+        assert_eq!(genes, vec![Gene { strand: Reverse, left: n - 18, right: n - 3, partial_5p: false, partial_3p: false, start_codon: Some(Atg) }]);
+        assert!(missing.is_empty());
+        // `atg` takes the most upstream ATG, after the GTG here.
+        let seq = b"TAAGTGAAAATGAAATAA";
+        let s = StopSite { strand: Forward, pos: 18 };
+        let (g, _) = predict_at_stops(seq, &code, StartRule::Longest, &[s]);
+        assert_eq!((g[0].left, g[0].start_codon), (3, Some(Gtg)));
+        let (g, _) = predict_at_stops(seq, &code, StartRule::Atg, &[s]);
+        assert_eq!((g[0].left, g[0].start_codon), (9, Some(Atg)));
+        // Open at 5': a partial gene from the edge.
+        let (g, _) = predict_at_stops(b"AAAAAATAA", &code, StartRule::Longest, &[s_at(9)]);
+        assert_eq!(g, vec![Gene { strand: Forward, left: 0, right: 9, partial_5p: true, partial_3p: false, start_codon: None }]);
+    }
+
+    fn s_at(pos: usize) -> StopSite {
+        StopSite { strand: Strand::Forward, pos }
+    }
+
+    #[test]
+    fn oracle_stops_match_baseline_genes() {
+        // Given the stops of the baseline's own genes, oracle mode gives back
+        // exactly those genes (only closed ORFs: open-3' genes have no stop).
+        let mut state = 11;
+        let code = t11();
+        for len in [500, 5000, 20000] {
+            let seq = random_seq(len, &mut state);
+            for rule in [StartRule::Longest, StartRule::Atg] {
+                let genes: Vec<Gene> = predict(&seq, &code, rule).into_iter().filter(|g| !g.partial_3p).collect();
+                let stops: Vec<StopSite> = genes
+                    .iter()
+                    .map(|g| match g.strand {
+                        Strand::Forward => StopSite { strand: g.strand, pos: g.right },
+                        Strand::Reverse => StopSite { strand: g.strand, pos: g.left + 1 },
+                    })
+                    .collect();
+                let (oracle, missing) = predict_at_stops(&seq, &code, rule, &stops);
+                assert!(missing.is_empty());
+                assert_eq!(oracle, genes);
             }
         }
     }

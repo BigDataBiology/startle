@@ -28,7 +28,7 @@ startle -i genome.fna[.gz] -o genes.gff -g 11
 | `-o`, `--output` | output GFF3 |
 | `-g`, `--table` | translation table: 11 (default), 4 or 25 |
 | `--model` | `longest` (default; most upstream start of each ORF) or `atg` (most upstream ATG, else GTG/TTG); both keep genes ≥ 90 bp and resolve overlaps greedily by length |
-| `--stops` | oracle-stop mode: a file of known stops; only start sites are chosen (not used yet) |
+| `--stops` | oracle-stop mode: one gene per stop in this file, with only its start chosen by `--model` (no length limit, no overlap resolution). Tab-separated: sequence ID, strand (`+`/`-`), 1-based coordinate of the stop codon's last base on its strand (the GFF end on `+`, the GFF start on `-`); `#` lines are comments. Stops that give no gene are reported on stderr |
 
 Output: GFF3 with `CDS` features in 1-based inclusive coordinates that
 **include the stop codon**, with Prodigal-style `partial=XY` (the gene runs off

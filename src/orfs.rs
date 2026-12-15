@@ -24,7 +24,7 @@ use crate::code::{GeneticCode, StartCodon};
 /// ambiguous base is neither a start nor a stop.
 pub const MIN_GAP: usize = 50;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Strand {
     Forward,
     Reverse,
@@ -74,6 +74,30 @@ impl Orf {
         } else {
             self.starts.first().map_or(0, |s| self.end - s.pos)
         }
+    }
+}
+
+/// A stop given in oracle-stop mode, on the contig: strand and the 1-based
+/// coordinate of the stop codon's last base, read 5' to 3' on its strand.
+/// That is the GFF `end` of a `+` gene and the GFF `start` of a `-` gene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StopSite {
+    pub strand: Strand,
+    pub pos: usize,
+}
+
+impl Orf {
+    /// The stop of this ORF as a [`StopSite`] on a contig of length `len`, or
+    /// None if it has no stop (`open_3p`).
+    pub fn stop_site(&self, len: usize) -> Option<StopSite> {
+        if self.open_3p {
+            return None;
+        }
+        let pos = match self.strand {
+            Strand::Forward => self.end,
+            Strand::Reverse => len - self.end + 1,
+        };
+        Some(StopSite { strand: self.strand, pos })
     }
 }
 

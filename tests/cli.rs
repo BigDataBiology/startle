@@ -72,3 +72,29 @@ fn reverse_strand_gene() {
     assert_eq!(f[6], "-");
     assert_eq!((f[3].parse::<usize>().unwrap(), f[4].parse::<usize>().unwrap()), (n - 201 + 1, n - 13 + 1));
 }
+
+#[test]
+fn oracle_stops() {
+    // The two-start gene (stop ending at 201) plus a short ORF that the
+    // baselines would drop: ATG AAA TAA right after the gene's stop.
+    let seq = format!("{FLANK}GTG{}ATG{}TAAATGAAATAA{FLANK}", "AAA".repeat(30), "AAA".repeat(30));
+    let dir = std::env::temp_dir().join(format!("startle-test-stops-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stops = dir.join("stops.tsv");
+    // 210 ends the short ORF; 150 is no stop; c2 is not in the input.
+    std::fs::write(&stops, "# seqid strand stop\nc\t+\t201\nc\t+\t210\nc\t+\t150\nc2\t-\t5\n").unwrap();
+    for (model, left, start_type) in [("longest", 13, "GTG"), ("atg", 106, "ATG")] {
+        let (ok, text) = run(&format!("stops-{model}"), &format!(">c\n{seq}\n"),
+                             &["--model", model, "--stops", stops.to_str().unwrap()]);
+        assert!(ok);
+        let lines: Vec<Vec<&str>> =
+            text.lines().filter(|l| !l.starts_with('#')).map(|l| l.split('\t').collect()).collect();
+        assert_eq!(lines.len(), 2, "{model}: {text}");
+        assert_eq!((lines[0][3], lines[0][4], lines[0][8]),
+                   (left.to_string().as_str(), "201", format!("ID=c_1;partial=00;start_type={start_type}").as_str()));
+        assert_eq!((lines[1][3], lines[1][4]), ("202", "210"));
+    }
+    let (ok, _) = run("stops-bad", ">c\nACGT\n", &["--stops", dir.join("missing.tsv").to_str().unwrap()]);
+    assert!(!ok);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

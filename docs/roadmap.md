@@ -53,7 +53,13 @@ on verified starts, `longest` / `atg` (Prodigal): E. coli 64% / 75% (98%),
 *H. salinarum* 50% / 81% (97%), *N. pharaonis* 65% / 87% (98%). 3′
 sensitivity 51–97%, precision 37–68%. On *M. genitalium*, table 11 instead
 of 4 gives 1564 instead of 657 genes (median length 207 vs 675 bp). Not done
-yet: oracle-stop mode and circular replicons.
+yet: circular replicons.
+
+Oracle-stop mode (`--stops`) is done too: one gene per given stop, its start
+by the `--model` rule. Given the stops of all reference, verified and silver
+genes, every verified and silver stop gives a gene, and start accuracy is
+within about 3 points of full mode (the rules are per ORF; only which genes
+are found differs).
 
 ### Phase 3: α-only model with self-training
 
