@@ -110,6 +110,28 @@ short in high-GC genomes and split evenly elsewhere: coding potential alone
 does not place starts; that is the job of steps 2 and 3. A genome takes
 1–9 s.
 
+Step 2, start-codon priors, is done (`--model coding-start`): per codon
+type, `ln P(type | gene start) − ln P(type | candidate start of a gene's
+ORF)`, added to the coding score. It is learned in the hard-EM loop from
+the second round on (flat in the first, as the seed's starts are the
+`longest` rule's). Standalone, start accuracy on verified starts, full mode
+(`coding` → `coding-start`):
+
+| Genome | `coding` | `coding-start` | Prodigal |
+|---|---|---|---|
+| E. coli K-12 | 73.7% | 78.7% | 97.7% |
+| *M. tuberculosis* H37Rv | 66.8% | 72.8% | 89.0% |
+| *R. denitrificans* | 70.9% | 78.5% | 95.1% |
+| *H. salinarum* | 80.8% | 89.8% | 97.2% |
+| *N. pharaonis* | 88.3% | 92.4% | 98.4% |
+
+Silver: *B. fragilis* 61.6 → 68.6%, *C. glutamicum* 66.4 → 71.4%,
+*S. acidocaldarius* 82.4 → 85.5%. Oracle-stop mode gains as much (e.g.
+E. coli 74.8 → 80.6%). 3′ sensitivity is unchanged (±0.2 points) and
+precision changes by −0.2 to +1.2 points. Both kinds of error shrink, too-long starts most; the
+remaining errors are mostly too short (e.g. Mtb: 50 too long, 138 too
+short), which is what an RBS term (step 3) should address.
+
 ### Phase 4: first-order chain with soft β (the key experiment)
 
 - A gene-level chain DP over (start, stop) candidates with a look-back window.

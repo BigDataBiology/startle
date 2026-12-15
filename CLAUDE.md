@@ -7,8 +7,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 startle is a Rust gene predictor for microbial genomes that aims to beat
 Prodigal, mainly at choosing translation start sites. It is early-stage: so far it
 has translation tables, ORF enumeration, two trivial baselines
-(`--model longest|atg`) and the first step of the Phase 3 model, coding
-potential only (`--model coding`).
+(`--model longest|atg`) and the first steps of the Phase 3 model: coding
+potential (`--model coding`) and learned start-codon priors on top of it
+(`--model coding-start`).
 
 `docs/roadmap.md` has the phased plan (the current phase is Phase 3: the α-only
 model, one feature at a time); `docs/design-notes.md` the modelling background (start selection
@@ -75,13 +76,19 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   (coding: codon-aligned hexamers of training genes; background: all
   hexamers of both strands). `suffix_scores` gives the score of every start
   of an ORF in one pass.
-- `src/predict.rs`: the Phase 3 model (`--model coding`). Every (start, stop)
+- `src/starts.rs`: start-codon priors, one weight per ATG/GTG/TTG: the log
+  ratio of its frequency among gene starts to that among the candidate
+  starts of the genes' ORFs.
+- `src/predict.rs`: the Phase 3 model (`--model coding`, `coding-start`).
+  Which features are on is a `Features` value; each feature is its own
+  `--model` variant, so the ablation can show what it adds. Every (start, stop)
   candidate ≥ 90 bp with a positive score; full mode takes the best-scoring
   set with overlaps ≤ 60 bp (`decode`: exact weighted interval scheduling on
   intervals shrunk by 30 bp at each end); oracle mode the best start per
   stop. Self-trained (hard EM, ≤ 5 rounds, all contigs pooled) from the
   `longest` baseline's genes ≥ 300 bp, or in oracle mode from the given
-  stops' genes. It predicts a whole genome at once, not contig by contig.
+  stops' genes; the start prior is flat in the first round and learned from
+  the predictions after that. It predicts a whole genome at once, not contig by contig.
 - Tests: unit tests per module, including invariants checked on random
   sequences in `orfs.rs`; CLI tests in `tests/cli.rs` run the built binary.
 

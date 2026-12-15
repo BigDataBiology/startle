@@ -2,13 +2,14 @@
 //!
 //! So far: translation tables ([`code`]), ORF enumeration ([`orfs`]), the
 //! trivial baselines ([`baseline`]) and the Phase 3 model ([`predict`]) with
-//! coding potential ([`coding`]).
+//! coding potential ([`coding`]) and start-codon priors ([`starts`]).
 
 pub mod baseline;
 pub mod code;
 pub mod coding;
 pub mod orfs;
 pub mod predict;
+pub mod starts;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};

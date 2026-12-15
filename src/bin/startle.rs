@@ -18,6 +18,9 @@ enum Model {
     /// Coding potential only (hexamer log-likelihood ratio, self-trained):
     /// the non-overlapping set of genes with the best total score.
     Coding,
+    /// As `coding`, plus start-codon (ATG/GTG/TTG) weights learned per
+    /// genome.
+    CodingStart,
 }
 
 /// Predict protein-coding genes in a microbial genome.
@@ -65,10 +68,15 @@ fn main() -> Result<()> {
         stops.as_mut().map(|s| contigs.iter().map(|c| s.remove(&c.id).unwrap_or_default()).collect());
     let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
     let (genes, missing): (Vec<Vec<Gene>>, Vec<Vec<StopSite>>) = match (args.model, &given) {
-        (Model::Coding, None) => (predict::predict(&seqs, &code).into_iter().map(unscored).collect(), vec![]),
-        (Model::Coding, Some(given)) => {
-            let (genes, missing) = predict::predict_at_stops(&seqs, &code, given);
-            (genes.into_iter().map(unscored).collect(), missing)
+        (Model::Coding | Model::CodingStart, _) => {
+            let features = predict::Features { start_prior: matches!(args.model, Model::CodingStart) };
+            match &given {
+                None => (predict::predict(&seqs, &code, features).into_iter().map(unscored).collect(), vec![]),
+                Some(given) => {
+                    let (genes, missing) = predict::predict_at_stops(&seqs, &code, given, features);
+                    (genes.into_iter().map(unscored).collect(), missing)
+                }
+            }
         }
         (Model::Longest | Model::Atg, _) => {
             let rule = if matches!(args.model, Model::Longest) { StartRule::Longest } else { StartRule::Atg };

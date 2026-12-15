@@ -1,7 +1,10 @@
-//! The α-only model (roadmap Phase 3), so far with coding potential only.
+//! The α-only model (roadmap Phase 3), so far with coding potential and,
+//! optionally, start-codon priors ([`Features`]).
 //!
 //! Every (start, stop) pair of an ORF is a candidate gene, scored by the
-//! [coding LLR](crate::coding) of its body. Candidates scoring at most zero
+//! [coding LLR](crate::coding) of its body plus, with
+//! [`Features::start_prior`], the [weight](crate::starts) of its start codon.
+//! Candidates scoring at most zero
 //! are dropped. In full mode, the genes are the set of candidates with the
 //! largest total score such that no two overlap by more than
 //! [`MAX_OVERLAP`] bp (an exact weighted-interval DP; see [`decode`]). In
@@ -11,7 +14,9 @@
 //! Training is self-training (hard EM): the coding model is first trained on
 //! the long genes of the `longest` baseline, then retrained on its own
 //! predictions until the gene set stops changing or after [`MAX_ROUNDS`]
-//! rounds. All contigs are pooled for training. In oracle-stop mode it is
+//! rounds. The start-codon prior is flat in the first round (the seed's
+//! starts are a rule's, not real ones) and learned from the predictions
+//! after that. All contigs are pooled for training. In oracle-stop mode it is
 //! trained on the given stops' genes instead, with their starts re-chosen each
 //! round.
 //!
@@ -19,18 +24,33 @@
 //! from the edge, genes are at least [`MIN_GENE_LEN`] bp in full mode, and
 //! contigs are linear.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::baseline::{self, Gene, MAX_OVERLAP, MIN_GENE_LEN, StartRule};
 use crate::code::GeneticCode;
 use crate::coding::{CodingModel, HexamerCounts};
 use crate::orfs::{self, Orf, StopSite, Strand, reverse_complement};
+use crate::starts::{StartCounts, StartPrior};
 
 /// Most training rounds (each: train, then predict).
 pub const MAX_ROUNDS: usize = 5;
 
 /// Shortest baseline gene, in bp, used to train the first coding model.
 pub const MIN_SEED_LEN: usize = 300;
+
+/// Which features score a candidate, besides coding potential (always on).
+/// Each is a separate `--model` variant, so an ablation can show what it adds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Features {
+    /// Learned start-codon weights ([`crate::starts`]).
+    pub start_prior: bool,
+}
+
+/// The trained parameters.
+struct Model {
+    coding: CodingModel,
+    start: StartPrior,
+}
 
 /// A gene with its score.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +64,8 @@ struct Prepared<'a> {
     seq: &'a [u8],
     rc: Vec<u8>,
     orfs: Vec<Orf>,
+    /// Shortest candidate gene, in bp.
+    min_len: usize,
 }
 
 impl Prepared<'_> {
@@ -56,7 +78,7 @@ impl Prepared<'_> {
 }
 
 fn prepare<'a>(contigs: &[&'a [u8]], code: &GeneticCode, min_len: usize) -> Vec<Prepared<'a>> {
-    contigs.iter().map(|&seq| Prepared { seq, rc: reverse_complement(seq), orfs: orfs::orfs(seq, code, min_len) }).collect()
+    contigs.iter().map(|&seq| Prepared { seq, rc: reverse_complement(seq), orfs: orfs::orfs(seq, code, min_len), min_len }).collect()
 }
 
 /// End of the gene body (strand coordinates): before the stop codon, or the
@@ -65,12 +87,12 @@ fn body_end(o: &Orf) -> usize {
     if o.open_3p { o.end } else { o.end - 3 }
 }
 
-/// The candidate genes of one ORF, each with its coding score: one per start
-/// codon (genes from the edge if the ORF is open at its 5' end), at least
-/// `min_len` bp long.
-fn orf_candidates(o: &Orf, seq: &[u8], model: &CodingModel, n: usize, min_len: usize) -> Vec<Scored> {
+/// The candidate genes of one ORF, each with its score: one per start codon
+/// (genes from the edge if the ORF is open at its 5' end), at least `min_len`
+/// bp long.
+fn orf_candidates(o: &Orf, seq: &[u8], model: &Model, n: usize, min_len: usize) -> Vec<Scored> {
     let be = body_end(o);
-    let scores = model.suffix_scores(seq, o.begin, be);
+    let scores = model.coding.suffix_scores(seq, o.begin, be);
     let gene = |begin: usize, start_codon| {
         let (left, right) = orfs::to_contig(o.strand, begin, o.end, n);
         Gene { strand: o.strand, left, right, partial_5p: o.open_5p, partial_3p: o.open_3p, start_codon }
@@ -84,7 +106,8 @@ fn orf_candidates(o: &Orf, seq: &[u8], model: &CodingModel, n: usize, min_len: u
     }
     for s in &o.starts {
         if o.end - s.pos >= min_len {
-            out.push(Scored { gene: gene(s.pos, Some(s.codon)), score: scores[(s.pos - o.begin) / 3] });
+            let score = scores[(s.pos - o.begin) / 3] + model.start.weight(Some(s.codon));
+            out.push(Scored { gene: gene(s.pos, Some(s.codon)), score });
         }
     }
     out
@@ -151,23 +174,35 @@ fn background(prepared: &[Prepared]) -> HexamerCounts {
 }
 
 /// Train on `genes` (per contig): counts their bodies as coding, on top of
-/// `bg`. Partial genes are skipped.
-fn train(bg: &HexamerCounts, prepared: &[Prepared], genes: &[Vec<Scored>]) -> CodingModel {
+/// `bg`, and, if `learn_starts`, their start codons for the start prior
+/// (otherwise flat). Partial genes are skipped.
+fn train(bg: &HexamerCounts, prepared: &[Prepared], genes: &[Vec<Scored>], learn_starts: bool) -> Model {
     let mut counts = bg.clone();
+    let mut starts = StartCounts::new();
     for (p, gs) in prepared.iter().zip(genes) {
         let n = p.seq.len();
+        // ORFs by strand and end (strand coordinates), to find a gene's ORF.
+        let by_end: HashMap<(Strand, usize), &Orf> = if learn_starts {
+            p.orfs.iter().map(|o| ((o.strand, o.end), o)).collect()
+        } else {
+            HashMap::new()
+        };
         for g in gs.iter().map(|s| &s.gene).filter(|g| !g.partial_5p && !g.partial_3p) {
             let (a, b) = match g.strand {
                 Strand::Forward => (g.left, g.right),
                 Strand::Reverse => (n - g.right, n - g.left),
             };
             counts.add_coding(p.strand_seq(g.strand), a, b - 3);
+            if let Some(o) = by_end.get(&(g.strand, b)) {
+                starts.add(o, g.start_codon, p.min_len);
+            }
         }
     }
-    counts.model()
+    let start = if learn_starts { starts.prior() } else { StartPrior::flat() };
+    Model { coding: counts.model(), start }
 }
 
-fn predict_contig(p: &Prepared, model: &CodingModel) -> Vec<Scored> {
+fn predict_contig(p: &Prepared, model: &Model) -> Vec<Scored> {
     let n = p.seq.len();
     let cands = p
         .orfs
@@ -179,15 +214,16 @@ fn predict_contig(p: &Prepared, model: &CodingModel) -> Vec<Scored> {
 }
 
 /// Run hard EM from the seed gene sets: train, predict with `predict`, repeat
-/// until the prediction stops changing or after [`MAX_ROUNDS`] rounds.
-fn self_train<F>(prepared: &[Prepared], seed: Vec<Vec<Scored>>, predict: F) -> Vec<Vec<Scored>>
+/// until the prediction stops changing or after [`MAX_ROUNDS`] rounds. The
+/// start prior (if in `features`) is learned from the second round on.
+fn self_train<F>(prepared: &[Prepared], seed: Vec<Vec<Scored>>, features: Features, predict: F) -> Vec<Vec<Scored>>
 where
-    F: Fn(&Prepared, &CodingModel) -> Vec<Scored>,
+    F: Fn(&Prepared, &Model) -> Vec<Scored>,
 {
     let bg = background(prepared);
     let mut genes = seed;
-    for _ in 0..MAX_ROUNDS {
-        let model = train(&bg, prepared, &genes);
+    for round in 0..MAX_ROUNDS {
+        let model = train(&bg, prepared, &genes, features.start_prior && round > 0);
         let next: Vec<Vec<Scored>> = prepared.iter().map(|p| predict(p, &model)).collect();
         let same = next.len() == genes.len()
             && next.iter().zip(&genes).all(|(a, b)| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.gene == y.gene));
@@ -201,7 +237,7 @@ where
 
 /// Predict the genes of a genome (one or more contigs, trained together).
 /// Returns the genes of each contig, sorted by position.
-pub fn predict(contigs: &[&[u8]], code: &GeneticCode) -> Vec<Vec<Scored>> {
+pub fn predict(contigs: &[&[u8]], code: &GeneticCode, features: Features) -> Vec<Vec<Scored>> {
     let prepared = prepare(contigs, code, MIN_GENE_LEN);
     let seed = contigs
         .iter()
@@ -213,15 +249,20 @@ pub fn predict(contigs: &[&[u8]], code: &GeneticCode) -> Vec<Vec<Scored>> {
                 .collect()
         })
         .collect();
-    self_train(&prepared, seed, predict_contig)
+    self_train(&prepared, seed, features, predict_contig)
 }
 
 /// Oracle-stop mode: one gene per given stop (`stops[i]` for `contigs[i]`),
-/// its start the one with the best coding score; no length limit, no overlap
+/// its start the one with the best score; no length limit, no overlap
 /// resolution. The model is self-trained on these genes. Returns the genes of
 /// each contig sorted by position, and the stops that give no gene (as
 /// [`baseline::predict_at_stops`]).
-pub fn predict_at_stops(contigs: &[&[u8]], code: &GeneticCode, stops: &[Vec<StopSite>]) -> (Vec<Vec<Scored>>, Vec<Vec<StopSite>>) {
+pub fn predict_at_stops(
+    contigs: &[&[u8]],
+    code: &GeneticCode,
+    stops: &[Vec<StopSite>],
+    features: Features,
+) -> (Vec<Vec<Scored>>, Vec<Vec<StopSite>>) {
     assert_eq!(contigs.len(), stops.len());
     let mut prepared = prepare(contigs, code, 0);
     let mut missing = Vec::new();
@@ -247,7 +288,7 @@ pub fn predict_at_stops(contigs: &[&[u8]], code: &GeneticCode, stops: &[Vec<Stop
             genes.into_iter().map(|gene| Scored { gene, score: 0.0 }).collect()
         })
         .collect();
-    let genes = self_train(&prepared, seed, |p, model| {
+    let genes = self_train(&prepared, seed, features, |p, model| {
         let n = p.seq.len();
         let mut genes: Vec<Scored> = p
             .orfs
@@ -377,7 +418,7 @@ mod tests {
         let code = GeneticCode::new(11).unwrap();
         let mut state = 5;
         let (seq, truth) = synthetic_genome(&mut state);
-        let genes = predict(&[&seq], &code);
+        let genes = predict(&[&seq], &code, Features::default());
         let stops: HashSet<(Strand, usize)> = genes[0].iter().map(|s| (s.gene.strand, s.gene.right)).collect();
         let found = truth.iter().filter(|&&(_, r)| stops.contains(&(Strand::Forward, r))).count();
         assert!(found >= truth.len() - 1, "found {found} of {}", truth.len());
@@ -388,15 +429,22 @@ mod tests {
         }
 
         // Oracle mode on the true stops. Coding potential alone places starts
-        // only roughly (no start-codon priors or RBS yet): with uniform random
-        // upstream sequence, about 60% are exact here, the rest mostly too
-        // long.
+        // only roughly: with uniform random upstream sequence, about 60% are
+        // exact here, the rest mostly too long.
         let sites: Vec<StopSite> = truth.iter().map(|&(_, r)| StopSite { strand: Strand::Forward, pos: r }).collect();
-        let (oracle, missing) = predict_at_stops(&[&seq], &code, std::slice::from_ref(&sites));
-        assert!(missing[0].is_empty());
-        assert_eq!(oracle[0].len(), truth.len());
-        let exact = oracle[0].iter().zip(&truth).filter(|(g, t)| g.gene.left == t.0).count();
-        assert!(exact >= truth.len() / 2, "{exact} exact starts of {}", truth.len());
+        let exact = |features| {
+            let (oracle, missing) = predict_at_stops(&[&seq], &code, std::slice::from_ref(&sites), features);
+            assert!(missing[0].is_empty());
+            assert_eq!(oracle[0].len(), truth.len());
+            oracle[0].iter().zip(&truth).filter(|(g, t)| g.gene.left == t.0).count()
+        };
+        let coding = exact(Features::default());
+        assert!(coding >= truth.len() / 2, "{coding} exact starts of {}", truth.len());
+        // Every planted gene starts with ATG, so a learned start prior
+        // penalizes the GTG and TTG starts of the random upstream sequence.
+        let with_prior = exact(Features { start_prior: true });
+        eprintln!("exact starts: coding {coding}, with start prior {with_prior}, of {}", truth.len());
+        assert!(with_prior > coding, "{with_prior} exact starts with the prior, {coding} without");
     }
 
     #[test]
@@ -406,7 +454,7 @@ mod tests {
         let plus = StopSite { strand: Strand::Forward, pos: 18 };
         let no_start = StopSite { strand: Strand::Forward, pos: 27 };
         let not_a_stop = StopSite { strand: Strand::Forward, pos: 15 };
-        let (genes, missing) = predict_at_stops(&[seq], &code, &[vec![not_a_stop, plus, no_start, plus]]);
+        let (genes, missing) = predict_at_stops(&[seq], &code, &[vec![not_a_stop, plus, no_start, plus]], Features::default());
         assert_eq!(genes[0].len(), 1);
         assert_eq!((genes[0][0].gene.left, genes[0][0].gene.right), (3, 18));
         assert_eq!(missing[0], vec![not_a_stop, no_start]);
