@@ -78,8 +78,10 @@ pub struct Prediction {
 /// diagnostics: the CLI prints these with `--verbose`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Round {
-    /// The start-codon weights the round predicted with, in the order ATG,
-    /// GTG, TTG (all zero while the start prior is flat or off).
+    /// The start-codon log ratios the round predicted with, in the order ATG,
+    /// GTG, TTG (all zero while the start prior is flat or off). Uncentred,
+    /// so comparable across rounds; the weights added to the scores differ
+    /// from them by a constant ([`StartPrior::weights`]).
     pub start_weights: [f64; 3],
     /// Genes predicted, partial ones included.
     pub genes: usize,
