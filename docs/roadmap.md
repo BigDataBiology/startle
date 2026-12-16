@@ -270,7 +270,19 @@ downstream benchmark that decides between the candidates, are in
 startle-benchmarks (`PLAN.md`, "Downstream benchmark").*
 
 This is not a separate program. It is a configuration of the same pipeline
-that skips the expensive steps. Candidates, fastest first:
+that skips the expensive steps.
+
+**Error profile ("fast-optimistic", `GOALS.md`).** Its output feeds homology
+searches, so errors are not symmetric. False positives and starts that are
+too long are acceptable: a few extra N-terminal residues barely change an
+alignment, and a spurious protein mostly just finds no hit. Missed genes
+and starts that are too short are not acceptable, because they lose real
+hits. So the mode should prefer upstream starts (close to the `longest`
+rule) and a lenient score threshold, as well as skipping work. The
+downstream benchmark should score it the same way: 3′ sensitivity and
+truncated starts count against it much more than precision does.
+
+Candidates, fastest first:
 
 1. **naive**: as SemiBin2, i.e. all six frames and no overlap resolution. This
    is the Phase 2 ORF enumeration without the greedy step.
@@ -313,7 +325,14 @@ Output requirements this adds:
 | Metagenomic mode (no per-genome training) | 5 | |
 | Posteriors / confidence output | 6 | |
 | Protein FASTA with Prodigal-compatible headers | `--fast` | needed by CheckM2/GUNC/RGI/eggNOG-mapper |
-| Prodigal-compatible CLI (drop-in on `PATH`) | `--fast` | lets tools run unmodified |
+| Prodigal-compatible CLI (drop-in on `PATH`) | `--fast` | lets tools run unmodified; with subcommands, select it when invoked as `prodigal` (busybox-style) |
+| ORF translation modes (`fna2faa`, `fq2faa`) | after 4 | define first: six frames or stop-to-stop ORFs; close to `--fast` "naive"; reads are mostly partial genes |
+| smORF mode | after 6 | needs calibrated posteriors and a smORF truth set (e.g. Ribo-seq); lower length cut-off plus threshold |
+| Subcommand CLI (`translate`, `predict`, `smorfs`) | after 4 | update `bench/impls.py` when it lands |
+| Compressed input/output (gzip/bzip2/xz/zstd) | after 4 | gzip input works; others via pure-Rust crates only; input by magic bytes, output by extension |
+| Directory (batch) input | after 4 | file = one genome, directory = many genomes; parallel across genomes |
+| Python bindings | 6 | consider mirroring pyrodigal's `GeneFinder` API |
+| WASM build | after 6 | constrains code now: pure Rust, I/O-free library (`CLAUDE.md`) |
 
 ## Open questions
 

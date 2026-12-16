@@ -124,3 +124,8 @@ Model variants are selected by CLI flags in one binary, not separate programs.
 - Commit message prefixes: `ENH`, `DOC`, `BUG`, etc.
 - needletail is built with `default-features = false, features = ["flate2"]`
   to avoid compiling C code for zstd/xz/bzip2; keep it that way.
+- Standing constraint, for the planned WASM build and Python bindings
+  (`GOALS.md`): pure-Rust dependencies only (no C code), and a library whose
+  modelling code never touches the filesystem: it takes sequences in memory
+  (`predict` takes `&[&[u8]]`). File reading and writing stay in `lib.rs`'s
+  I/O helpers and the CLI. Any parallelism (rayon) needs a serial fallback.
