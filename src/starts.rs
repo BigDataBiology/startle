@@ -2,11 +2,15 @@
 //! per genome.
 //!
 //! The weight of a start codon type comes from a log ratio: how often genes
-//! use it, against how often it is among the candidate starts of those genes'
-//! ORFs, `ln P(type | chosen start) - ln P(type | candidate start)`. So a
-//! codon type that genes pick more often than chance (ATG, in most genomes)
+//! use it, against how often it is among the other candidate starts of those
+//! genes' ORFs (the ones not chosen),
+//! `ln P(type | chosen start) - ln P(type | candidate start not chosen)`. So
+//! a codon type that genes pick more often than chance (ATG, in most genomes)
 //! gets a positive log ratio and one they avoid a negative one; with no
-//! preference all are zero.
+//! preference all are zero. This is the naive-Bayes likelihood ratio of a
+//! start against a non-start. Counting the chosen starts among the candidates
+//! too, as at first, mixes the two distributions and so shrinks every ratio
+//! towards zero (by about 8% in *M. tuberculosis*).
 //!
 //! The weights are **centred**, like the [start context](crate::context): the
 //! mean log ratio of the training genes' starts is subtracted, so a typical
@@ -42,14 +46,20 @@ impl StartCounts {
         Self::default()
     }
 
-    /// Count one training gene: its start codon `chosen`, and the start
-    /// codons of its ORF that give a gene at least `min_len` bp long (the
-    /// candidates it was chosen from). A gene without a start codon (5'
-    /// partial) is not counted.
-    pub fn add(&mut self, orf: &Orf, chosen: Option<StartCodon>, min_len: usize) {
+    /// Count one training gene: the start codon at `chosen` (strand
+    /// coordinates; one of the ORF's starts), and the other starts of its ORF
+    /// that give a gene at least `min_len` bp long (the candidates it was
+    /// chosen over). A gene without a start codon (`None`, 5' partial) is not
+    /// counted.
+    ///
+    /// # Panics
+    ///
+    /// If `chosen` is not one of the ORF's starts.
+    pub fn add(&mut self, orf: &Orf, chosen: Option<usize>, min_len: usize) {
         let Some(chosen) = chosen else { return };
-        self.chosen[index(chosen)] += 1;
-        for s in orf.starts.iter().filter(|s| orf.end - s.pos >= min_len) {
+        let codon = orf.starts.iter().find(|s| s.pos == chosen).expect("chosen start is not a start of the ORF").codon;
+        self.chosen[index(codon)] += 1;
+        for s in orf.starts.iter().filter(|s| s.pos != chosen && orf.end - s.pos >= min_len) {
             self.available[index(s.codon)] += 1;
         }
     }
@@ -132,19 +142,20 @@ mod tests {
     fn learns_log_ratios() {
         let mut c = StartCounts::new();
         // Candidates: TTG at 0, GTG at 30, ATG at 60, TTG at 285 (too close
-        // to the stop at min_len 90, so not a candidate). Chosen: ATG.
+        // to the stop at min_len 90, so not a candidate). Chosen: the ATG
+        // twice, the GTG once.
         let o = orf(&[(0, Ttg), (30, Gtg), (60, Atg), (285, Ttg)], 300);
-        c.add(&o, Some(Atg), 90);
-        c.add(&o, Some(Atg), 90);
-        c.add(&o, Some(Gtg), 90);
+        c.add(&o, Some(60), 90);
+        c.add(&o, Some(60), 90);
+        c.add(&o, Some(30), 90);
         // Partial genes are not counted.
         c.add(&o, None, 90);
         assert_eq!(c.n_chosen(), 3);
         let p = c.prior();
-        // chosen: ATG 2, GTG 1, TTG 0 (+1 each, total 6);
-        // available: 3 of each (+1 each, total 12).
-        let expect = |chosen: f64| (chosen / 6.0).ln() - (4.0f64 / 12.0).ln();
-        let ratios = [expect(3.0), expect(2.0), expect(1.0)];
+        // chosen: ATG 2, GTG 1, TTG 0 (+1 each, total 6); the candidates not
+        // chosen: TTG and GTG twice, TTG and ATG once, so ATG 1, GTG 2, TTG 3
+        // (+1 each, total 9).
+        let ratios = [(3.0f64 / 6.0).ln() - (2.0f64 / 9.0).ln(), (2.0f64 / 6.0).ln() - (3.0f64 / 9.0).ln(), (1.0f64 / 6.0).ln() - (4.0f64 / 9.0).ln()];
         assert_eq!(p.weights(), ratios);
         // Centred on the chosen starts' mean log ratio (two ATG, one GTG).
         let offset = (2.0 * ratios[0] + ratios[1]) / 3.0;
@@ -156,5 +167,11 @@ mod tests {
         // The chosen starts' weights average to zero.
         let mean = (2.0 * p.weight(Some(Atg)) + p.weight(Some(Gtg))) / 3.0;
         assert!(mean.abs() < 1e-12);
+    }
+
+    #[test]
+    #[should_panic(expected = "not a start of the ORF")]
+    fn chosen_must_be_a_start() {
+        StartCounts::new().add(&orf(&[(0, Atg)], 300), Some(3), 90);
     }
 }

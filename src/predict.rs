@@ -269,9 +269,10 @@ fn train(bg: &HexamerCounts, prepared: &[Prepared], genes: &[Vec<Scored>], learn
             };
             counts.add_coding(p.strand_seq(g.strand), a, b - 3);
             if let Some(o) = by_end.get(&(g.strand, b)) {
-                starts.add(o, g.start_codon, p.min_len);
+                let chosen = g.start_codon.map(|_| a);
+                starts.add(o, chosen, p.min_len);
                 if let Some(ctx) = &mut ctx {
-                    ctx.add(p.strand_seq(g.strand), o, g.start_codon.map(|_| a), p.min_len);
+                    ctx.add(p.strand_seq(g.strand), o, chosen, p.min_len);
                 }
             }
         }

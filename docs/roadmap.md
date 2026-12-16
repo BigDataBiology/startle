@@ -109,12 +109,12 @@ not in the original plan, the start context:
   genes ≥ 300 bp. In full mode every (start, stop) pair is a candidate and
   the decoder is the exact weighted interval DP.
 - step 2, start-codon priors (`--model coding-start`): per codon type,
-  `ln P(type | gene start) − ln P(type | candidate start of a gene's ORF)`,
+  `ln P(type | gene start) − ln P(type | other candidate start of a gene's ORF)`,
   added to the coding score; learned in the EM loop from the second round
   on (flat in the first, as the seed's starts are the `longest` rule's).
 - start context (`--model coding-start-context`): a position-specific base
   model of the 30 bp before and the 15 bp after the start codon, per offset
-  `ln P(base | gene start) − ln P(base | candidate start of a gene's ORF)`,
+  `ln P(base | gene start) − ln P(base | other candidate start of a gene's ORF)`,
   summed and centred on the training starts' mean; learned like the start
   prior. Like Prodigal's upstream-composition score, it subsumes much of
   what an RBS model would see, but needs no motif.

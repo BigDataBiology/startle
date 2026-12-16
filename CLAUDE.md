@@ -94,12 +94,12 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   so outweighs the start-codon weights. `suffix_scores` gives the score of every start
   of an ORF in one pass.
 - `src/starts.rs`: start-codon priors, one weight per ATG/GTG/TTG: the log
-  ratio of its frequency among gene starts to that among the candidate
-  starts of the genes' ORFs.
+  ratio of its frequency among gene starts to that among the other
+  (not chosen) candidate starts of the genes' ORFs.
 - `src/context.rs`: start context, a position-specific base model of the 30
   bp before and the 15 bp after the start codon: per offset, the log ratio of
-  base frequencies at gene starts to those at the candidate starts of the
-  genes' ORFs, summed over the window and **centred** (the mean over the
+  base frequencies at gene starts to those at the other candidate starts of
+  the genes' ORFs, summed over the window and **centred** (the mean over the
   training starts subtracted), so it does not inflate every candidate's score
   and with it the number of spurious genes.
 - `src/predict.rs`: the Phase 3 model (`--model coding`, `coding-start`,

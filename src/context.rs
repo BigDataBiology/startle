@@ -3,9 +3,10 @@
 //!
 //! The window is [`UP`] bases upstream of the start codon and the [`DOWN`]
 //! bases after it. For each offset in it, the weight of base `b` is a log
-//! ratio: how often genes have `b` there, against how often the candidate
-//! starts of those genes' ORFs do,
-//! `ln P(b at offset | chosen start) - ln P(b at offset | candidate start)`.
+//! ratio: how often genes have `b` there, against how often the other
+//! candidate starts of those genes' ORFs (the ones not chosen) do,
+//! `ln P(b at offset | chosen start) - ln P(b at offset | candidate start not chosen)`,
+//! as for the [start-codon prior](crate::starts).
 //! A start's weight is the sum over the window. Most candidate starts lie
 //! inside genes, so this contrasts what surrounds real starts (intergenic
 //! sequence and any motif, such as a Shine-Dalgarno site, upstream; the
@@ -75,8 +76,8 @@ impl ContextCounts {
 
     /// Count one training gene on `seq` (its strand's sequence): the context
     /// of its start codon at `chosen` (strand coordinates), and those of the
-    /// starts of its ORF that give a gene at least `min_len` bp long (the
-    /// candidates it was chosen from). A gene without a start codon (`None`,
+    /// other starts of its ORF that give a gene at least `min_len` bp long
+    /// (the candidates it was chosen over). A gene without a start codon (`None`,
     /// 5' partial) is not counted.
     pub fn add(&mut self, seq: &[u8], orf: &Orf, chosen: Option<usize>, min_len: usize) {
         let Some(chosen) = chosen else { return };
@@ -84,7 +85,7 @@ impl ContextCounts {
         for (k, b) in window(seq, chosen) {
             self.chosen[k][b] += 1;
         }
-        for s in orf.starts.iter().filter(|s| orf.end - s.pos >= min_len) {
+        for s in orf.starts.iter().filter(|s| s.pos != chosen && orf.end - s.pos >= min_len) {
             for (k, b) in window(seq, s.pos) {
                 self.available[k][b] += 1;
             }
@@ -187,8 +188,9 @@ mod tests {
             for k in 0..LEN {
                 let b = base(seq[slot(pos, k, seq.len()).unwrap()]).unwrap();
                 let chosen = base(seq[slot(a, k, seq.len()).unwrap()]).unwrap();
-                let avail = [a, c].iter().filter(|&&s| base(seq[slot(s, k, seq.len()).unwrap()]) == Some(b)).count();
-                total += ((u64::from(b == chosen) as f64 + 1.0) / 5.0).ln() - ((avail as f64 + 1.0) / 6.0).ln();
+                // The candidates not chosen: only `c`.
+                let other = base(seq[slot(c, k, seq.len()).unwrap()]).unwrap();
+                total += ((u64::from(b == chosen) as f64 + 1.0) / 5.0).ln() - ((u64::from(b == other) as f64 + 1.0) / 5.0).ln();
             }
             total
         };
