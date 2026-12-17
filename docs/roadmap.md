@@ -50,24 +50,28 @@ and both baselines (`--model longest|atg`; overlaps of up to 60 bp allowed
 on either strand), and oracle-stop mode (`--stops`: one gene per given stop,
 its start by the `--model` rule).
 
-Results from the benchmark (startle-benchmarks, full run of all 13 genomes,
-startle `fb069c8`), full mode, start accuracy on verified starts:
+Results from the benchmark (startle-benchmarks, 23 genomes, startle
+`42050e7`; the baselines' numbers on the first 13 genomes are unchanged
+since their first benchmark, `fb069c8`), full mode, start accuracy on
+verified starts and, pooled, on the silver (StartLink+) starts:
 
 | Genome | `longest` | `atg` | Prodigal | Balrog |
 |---|---|---|---|---|
-| E. coli K-12 | 63.7% | 75.0% | 97.7% | 80.7% |
+| *E. coli* K-12 | 63.7% | 75.0% | 97.7% | 80.7% |
 | *M. tuberculosis* H37Rv | 58.9% | 57.9% | 89.0% | 73.9% |
 | *R. denitrificans* | 60.4% | 76.9% | 95.1% | 80.2% |
 | *H. salinarum* | 49.8% | 80.8% | 97.2% | 71.3% |
 | *N. pharaonis* | 64.6% | 86.7% | 98.4% | 71.1% |
+| *Synechocystis* PCC 6803 | 73.8% | 86.0% | 94.5% | 72.3% |
+| pooled (4023 genes) | 65.2% | 77.4% | 94.9% | 75.0% |
+| silver, pooled (18630 genes, 11 genomes) | 78.1% | 80.6% | 93.7% | 81.0% |
 
-On the silver starts (StartLink+), `longest` / `atg` / Prodigal / Balrog:
-*B. fragilis* 80.6 / 91.4 / 94.2 / 78.3%, *C. glutamicum* 73.8 / 72.5 /
-92.6 / 80.8%, *S. acidocaldarius* 84.5 / 76.2 / 94.1 / 83.6%. 3′ sensitivity
-of the baselines is 51–98% and precision 37–68% (Prodigal: 94–99% and
-90–98%): greedy overlap resolution keeps many long spurious ORFs, mostly
-in high-GC genomes. On *M. genitalium*, table 11 instead of 4 gives 1564
-instead of 657 genes (median length 207 vs 675 bp), and with table 4
+On the silver genomes `atg` ranges from 33.1% (*A. camini*, a
+crenarchaeon) to 91.4% (*B. fragilis*, *F. psychrophilum*). 3′ sensitivity
+of the baselines is 35–99% and precision 26–75% (Prodigal: 93–100% and
+90–99%): greedy overlap resolution keeps many long spurious ORFs, mostly
+in high-GC genomes (worst: *T. bispora*, 72% GC). On *M. genitalium*,
+table 11 instead of 4 gives 1564 instead of 657 genes (median length 207 vs 675 bp), and with table 4
 `longest` finds 94% of the reference stops. In oracle-stop mode every
 verified and silver stop gives a gene, and start accuracy is within about 3
 points of full mode (the rules are per ORF; only which genes are found
@@ -108,7 +112,9 @@ not in the original plan, the start context, with a first part of step 3
   coding against an all-frames background, both from hexamer counts;
   self-trained (hard EM, at most `--max-rounds` rounds, 20 by default;
   5 before `7d8f464`) from the `longest` baseline's genes ≥ 300 bp. On
-  these genomes EM reaches a fixed point after 6–14 rounds. In full mode
+  the 23 benchmark genomes EM reaches a fixed point after 3–16 rounds,
+  except `coding-start-context-mix` on *P. fluorescens*, where a few genes
+  keep changing up to the cap. In full mode
   every (start, stop) pair is a candidate and the decoder is the exact
   weighted interval DP.
 - step 2, start-codon priors (`--model coding-start`): per codon type,
@@ -131,28 +137,72 @@ not in the original plan, the start context, with a first part of step 3
   15 downstream bases keep the single model. This is the learned form of
   step 3's "RBS or no RBS" states, without a fixed motif.
 
-Ablation so far, full mode, start accuracy on verified starts (startle
-`c3e0df9`, benchmark of 2026-12-17; column "hexamer sum": `coding-start`
-with the first coding score, the sum of hexamer LLRs, startle `1053eaa`;
-column "+ context": `coding-start-context`; column "+ classes":
-`coding-start-context-mix`, from the benchmark of the commit that added it,
-in which the other columns were unchanged; deeprok 0.1.3 for comparison):
+Ablation, full mode, start accuracy (startle `42050e7`, benchmark of
+2026-12-17 on 23 genomes; column "+ context": `coding-start-context`;
+column "+ classes": `coding-start-context-mix`; deeprok 0.1.3 for
+comparison). On the verified starts:
 
-| Genome | `atg` | `coding` | `coding-start` | (hexamer sum) | + context | + classes | Prodigal | deeprok |
-|---|---|---|---|---|---|---|---|---|
-| E. coli K-12 | 75.0% | 76.8% | 83.4% | 78.7% | 94.8% | 95.8% | 97.7% | 98.0% |
-| *M. tuberculosis* H37Rv | 57.9% | 65.8% | 77.9% | 72.8% | 84.1% | 85.3% | 89.0% | 94.7% |
-| *R. denitrificans* | 76.9% | 70.6% | 82.1% | 78.5% | 95.2% | 95.2% | 95.1% | 98.1% |
-| *H. salinarum* | 80.8% | 83.0% | 93.6% | 89.8% | 92.4% | 93.8% | 97.2% | 96.8% |
-| *N. pharaonis* | 86.7% | 88.6% | 93.3% | 92.4% | 96.8% | 97.1% | 98.4% | 99.0% |
-| pooled (2841 genes) | 72.9% | 75.4% | 84.8% | 80.8% | 92.0% | 92.9% | 95.0% | 97.1% |
-| silver, pooled (6537) | 82.8% | 67.7% | 80.8% | 72.7% | 94.7% | 95.4% | 93.7% | 97.2% |
+| Genome | `atg` | `coding` | `coding-start` | + context | + classes | Prodigal | deeprok |
+|---|---|---|---|---|---|---|---|
+| *E. coli* K-12 | 75.0% | 76.8% | 83.4% | 94.8% | 95.8% | 97.7% | 98.0% |
+| *M. tuberculosis* H37Rv | 57.9% | 65.8% | 77.9% | 84.1% | 85.3% | 89.0% | 94.7% |
+| *R. denitrificans* | 76.9% | 70.6% | 82.1% | 95.2% | 95.2% | 95.1% | 98.1% |
+| *H. salinarum* | 80.8% | 83.0% | 93.6% | 92.4% | 93.8% | 97.2% | 96.8% |
+| *N. pharaonis* | 86.7% | 88.6% | 93.3% | 96.8% | 97.1% | 98.4% | 99.0% |
+| *Synechocystis* PCC 6803 | 86.0% | 71.7% | 87.9% | 94.2% | 93.5% | 94.5% | 95.7% |
+| pooled (4023 genes) | 77.4% | 74.3% | 85.7% | 92.7% | 93.1% | 94.9% | 96.7% |
+| oracle-stop mode, pooled | 76.5% | 75.1% | 86.1% | 92.6% | 93.1% | – | – |
 
-Silver per genome, `atg` / `coding` / `coding-start` (hexamer sum) /
-`coding-start-context` / `coding-start-context-mix` (Prodigal; deeprok):
-*B. fragilis* 91.4 / 61.8 / 78.7% (68.6%) / 96.8 / 96.7% (94.2%; 97.7%),
-*C. glutamicum* 72.5 / 68.0 / 79.5% (71.4%) / 92.9 / 94.1% (92.6%; 97.2%),
-*S. acidocaldarius* 76.2 / 83.0 / 88.1% (85.5%) / 92.5 / 94.2% (94.1%; 96.0%).
+On the silver (StartLink+) starts, the first three genomes and the eight
+added in startle-benchmarks `7ecb7a9`:
+
+| Genome | `atg` | `coding` | `coding-start` | + context | + classes | Prodigal | deeprok |
+|---|---|---|---|---|---|---|---|
+| *B. fragilis* | 91.4% | 61.8% | 78.7% | 96.8% | 96.7% | 94.2% | 97.7% |
+| *C. glutamicum* | 72.5% | 68.0% | 79.5% | 92.9% | 94.1% | 92.6% | 97.2% |
+| *S. acidocaldarius* | 76.2% | 83.0% | 88.1% | 92.5% | 94.2% | 94.1% | 96.0% |
+| *A. camini* | 33.1% | 71.4% | 78.8% | 93.2% | 93.0% | 96.3% | 90.3% |
+| *B. aphidicola* | 87.3% | 86.7% | 89.9% | 95.6% | 95.6% | 97.5% | 98.7% |
+| *F. psychrophilum* | 91.4% | 81.9% | 89.9% | 98.0% | 97.8% | 94.9% | 99.1% |
+| *G. forsetii* | 89.0% | 77.0% | 85.9% | 96.0% | 95.9% | 94.8% | 97.6% |
+| *M. paludicola* | 80.0% | 75.2% | 83.4% | 87.0% | 87.5% | 92.4% | 96.0% |
+| *P. abyssi* | 80.2% | 73.4% | 87.4% | 93.0% | 92.0% | 93.7% | 95.3% |
+| *P. gingivalis* | 88.9% | 67.5% | 83.1% | 95.4% | 94.9% | 93.0% | 97.8% |
+| *T. bispora* | 52.2% | 67.0% | 73.6% | 84.4% | 85.0% | 91.4% | 96.8% |
+| pooled (18630 genes) | 80.6% | 71.9% | 82.5% | 93.3% | 93.5% | 93.7% | 96.9% |
+| oracle-stop mode, pooled | 78.2% | 73.2% | 83.3% | 93.5% | 93.8% | – | – |
+
+The first coding score, a sum of hexamer LLRs (startle `1053eaa`), gave
+`coding-start` 80.8% verified and 72.7% silver pooled on the first five
+and three genomes, against 84.8 and 80.8% with the Markov chain then.
+
+What the expanded panel (*Synechocystis* verified; eight more silver
+genomes: three non-SD Bacteroidetes, three archaea, *T. bispora* and
+*B. aphidicola*) shows:
+
+- The upstream classes help only on the genomes they were developed on.
+  Against `coding-start-context`, `coding-start-context-mix` is −1.0
+  (*P. abyssi*) to +0.6 (*T. bispora*) on the new silver genomes and −0.7
+  on *Synechocystis*: pooled silver 93.3 → 93.5%, verified 92.7 → 93.1%.
+  3′ precision still rises on most genomes (by up to 3.0 points;
+  −0.3 to −0.1 on seven), sensitivity changes by at most 0.5.
+- Startle is no longer above Prodigal on the silver set pooled (93.5 vs
+  93.7%). It is above it on the four non-SD Bacteroidetes (+1.1 to +2.9;
+  Prodigal has too many too-long starts there) and *C. glutamicum*, and
+  below it on *T. bispora* (85.0 vs 91.4%), *M. paludicola* (87.5 vs
+  92.4%), *A. camini*, *B. aphidicola* and *P. abyssi* (1.7–3.3 points).
+- The two worst are the Mtb problem again: *T. bispora* (72% GC) and
+  *M. paludicola*, both with SD and leaderless genes, have 243 and 155
+  too-long starts (Prodigal 98 and 61) against 65 and 42 too short. That
+  is more evidence for a feature that tells a leaderless start from the
+  sequence upstream of it (see the diagnosis below).
+- 3′ ends, over the 23 genomes: `coding-start-context-mix` sensitivity
+  88.8–99.6%, precision 85.6–97.8% (Prodigal 92.8–99.6% and 89.8–98.8%;
+  deeprok 91.5–99.3% and 93.9–99.1%). Its lowest sensitivity is on
+  *P. gingivalis* (88.8 vs 92.8%), its lowest precision on Mtb.
+
+The bullets below were measured on the first eight genomes with verified
+or silver starts, at the commits they name.
 
 Since `97aacbb` (the first benchmark of the start context), four changes
 moved these numbers by less than a point each: the start-codon weights are
@@ -217,14 +267,15 @@ learned from confident genes only (`c3e0df9`; see the last bullet below).
   codon twice and was about twice as confident as it should be next to the
   start weights. Doubling the start weights instead gave nearly the same
   gains. The Markov chain, from the same counts, added 1–7 points of start
-  accuracy with the start prior (column "hexamer sum" above) and changed
+  accuracy with the start prior (see the paragraph after the tables above) and changed
   3′ metrics little (sensitivity up by up to 1.7 points, precision −1.3 to
   +2.4). More EM rounds (15) or seeding the start prior from the `atg`
   rule changed little (≤ 1.6 points).
 - **deeprok** (a neural gene finder with a per-genome start ranker;
   Xu, Li & Shaw 2026) is the strongest start predictor on these genomes:
-  97.1% verified and 97.2% silver pooled, above Prodigal on every genome
-  but *H. salinarum* (96.8 vs 97.2%), and 3′ precision 93.9–98.2%. It may have
+  96.7% verified and 96.9% silver pooled over the 23-genome panel, above
+  Prodigal on every genome but *H. salinarum* (96.8 vs 97.2%) and
+  *A. camini* (90.3 vs 96.3%), and 3′ precision 93.9–99.1%. It may have
   seen some of these genomes or close relatives in training. It takes
   about half an hour of CPU per genome.
 - **Start weights are too weak in GC-rich genomes:** doubling them (a test
