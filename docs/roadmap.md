@@ -99,7 +99,7 @@ Decoding:
 the contribution of each feature.
 
 Status (2026-12-17): steps 1–2 are done, each its own `--model` variant,
-and benchmarked (startle-benchmarks, startle `7d8f464`), and so is a feature
+and benchmarked (startle-benchmarks, startle `c3e0df9`), and so is a feature
 not in the original plan, the start context:
 
 - step 1, coding potential (`--model coding`): an in-frame LLR of a
@@ -113,7 +113,9 @@ not in the original plan, the start context:
 - step 2, start-codon priors (`--model coding-start`): per codon type,
   `ln P(type | gene start) − ln P(type | other candidate start of a gene's ORF)`,
   added to the coding score; learned in the EM loop from the second round
-  on (flat in the first, as the seed's starts are the `longest` rule's).
+  on (flat in the first, as the seed's starts are the `longest` rule's),
+  only from genes whose start beat its ORF's other candidates by ≥ 2 nats
+  (`c3e0df9`), and centred on all genes.
 - start context (`--model coding-start-context`): a position-specific base
   model of the 30 bp before and the 15 bp after the start codon, per offset
   `ln P(base | gene start) − ln P(base | other candidate start of a gene's ORF)`,
@@ -122,56 +124,57 @@ not in the original plan, the start context:
   what an RBS model would see, but needs no motif.
 
 Ablation so far, full mode, start accuracy on verified starts (startle
-`7d8f464`, benchmark of 2026-12-17; column "hexamer sum": `coding-start`
+`c3e0df9`, benchmark of 2026-12-17; column "hexamer sum": `coding-start`
 with the first coding score, the sum of hexamer LLRs, startle `1053eaa`;
 column "+ context": `coding-start-context`; deeprok 0.1.3 for comparison):
 
 | Genome | `atg` | `coding` | `coding-start` | (hexamer sum) | + context | Prodigal | deeprok |
 |---|---|---|---|---|---|---|---|
-| E. coli K-12 | 75.0% | 76.8% | 83.7% | 78.7% | 95.0% | 97.7% | 98.0% |
-| *M. tuberculosis* H37Rv | 57.9% | 65.8% | 77.5% | 72.8% | 83.1% | 89.0% | 94.7% |
-| *R. denitrificans* | 76.9% | 70.6% | 81.5% | 78.5% | 94.8% | 95.1% | 98.1% |
-| *H. salinarum* | 80.8% | 83.0% | 93.2% | 89.8% | 91.9% | 97.2% | 96.8% |
-| *N. pharaonis* | 86.7% | 88.6% | 93.3% | 92.4% | 96.5% | 98.4% | 99.0% |
-| pooled (2841 genes) | 72.9% | 75.4% | 84.6% | 80.8% | 91.6% | 95.0% | 97.1% |
-| silver, pooled (6537) | 82.8% | 67.7% | 80.2% | 72.7% | 94.5% | 93.7% | 97.2% |
+| E. coli K-12 | 75.0% | 76.8% | 83.4% | 78.7% | 94.8% | 97.7% | 98.0% |
+| *M. tuberculosis* H37Rv | 57.9% | 65.8% | 77.9% | 72.8% | 84.1% | 89.0% | 94.7% |
+| *R. denitrificans* | 76.9% | 70.6% | 82.1% | 78.5% | 95.2% | 95.1% | 98.1% |
+| *H. salinarum* | 80.8% | 83.0% | 93.6% | 89.8% | 92.4% | 97.2% | 96.8% |
+| *N. pharaonis* | 86.7% | 88.6% | 93.3% | 92.4% | 96.8% | 98.4% | 99.0% |
+| pooled (2841 genes) | 72.9% | 75.4% | 84.8% | 80.8% | 92.0% | 95.0% | 97.1% |
+| silver, pooled (6537) | 82.8% | 67.7% | 80.8% | 72.7% | 94.7% | 93.7% | 97.2% |
 
 Silver per genome, `atg` / `coding` / `coding-start` (hexamer sum) /
 `coding-start-context` (Prodigal; deeprok):
-*B. fragilis* 91.4 / 61.8 / 77.9% (68.6%) / 96.6% (94.2%; 97.7%),
-*C. glutamicum* 72.5 / 68.0 / 79.1% (71.4%) / 92.7% (92.6%; 97.2%),
-*S. acidocaldarius* 76.2 / 83.0 / 88.2% (85.5%) / 91.9% (94.1%; 96.0%).
+*B. fragilis* 91.4 / 61.8 / 78.7% (68.6%) / 96.8% (94.2%; 97.7%),
+*C. glutamicum* 72.5 / 68.0 / 79.5% (71.4%) / 92.9% (92.6%; 97.2%),
+*S. acidocaldarius* 76.2 / 83.0 / 88.1% (85.5%) / 92.5% (94.1%; 96.0%).
 
-Since `97aacbb` (the first benchmark of the start context), three changes
+Since `97aacbb` (the first benchmark of the start context), four changes
 moved these numbers by less than a point each: the start-codon weights are
 centred (`7185ec5`; 3′ precision up by 0.3–3.6 points); both learned
 start features contrast the chosen starts with the *other* candidates of
 their ORFs, not all of them (`5d0f991`); and self-training runs to
 convergence, up to 20 rounds instead of 5 (`7d8f464`; `coding-start-context`
 starts +0.2 points pooled, 3′ precision +0–0.6, sensitivity −0–0.3;
-`coding-start` 3′ precision up to +2.4).
+`coding-start` 3′ precision up to +2.4); and the start features are
+learned from confident genes only (`c3e0df9`; see the last bullet below).
 
 - **Finding genes:** coding potential fixes most of the baselines' 3′
-  problem: `coding-start` sensitivity 93.7–99.4% (Prodigal 94–99%), precision
-  78–96% (baselines 37–68%; Prodigal 90–98%). The start prior raises
-  precision by 0.5–10 points (*B. fragilis* 72.6 → 82.4%), the start context
-  by up to 14 more (*B. fragilis* 82.4 → 96.3%, *B. subtilis* 83.6 → 97.5%):
-  `coding-start-context` precision 84.6–97.5%, sensitivity 93.1–99.2% (0–1.5
+  problem: `coding-start` sensitivity 93.6–99.4% (Prodigal 94–99%), precision
+  77–96% (baselines 37–68%; Prodigal 90–98%). The start prior raises
+  precision by 0.5–11 points (*B. fragilis* 72.6 → 83.6%), the start context
+  by up to 13 more (*B. fragilis* 83.6 → 96.5%, *B. subtilis* 84.2 → 97.4%):
+  `coding-start-context` precision 85.0–97.4%, sensitivity 93.2–99.0% (0–1.6
   points below `coding-start`).
 - **Starts:** the start prior adds 5–14 points everywhere, in oracle-stop
-  mode too (E. coli 77.1 → 84.1%), removing too-long and too-short starts
-  (E. coli 81 / 97 → 42 / 83; *B. fragilis* silver 246 / 994 → 98 / 617). The
-  errors left are mostly **too short** (Mtb: 33 too long, 123 too short):
+  mode too (E. coli 77.1 → 84.0%), removing too-long and too-short starts
+  (E. coli 81 / 97 → 42 / 85; *B. fragilis* silver 246 / 994 → 97 / 592). The
+  errors left are mostly **too short** (Mtb: 34 too long, 119 too short):
   the coding score still favours a
   downstream start. So `coding-start` is still *below* the `atg` baseline
   on the silver set, by far on *B. fragilis* (non-SD).
-- **Start context** fixes most of that: +3 to +19 points everywhere but
-  *H. salinarum* (−1.3), and above Prodigal on the silver set pooled (94.5
-  vs 93.7%; *B. fragilis* 96.6 vs 94.2%), though still below it on the
-  verified set (91.6 vs 95.0%). Too-short starts drop (E. coli 83 → 15, Mtb
-  123 → 45, *B. fragilis* silver 617 → 70); too long are now the larger
-  error in Mtb (72 too long, 45 too short) and *H. salinarum* (38 / 5; it was
-  17 / 19), both GC-rich with many leaderless genes. Centring the weights
+- **Start context** fixes most of that: +3 to +18 points everywhere but
+  *H. salinarum* (−1.2), and above Prodigal on the silver set pooled (94.7
+  vs 93.7%; *B. fragilis* 96.8 vs 94.2%), though still below it on the
+  verified set (92.0 vs 95.0%). Too-short starts drop (E. coli 85 → 16, Mtb
+  119 → 45, *B. fragilis* silver 592 → 66); too long are now the larger
+  error in Mtb (65 too long, 45 too short) and *H. salinarum* (35 / 5; it was
+  15 / 19), both GC-rich with many leaderless genes. Centring the weights
   matters: uncentred, every candidate gene gets its best start's context
   as a bonus, and precision fell by up to 10 points. The window (30 bp up,
   15 down) came from a coarse sweep on these genomes; upstream alone peaks
@@ -199,8 +202,19 @@ starts +0.2 points pooled, 3′ precision +0–0.6, sensitivity −0–0.3;
   salinarum* from 91.3 to 94.9%. The cause is self-training: in Mtb the
   predicted starts are ATG 53 / GTG 37 / TTG 10%, against 67 / 30 / 3% in
   the verified set, and the weights learned from those predictions settle at
-  that biased point. A fix needs evidence outside the model's own labels
-  (training starts on confident genes only; a positional prior; RBS).
+  that biased point. A fix needs evidence outside the model's own labels.
+  Learning the start features only from genes whose start beat the other
+  candidates of its ORF by ≥ 2 nats (`c3e0df9`) helps a little:
+  `coding-start-context` pooled 91.6 → 92.0% verified, 94.5 → 94.7% silver
+  (Mtb 83.1 → 84.1, *H. salinarum* 91.9 → 92.4, E. coli 95.0 → 94.8), 3′
+  metrics within a point; margins of 1–5 nats all gave about the same.
+  Centring the weights on the confident genes too would shift every score
+  down, trading 3′ sensitivity for precision (Mtb 96.3 / 84.6 → 95.5 /
+  89.0% at 5 nats), so they are centred on all genes. Soft EM counts (each
+  candidate start weighted by its posterior) did worse. Doubling the weights
+  gave more on Mtb and *H. salinarum* (above, measured before this change),
+  so most of the gap is likely still there (next: a positional prior; RBS
+  with a no-RBS state).
 - `coding-start-context` took 0.1–1.3 s of CPU time per genome with 5
   rounds of EM (`5d0f991`), 2.3–9× the baselines (median 5×) and about a
   tenth of Prodigal's time (see "Speed" below). Running EM to convergence
