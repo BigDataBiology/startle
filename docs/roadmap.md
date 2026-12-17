@@ -102,7 +102,7 @@ Decoding:
 **Exit:** α-only results across the Phase 1–2 genomes, with an ablation showing
 the contribution of each feature.
 
-Status (2026-12-17): steps 1–2 are done, each its own `--model` variant,
+Status (2026-12-18): steps 1–2 are done, each its own `--model` variant,
 and benchmarked (startle-benchmarks, startle `c3e0df9`), and so is a feature
 not in the original plan, the start context, with a first part of step 3
 (classes of upstream sequence, including one without an SD site):
@@ -112,9 +112,9 @@ not in the original plan, the start context, with a first part of step 3
   coding against an all-frames background, both from hexamer counts;
   self-trained (hard EM, at most `--max-rounds` rounds, 20 by default;
   5 before `7d8f464`) from the `longest` baseline's genes ≥ 300 bp. On
-  the 23 benchmark genomes EM reaches a fixed point after 3–16 rounds,
-  except `coding-start-context-mix` on *P. fluorescens*, where a few genes
-  keep changing up to the cap. In full mode
+  the 23 benchmark genomes EM reaches a fixed point after 3–16 rounds
+  (`coding-start-context-mix` on *P. fluorescens* kept changing a few genes
+  up to the cap before `adc166e`; it now converges in 8). In full mode
   every (start, stop) pair is a candidate and the decoder is the exact
   weighted interval DP.
 - step 2, start-codon priors (`--model coding-start`): per codon type,
@@ -125,9 +125,10 @@ not in the original plan, the start context, with a first part of step 3
   (`c3e0df9`), and centred on all genes.
 - start context (`--model coding-start-context`): a position-specific base
   model of the 30 bp before and the 15 bp after the start codon, per offset
-  `ln P(base | gene start) − ln P(base | other candidate start of a gene's ORF)`,
-  summed and centred on the training starts' mean; learned like the start
-  prior. Like Prodigal's upstream-composition score, it subsumes much of
+  `ln P(base | gene start) − ln Q(base)`, with Q the mean of the base
+  distributions at the other candidate starts of the genes' ORFs upstream
+  and downstream of the chosen start (`adc166e`; see below), summed and
+  centred on the training starts' mean; learned like the start prior. Like Prodigal's upstream-composition score, it subsumes much of
   what an RBS model would see, but needs no motif.
 - upstream classes (`--model coding-start-context-mix`): the same, but the
   30 upstream bases are scored by a mixture of two position-specific
@@ -137,40 +138,61 @@ not in the original plan, the start context, with a first part of step 3
   15 downstream bases keep the single model. This is the learned form of
   step 3's "RBS or no RBS" states, without a fixed motif.
 
-Ablation, full mode, start accuracy (startle `42050e7`, benchmark of
-2026-12-17 on 23 genomes; column "+ context": `coding-start-context`;
+Ablation, full mode, start accuracy (startle `adc166e`, benchmark of
+2026-12-18 on 23 genomes; column "+ context": `coding-start-context`;
 column "+ classes": `coding-start-context-mix`; deeprok 0.1.3 for
 comparison). On the verified starts:
 
 | Genome | `atg` | `coding` | `coding-start` | + context | + classes | Prodigal | deeprok |
 |---|---|---|---|---|---|---|---|
-| *E. coli* K-12 | 75.0% | 76.8% | 83.4% | 94.8% | 95.8% | 97.7% | 98.0% |
-| *M. tuberculosis* H37Rv | 57.9% | 65.8% | 77.9% | 84.1% | 85.3% | 89.0% | 94.7% |
-| *R. denitrificans* | 76.9% | 70.6% | 82.1% | 95.2% | 95.2% | 95.1% | 98.1% |
-| *H. salinarum* | 80.8% | 83.0% | 93.6% | 92.4% | 93.8% | 97.2% | 96.8% |
-| *N. pharaonis* | 86.7% | 88.6% | 93.3% | 96.8% | 97.1% | 98.4% | 99.0% |
-| *Synechocystis* PCC 6803 | 86.0% | 71.7% | 87.9% | 94.2% | 93.5% | 94.5% | 95.7% |
-| pooled (4023 genes) | 77.4% | 74.3% | 85.7% | 92.7% | 93.1% | 94.9% | 96.7% |
-| oracle-stop mode, pooled | 76.5% | 75.1% | 86.1% | 92.6% | 93.1% | – | – |
+| *E. coli* K-12 | 75.0% | 76.8% | 83.4% | 96.1% | 96.7% | 97.7% | 98.0% |
+| *M. tuberculosis* H37Rv | 57.9% | 65.8% | 77.9% | 89.3% | 89.4% | 89.0% | 94.7% |
+| *R. denitrificans* | 76.9% | 70.6% | 82.1% | 96.0% | 95.8% | 95.1% | 98.1% |
+| *H. salinarum* | 80.8% | 83.0% | 93.6% | 95.6% | 97.2% | 97.2% | 96.8% |
+| *N. pharaonis* | 86.7% | 88.6% | 93.3% | 98.7% | 98.7% | 98.4% | 99.0% |
+| *Synechocystis* PCC 6803 | 86.0% | 71.7% | 87.9% | 93.7% | 93.8% | 94.5% | 95.7% |
+| pooled (4023 genes) | 77.4% | 74.3% | 85.7% | 94.4% | 94.7% | 94.9% | 96.7% |
+| oracle-stop mode, pooled | 76.5% | 75.1% | 86.1% | 94.0% | 94.4% | – | – |
 
 On the silver (StartLink+) starts, the first three genomes and the eight
 added in startle-benchmarks `7ecb7a9`:
 
 | Genome | `atg` | `coding` | `coding-start` | + context | + classes | Prodigal | deeprok |
 |---|---|---|---|---|---|---|---|
-| *B. fragilis* | 91.4% | 61.8% | 78.7% | 96.8% | 96.7% | 94.2% | 97.7% |
-| *C. glutamicum* | 72.5% | 68.0% | 79.5% | 92.9% | 94.1% | 92.6% | 97.2% |
-| *S. acidocaldarius* | 76.2% | 83.0% | 88.1% | 92.5% | 94.2% | 94.1% | 96.0% |
-| *A. camini* | 33.1% | 71.4% | 78.8% | 93.2% | 93.0% | 96.3% | 90.3% |
-| *B. aphidicola* | 87.3% | 86.7% | 89.9% | 95.6% | 95.6% | 97.5% | 98.7% |
-| *F. psychrophilum* | 91.4% | 81.9% | 89.9% | 98.0% | 97.8% | 94.9% | 99.1% |
-| *G. forsetii* | 89.0% | 77.0% | 85.9% | 96.0% | 95.9% | 94.8% | 97.6% |
-| *M. paludicola* | 80.0% | 75.2% | 83.4% | 87.0% | 87.5% | 92.4% | 96.0% |
-| *P. abyssi* | 80.2% | 73.4% | 87.4% | 93.0% | 92.0% | 93.7% | 95.3% |
-| *P. gingivalis* | 88.9% | 67.5% | 83.1% | 95.4% | 94.9% | 93.0% | 97.8% |
-| *T. bispora* | 52.2% | 67.0% | 73.6% | 84.4% | 85.0% | 91.4% | 96.8% |
-| pooled (18630 genes) | 80.6% | 71.9% | 82.5% | 93.3% | 93.5% | 93.7% | 96.9% |
-| oracle-stop mode, pooled | 78.2% | 73.2% | 83.3% | 93.5% | 93.8% | – | – |
+| *B. fragilis* | 91.4% | 61.8% | 78.7% | 96.6% | 96.8% | 94.2% | 97.7% |
+| *C. glutamicum* | 72.5% | 68.0% | 79.5% | 92.9% | 93.9% | 92.6% | 97.2% |
+| *S. acidocaldarius* | 76.2% | 83.0% | 88.1% | 93.8% | 95.3% | 94.1% | 96.0% |
+| *A. camini* | 33.1% | 71.4% | 78.8% | 94.9% | 94.8% | 96.3% | 90.3% |
+| *B. aphidicola* | 87.3% | 86.7% | 89.9% | 94.9% | 95.6% | 97.5% | 98.7% |
+| *F. psychrophilum* | 91.4% | 81.9% | 89.9% | 98.1% | 98.1% | 94.9% | 99.1% |
+| *G. forsetii* | 89.0% | 77.0% | 85.9% | 95.7% | 95.9% | 94.8% | 97.6% |
+| *M. paludicola* | 80.0% | 75.2% | 83.4% | 91.1% | 91.8% | 92.4% | 96.0% |
+| *P. abyssi* | 80.2% | 73.4% | 87.4% | 93.7% | 95.2% | 93.7% | 95.3% |
+| *P. gingivalis* | 88.9% | 67.5% | 83.1% | 96.2% | 95.5% | 93.0% | 97.8% |
+| *T. bispora* | 52.2% | 67.0% | 73.6% | 89.4% | 90.7% | 91.4% | 96.8% |
+| pooled (18630 genes) | 80.6% | 71.9% | 82.5% | 94.4% | 95.0% | 93.7% | 96.9% |
+| oracle-stop mode, pooled | 78.2% | 73.2% | 83.3% | 94.4% | 95.0% | – | – |
+
+**Balanced alternatives** (`adc166e`) moved the two context columns most:
+before it, the start context's Q pooled all the other candidate starts,
+most of which lie downstream of the real start, inside the gene, so Q was
+essentially coding sequence and the weights rewarded any intergenic-looking
+context; a start too far upstream has that as much as the real one, and
+the too-long starts won on it (see the diagnosis below). With the upstream
+and the downstream rivals given half the weight each, pooled start accuracy
+went (`coding-start-context` / `-mix`) 92.7 / 93.1 → 94.4 / 94.7% verified
+and 93.3 / 93.5 → 94.4 / 95.0% silver, now above Prodigal on the silver set
+(93.7%) and 0.2 below it on the verified set (94.9%). The gains are where
+the too-long starts were: Mtb 85.3 → 89.4% (`-mix`; Prodigal 89.0),
+*H. salinarum* 93.8 → 97.2% (= Prodigal), *T. bispora* 85.0 → 90.7%,
+*M. paludicola* 87.5 → 91.8%, with too-long starts down from 63, 29, 243 and
+155 to 33, 13, 97 and 70. No genome lost more than 0.7 points
+(*B. aphidicola*, `coding-start-context`). 3′ precision rose on most
+genomes (*M. paludicola* 89.1 → 95.0%, *T. bispora* 93.4 → 97.9%,
+`-mix`), sensitivity changed by at most 0.5. Tried at the same time and
+dropped (quickscore): giving each upstream class its own start-codon
+distribution, in place of the global start prior, was neutral (−0.7 to
++0.8 per genome).
 
 The first coding score, a sum of hexamer LLRs (startle `1053eaa`), gave
 `coding-start` 80.8% verified and 72.7% silver pooled on the first five
@@ -178,7 +200,7 @@ and three genomes, against 84.8 and 80.8% with the Markov chain then.
 
 What the expanded panel (*Synechocystis* verified; eight more silver
 genomes: three non-SD Bacteroidetes, three archaea, *T. bispora* and
-*B. aphidicola*) shows:
+*B. aphidicola*) showed, at `42050e7` (before balanced alternatives):
 
 - The upstream classes help only on the genomes they were developed on.
   Against `coding-start-context`, `coding-start-context-mix` is −1.0
@@ -440,6 +462,10 @@ above wall time, and deeprok's up to 12%, although it runs with
   fixed point, and on *P. fluorescens* `coding-start-context-mix` does
   not reach one (4–10 genes still change every round) and stops at the
   20-round cap, so it takes 2.5× `coding-start-context`'s time there.
+  Not re-timed since: with balanced alternatives (`adc166e`) it reaches a
+  fixed point there in 8 rounds, and on every genome in 7–16, so its
+  *P. fluorescens* time should fall to about that of the other genomes
+  of its size; single runs (not the timing graph) put it at 2.6 s CPU.
   Over all genomes, the mixture costs 1.0–2.5× `coding-start-context`
   (median 1.5×), and the start context costs nothing on average over
   `coding-start` (0.73–2.0×, median 1.03×), as it often converges in
