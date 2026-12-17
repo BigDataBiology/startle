@@ -5,14 +5,25 @@
 //! bases after it. For each offset in it, the weight of base `b` is a log
 //! ratio: how often genes have `b` there, against how often the other
 //! candidate starts of those genes' ORFs (the ones not chosen) do,
-//! `ln P(b at offset | chosen start) - ln P(b at offset | candidate start not chosen)`,
-//! as for the [start-codon prior](crate::starts).
-//! A start's weight is the sum over the window. Most candidate starts lie
-//! inside genes, so this contrasts what surrounds real starts (intergenic
-//! sequence and any motif, such as a Shine-Dalgarno site, upstream; the
-//! distinctive first codons of a protein downstream) with coding sequence.
-//! Upstream bases help most against starts that are too short, the main error
-//! of coding potential alone; the downstream ones help against both kinds.
+//! `ln P(b at offset | chosen start) - ln Q(b at offset)`, as for the
+//! [start-codon prior](crate::starts). A start's weight is the sum over the
+//! window.
+//!
+//! **Balanced alternatives:** `Q` is the mean of two distributions, one from
+//! the candidates *upstream* of the chosen start in its ORF and one from those
+//! *downstream* of it, `Q = ½ P(b | upstream other) + ½ P(b | downstream
+//! other)`. Most candidates lie downstream, inside the gene, so pooled they
+//! would make `Q` coding sequence, and the weights would reward anything that
+//! looks intergenic: a start too far upstream, in the intergenic region or in
+//! the 3′ end of the previous gene, has a context at least as intergenic as
+//! the real one, and won on it (median 3.6 nats over the real start in *M.
+//! tuberculosis*). With each side given half the weight, the weights must
+//! tell the real start from both kinds of rival: the upstream bases still
+//! help against starts that are too short, and both parts now also help
+//! against starts that are too long. On the benchmark genomes this raised
+//! start accuracy most on the GC-rich ones that had many too-long starts (*M.
+//! tuberculosis*, *H. salinarum*, *T. bispora*, *M. paludicola*: +3 to +6
+//! points), and 3′ precision with it.
 //!
 //! The weights are **centred**: the mean weight of the training genes' starts
 //! is subtracted, so a typical real start scores zero. This changes nothing
@@ -109,11 +120,29 @@ fn log_probs(counts: &[[f64; 4]]) -> Vec<[f64; 4]> {
         .collect()
 }
 
+/// Per-slot `Q`, the probabilities of the bases at the other candidate
+/// starts: the mean of the upstream ones' and the downstream ones' (see the
+/// module documentation), each with a pseudocount of one per base.
+fn other_probs(upstream: &[[u64; 4]], downstream: &[[u64; 4]]) -> Vec<[f64; 4]> {
+    upstream
+        .iter()
+        .zip(downstream)
+        .map(|(u, d)| {
+            let tu = u.iter().sum::<u64>() as f64 + 4.0;
+            let td = d.iter().sum::<u64>() as f64 + 4.0;
+            std::array::from_fn(|b| 0.5 * (u[b] as f64 + 1.0) / tu + 0.5 * (d[b] as f64 + 1.0) / td)
+        })
+        .collect()
+}
+
 /// Counts for training a [`ContextModel`].
 #[derive(Clone, Debug)]
 pub struct ContextCounts {
     chosen: Vec<[u64; 4]>,
-    available: Vec<[u64; 4]>,
+    /// At the other candidate starts upstream of the chosen ones.
+    upstream: Vec<[u64; 4]>,
+    /// At the other candidate starts downstream of the chosen ones.
+    downstream: Vec<[u64; 4]>,
     n_chosen: u64,
     /// The chosen starts' windows, for the mixture.
     windows: Vec<Window>,
@@ -121,7 +150,7 @@ pub struct ContextCounts {
 
 impl Default for ContextCounts {
     fn default() -> Self {
-        Self { chosen: vec![[0; 4]; LEN], available: vec![[0; 4]; LEN], n_chosen: 0, windows: Vec::new() }
+        Self { chosen: vec![[0; 4]; LEN], upstream: vec![[0; 4]; LEN], downstream: vec![[0; 4]; LEN], n_chosen: 0, windows: Vec::new() }
     }
 }
 
@@ -144,8 +173,9 @@ impl ContextCounts {
         }
         self.windows.push(w);
         for s in orf.starts.iter().filter(|s| s.pos != chosen && orf.end - s.pos >= min_len) {
+            let other = if s.pos < chosen { &mut self.upstream } else { &mut self.downstream };
             for (k, b) in window(seq, s.pos) {
-                self.available[k][b] += 1;
+                other[k][b] += 1;
             }
         }
     }
@@ -182,9 +212,7 @@ impl ContextCounts {
             return self.model_centred_on(centre);
         }
         let w = self.log_ratios();
-        let other = log_probs(
-            &self.available.iter().map(|a| std::array::from_fn(|b| a[b] as f64 + 1.0)).collect::<Vec<[f64; 4]>>(),
-        );
+        let other = other_probs(&self.upstream[..UP], &self.downstream[..UP]).into_iter().map(|q| q.map(f64::ln)).collect();
         let n = self.windows.len();
         let mut resp = vec![vec![0.0f64; classes]; n];
         let up: Vec<f64> = self.windows.iter().map(|x| log_lik(&w, x, 0..UP)).collect();
@@ -229,17 +257,16 @@ impl ContextCounts {
         model
     }
 
-    /// Per-slot log ratios, chosen starts against the others, with a
-    /// pseudocount of one per base in both distributions.
+    /// Per-slot log ratios, chosen starts against the others (balanced,
+    /// [`other_probs`]), with a pseudocount of one per base.
     fn log_ratios(&self) -> Vec<[f64; 4]> {
         self
             .chosen
             .iter()
-            .zip(&self.available)
-            .map(|(c, a)| {
+            .zip(other_probs(&self.upstream, &self.downstream))
+            .map(|(c, q)| {
                 let tc = c.iter().sum::<u64>() as f64 + 4.0;
-                let ta = a.iter().sum::<u64>() as f64 + 4.0;
-                std::array::from_fn(|b| ((c[b] as f64 + 1.0) / tc).ln() - ((a[b] as f64 + 1.0) / ta).ln())
+                std::array::from_fn(|b| ((c[b] as f64 + 1.0) / tc).ln() - q[b].ln())
             })
             .collect()
     }
@@ -255,7 +282,8 @@ fn log_sum_exp(xs: impl Iterator<Item = f64> + Clone) -> f64 {
 struct Mixture {
     /// Per class: ln of its share, and per upstream slot ln P(base | class).
     classes: Vec<(f64, Vec<[f64; 4]>)>,
-    /// Per upstream slot, ln P(base) at the candidate starts not chosen.
+    /// Per upstream slot, ln Q(base) at the candidate starts not chosen
+    /// ([`other_probs`]).
     other: Vec<[f64; 4]>,
 }
 
@@ -353,9 +381,11 @@ mod tests {
             for k in 0..LEN {
                 let b = base(seq[slot(pos, k, seq.len()).unwrap()]).unwrap();
                 let chosen = base(seq[slot(a, k, seq.len()).unwrap()]).unwrap();
-                // The candidates not chosen: only `c`.
+                // The candidates not chosen: only `c`, downstream; none
+                // upstream, so that half of Q is uniform.
                 let other = base(seq[slot(c, k, seq.len()).unwrap()]).unwrap();
-                total += ((u64::from(b == chosen) as f64 + 1.0) / 5.0).ln() - ((u64::from(b == other) as f64 + 1.0) / 5.0).ln();
+                let q = 0.5 * 0.25 + 0.5 * (u64::from(b == other) as f64 + 1.0) / 5.0;
+                total += ((u64::from(b == chosen) as f64 + 1.0) / 5.0).ln() - q.ln();
             }
             total
         };
@@ -376,6 +406,20 @@ mod tests {
         // A mixture of one class is the plain model.
         assert_eq!(counts.mixture_centred_on(&other, 1), mc);
         assert!(mc.class_shares().is_empty());
+    }
+
+    #[test]
+    fn upstream_and_downstream_rivals_weigh_the_same() {
+        // One slot: a single upstream rival with A, nine downstream ones with
+        // C. Pooled, A would have Q = 2/14; balanced, each side is half.
+        let up = [[1, 0, 0, 0]];
+        let down = [[0, 9, 0, 0]];
+        let q = other_probs(&up, &down)[0];
+        assert!((q[0] - (0.5 * 2.0 / 5.0 + 0.5 * 1.0 / 13.0)).abs() < 1e-12);
+        assert!((q[1] - (0.5 * 1.0 / 5.0 + 0.5 * 10.0 / 13.0)).abs() < 1e-12);
+        assert!((q.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        // No rivals at all: uniform.
+        assert_eq!(other_probs(&[[0; 4]], &[[0; 4]])[0], [0.25; 4]);
     }
 
     /// Training starts in random sequence, half of them with `motifs[0]` at

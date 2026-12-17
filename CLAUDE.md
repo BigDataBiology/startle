@@ -101,7 +101,10 @@ Model variants are selected by CLI flags in one binary, not separate programs.
 - `src/context.rs`: start context, a position-specific base model of the 30
   bp before and the 15 bp after the start codon: per offset, the log ratio of
   base frequencies at gene starts to those at the other candidate starts of
-  the genes' ORFs, summed over the window and **centred** (the mean over the
+  the genes' ORFs, **balanced**: the other candidates' distribution is the
+  mean of the upstream ones' and the downstream ones' (pooled, the many
+  downstream candidates inside the gene made it reward any intergenic-looking
+  context, and so too-long starts), summed over the window and **centred** (the mean over the
   training starts subtracted), so it does not inflate every candidate's score
   and with it the number of spurious genes. With `--model
   coding-start-context-mix` the upstream 30 bp are instead scored by a
