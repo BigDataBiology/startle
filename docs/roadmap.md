@@ -213,8 +213,48 @@ learned from confident genes only (`c3e0df9`; see the last bullet below).
   89.0% at 5 nats), so they are centred on all genes. Soft EM counts (each
   candidate start weighted by its posterior) did worse. Doubling the weights
   gave more on Mtb and *H. salinarum* (above, measured before this change),
-  so most of the gap is likely still there (next: a positional prior; RBS
-  with a no-RBS state).
+  but the attenuation itself is now mostly gone: see the next bullet.
+- **What is left is not attenuation** (measured on `c3e0df9`, oracle-stop
+  mode, the eight genomes with verified or silver starts; a patched binary
+  dumped the three score components of every candidate start, and the
+  analysis ran outside the repository):
+  - The learned start-codon weights now agree with the ones the verified or
+    silver starts imply. The ATG − GTG gap, learned against truth: Mtb 1.43
+    vs 1.63, *H. salinarum* 2.76 vs 3.72, E. coli 2.50 vs 2.59,
+    *N. pharaonis* 2.29 vs 3.22, *R. denitrificans* 2.64 vs 3.18,
+    *B. fragilis* 3.94 vs 4.20, *C. glutamicum* 1.75 vs 1.82,
+    *S. acidocaldarius* 1.35 vs 1.50. Substituting the truth-derived weights
+    into the scores gains at most 1.3 points (*H. salinarum* 92.1 → 93.4,
+    Mtb 85.0 → 85.6, no change on the other six), so the bias the confident
+    genes were meant to remove is no longer what costs the starts.
+  - What the too-long starts win on is the **start context**: over the
+    wrongly extended genes, the chosen start beats the true one on the
+    context score by a median of 3.6 nats in Mtb, 5.4 in *H. salinarum* and
+    2.1 in E. coli (positive in 91–97% of them), while the start-codon
+    weight correctly favours the true start (median −1.2 / −2.8 / 0.0) and
+    the coding score is a wash (median ±0.3).
+  - The context model is partly mis-scaled and partly self-trained. A
+    conditional logit over each ORF's candidates, fitted per genome on the
+    verified or silver starts, wants the start prior to carry 1.3–8× the
+    weight of coding and context (coefficients: coding 0.22–0.97, start
+    prior 0.90–1.77, context 0.35–0.83); refitting only those three
+    coefficients gives Mtb 85.0 → 87.0% and *H. salinarum* 92.1 → 96.0%,
+    and refitting all 180 per-position context weights discriminatively
+    (two-fold, truth labels) adds nothing over it. Learning the context from
+    the truth's starts instead of EM's gives about as much (Mtb 87.3,
+    *H. salinarum* 93.4), so mis-scaling and self-training bias cost about
+    the same.
+  - A single temperature on coding and context together, with the start
+    prior at 1, helps every genome: at 0.6, pooled start accuracy 94.0 →
+    94.6% (Mtb 85.0 → 86.6, *H. salinarum* 92.1 → 93.8, the others +0.2 to
+    +1.0), and 0.4–0.6 is a flat optimum. Scaling the coding score alone
+    down only hurts, and the context alone gives +0.3. **Not adopted:** it
+    is one constant fitted on the evaluation genomes, and its ceiling,
+    about +0.6 points pooled, is small next to the 3 points that separate
+    `coding-start-context` from Prodigal. Recalibration is therefore not
+    the way forward; a feature that distinguishes a real leaderless start
+    from the sequence 30 bp upstream of it is (RBS with a no-RBS state, a
+    positional prior).
 - `coding-start-context` took 0.1–1.3 s of CPU time per genome with 5
   rounds of EM (`5d0f991`), 2.3–9× the baselines (median 5×) and about a
   tenth of Prodigal's time (see "Speed" below). Running EM to convergence
