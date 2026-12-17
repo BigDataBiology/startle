@@ -100,7 +100,8 @@ the contribution of each feature.
 
 Status (2026-12-17): steps 1–2 are done, each its own `--model` variant,
 and benchmarked (startle-benchmarks, startle `c3e0df9`), and so is a feature
-not in the original plan, the start context:
+not in the original plan, the start context, with a first part of step 3
+(classes of upstream sequence, including one without an SD site):
 
 - step 1, coding potential (`--model coding`): an in-frame LLR of a
   first-order Markov chain on codons, `ln P(c_1) + Σ ln P(c_{j+1} | c_j)`,
@@ -122,27 +123,36 @@ not in the original plan, the start context:
   summed and centred on the training starts' mean; learned like the start
   prior. Like Prodigal's upstream-composition score, it subsumes much of
   what an RBS model would see, but needs no motif.
+- upstream classes (`--model coding-start-context-mix`): the same, but the
+  30 upstream bases are scored by a mixture of two position-specific
+  classes, `ln Σ_k π_k P_k(upstream) − ln Q(upstream)` (Q: the other
+  candidates), fitted by soft EM (30 iterations, started from a split by
+  the single model's upstream score) on the confident training starts; the
+  15 downstream bases keep the single model. This is the learned form of
+  step 3's "RBS or no RBS" states, without a fixed motif.
 
 Ablation so far, full mode, start accuracy on verified starts (startle
 `c3e0df9`, benchmark of 2026-12-17; column "hexamer sum": `coding-start`
 with the first coding score, the sum of hexamer LLRs, startle `1053eaa`;
-column "+ context": `coding-start-context`; deeprok 0.1.3 for comparison):
+column "+ context": `coding-start-context`; column "+ classes":
+`coding-start-context-mix`, from the benchmark of the commit that added it,
+in which the other columns were unchanged; deeprok 0.1.3 for comparison):
 
-| Genome | `atg` | `coding` | `coding-start` | (hexamer sum) | + context | Prodigal | deeprok |
-|---|---|---|---|---|---|---|---|
-| E. coli K-12 | 75.0% | 76.8% | 83.4% | 78.7% | 94.8% | 97.7% | 98.0% |
-| *M. tuberculosis* H37Rv | 57.9% | 65.8% | 77.9% | 72.8% | 84.1% | 89.0% | 94.7% |
-| *R. denitrificans* | 76.9% | 70.6% | 82.1% | 78.5% | 95.2% | 95.1% | 98.1% |
-| *H. salinarum* | 80.8% | 83.0% | 93.6% | 89.8% | 92.4% | 97.2% | 96.8% |
-| *N. pharaonis* | 86.7% | 88.6% | 93.3% | 92.4% | 96.8% | 98.4% | 99.0% |
-| pooled (2841 genes) | 72.9% | 75.4% | 84.8% | 80.8% | 92.0% | 95.0% | 97.1% |
-| silver, pooled (6537) | 82.8% | 67.7% | 80.8% | 72.7% | 94.7% | 93.7% | 97.2% |
+| Genome | `atg` | `coding` | `coding-start` | (hexamer sum) | + context | + classes | Prodigal | deeprok |
+|---|---|---|---|---|---|---|---|---|
+| E. coli K-12 | 75.0% | 76.8% | 83.4% | 78.7% | 94.8% | 95.8% | 97.7% | 98.0% |
+| *M. tuberculosis* H37Rv | 57.9% | 65.8% | 77.9% | 72.8% | 84.1% | 85.3% | 89.0% | 94.7% |
+| *R. denitrificans* | 76.9% | 70.6% | 82.1% | 78.5% | 95.2% | 95.2% | 95.1% | 98.1% |
+| *H. salinarum* | 80.8% | 83.0% | 93.6% | 89.8% | 92.4% | 93.8% | 97.2% | 96.8% |
+| *N. pharaonis* | 86.7% | 88.6% | 93.3% | 92.4% | 96.8% | 97.1% | 98.4% | 99.0% |
+| pooled (2841 genes) | 72.9% | 75.4% | 84.8% | 80.8% | 92.0% | 92.9% | 95.0% | 97.1% |
+| silver, pooled (6537) | 82.8% | 67.7% | 80.8% | 72.7% | 94.7% | 95.4% | 93.7% | 97.2% |
 
 Silver per genome, `atg` / `coding` / `coding-start` (hexamer sum) /
-`coding-start-context` (Prodigal; deeprok):
-*B. fragilis* 91.4 / 61.8 / 78.7% (68.6%) / 96.8% (94.2%; 97.7%),
-*C. glutamicum* 72.5 / 68.0 / 79.5% (71.4%) / 92.9% (92.6%; 97.2%),
-*S. acidocaldarius* 76.2 / 83.0 / 88.1% (85.5%) / 92.5% (94.1%; 96.0%).
+`coding-start-context` / `coding-start-context-mix` (Prodigal; deeprok):
+*B. fragilis* 91.4 / 61.8 / 78.7% (68.6%) / 96.8 / 96.7% (94.2%; 97.7%),
+*C. glutamicum* 72.5 / 68.0 / 79.5% (71.4%) / 92.9 / 94.1% (92.6%; 97.2%),
+*S. acidocaldarius* 76.2 / 83.0 / 88.1% (85.5%) / 92.5 / 94.2% (94.1%; 96.0%).
 
 Since `97aacbb` (the first benchmark of the start context), four changes
 moved these numbers by less than a point each: the start-codon weights are
@@ -154,6 +164,26 @@ starts +0.2 points pooled, 3′ precision +0–0.6, sensitivity −0–0.3;
 `coding-start` 3′ precision up to +2.4); and the start features are
 learned from confident genes only (`c3e0df9`; see the last bullet below).
 
+- **Upstream classes** (`coding-start-context-mix`) add 0.3–1.4 points of
+  start accuracy on six of the eight genomes with verified or silver
+  starts, none on *R. denitrificans* and −0.1 on *B. fragilis*: pooled 92.0
+  → 92.9% verified, 94.7 → 95.4% silver; in oracle-stop mode 92.1 → 92.9
+  and 94.7 → 95.3. 3′ precision rises on 10 of 13 genomes (by up to 3.0
+  points, *S. acidocaldarius* 86.8 → 89.8%; −0.1 on two), sensitivity falls
+  by at most 0.5 (*H. salinarum*). The classes (full mode, shares of the
+  genes) are interpretable: in *E. coli* two Shine-Dalgarno classes with
+  different spacings (56 / 44%); in the haloarchaea and *S. acidocaldarius*
+  one with a T-rich box about 25–30 bp upstream, an archaeal promoter, so
+  leaderless genes (*H. salinarum* 38%, *N. pharaonis* 49%,
+  *S. acidocaldarius* 53%), and one with a weak G-rich site or none; in
+  *M. tuberculosis* a GC-rich class with a weak GGAGG site (76%) and a
+  minor one. Design choices, tried on the
+  benchmark genomes (quickscore): a class-specific downstream part as well
+  was worse (Mtb −0.4, *R. denitrificans* −0.4 against the single model);
+  three classes helped some genomes and hurt others (*S. acidocaldarius*
+  −1.2 against two); 10, 30 or 100 EM iterations give the same within 0.3.
+  Mtb (85.3%) and *H. salinarum* (93.8%) are still the furthest below
+  Prodigal, mostly with too-long starts (63 and 29).
 - **Finding genes:** coding potential fixes most of the baselines' 3′
   problem: `coding-start` sensitivity 93.6–99.4% (Prodigal 94–99%), precision
   77–96% (baselines 37–68%; Prodigal 90–98%). The start prior raises

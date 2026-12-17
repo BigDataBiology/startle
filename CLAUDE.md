@@ -9,8 +9,10 @@ Prodigal, mainly at choosing translation start sites. It is early-stage: so far 
 has translation tables, ORF enumeration, two trivial baselines
 (`--model longest|atg`) and the first steps of the Phase 3 model: coding
 potential (`--model coding`), learned start-codon priors on top of it
-(`--model coding-start`), and a learned model of the bases around the start
-on top of that (`--model coding-start-context`).
+(`--model coding-start`), a learned model of the bases around the start
+on top of that (`--model coding-start-context`), and that model with its
+upstream part a mixture of two learned classes (`--model
+coding-start-context-mix`).
 
 `docs/roadmap.md` has the phased plan (the current phase is Phase 3: the α-only
 model, one feature at a time); `docs/design-notes.md` the modelling background (start selection
@@ -101,9 +103,14 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   base frequencies at gene starts to those at the other candidate starts of
   the genes' ORFs, summed over the window and **centred** (the mean over the
   training starts subtracted), so it does not inflate every candidate's score
-  and with it the number of spurious genes.
+  and with it the number of spurious genes. With `--model
+  coding-start-context-mix` the upstream 30 bp are instead scored by a
+  mixture of `UPSTREAM_CLASSES` (2) position-specific classes, fitted by EM
+  on the training starts (`mixture_centred_on`; e.g. Shine-Dalgarno vs
+  leaderless genes), against the other candidates' model; the downstream
+  part stays shared.
 - `src/predict.rs`: the Phase 3 model (`--model coding`, `coding-start`,
-  `coding-start-context`).
+  `coding-start-context`, `coding-start-context-mix`).
   Which features are on is a `Features` value; each feature is its own
   `--model` variant, so the ablation can show what it adds. Every (start, stop)
   candidate ≥ 90 bp with a positive score; full mode takes the best-scoring

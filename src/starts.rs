@@ -104,6 +104,12 @@ impl StartPrior {
         Self::default()
     }
 
+    /// Given log ratios, uncentred (for tests).
+    #[cfg(test)]
+    pub(crate) fn with_weights(w: [f64; 3]) -> Self {
+        Self { w, offset: 0.0 }
+    }
+
     /// The weight of a start codon (its centred log ratio); zero for none (a
     /// 5'-partial gene).
     pub fn weight(&self, codon: Option<StartCodon>) -> f64 {

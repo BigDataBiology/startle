@@ -22,6 +22,21 @@
 //!
 //! Bases off the contig, or not A/C/G/T, add nothing; 5'-partial genes have
 //! weight zero.
+//!
+//! **Upstream classes** ([`ContextCounts::mixture_centred_on`]): genes do not
+//! all share one upstream signal. Some have a Shine-Dalgarno site, some are
+//! leaderless (the mRNA starts at the start codon, so a promoter lies just
+//! upstream), some have neither. One position-specific model averages these,
+//! so it fits none of them well. The mixture model gives the upstream part of
+//! the window [`UPSTREAM_CLASSES`] classes, each its own position-specific
+//! model with its own share of the genes, fitted by EM on the training starts,
+//! and scores a start by its likelihood under the mixture against the other
+//! candidates' model, `ln Σ_k π_k P_k(upstream) - ln Q(upstream)`; the
+//! downstream part stays one model shared by all classes (a class of its own
+//! there did not help). On the benchmark genomes the classes found are
+//! interpretable, e.g. in *E. coli* two Shine-Dalgarno classes with different
+//! spacings, in *H. salinarum* one with a T-rich box about 25–30 bp upstream
+//! (an archaeal promoter: leaderless genes) and one without.
 
 use crate::orfs::Orf;
 
@@ -32,6 +47,20 @@ pub const UP: usize = 30;
 pub const DOWN: usize = 15;
 
 const LEN: usize = UP + DOWN;
+
+/// Classes of upstream sequence in the mixture model. Three did better on
+/// some benchmark genomes and worse on others.
+pub const UPSTREAM_CLASSES: usize = 2;
+
+/// EM iterations when fitting the mixture (10 to 100 gave the same results
+/// on the benchmark genomes).
+const MIXTURE_ITERATIONS: usize = 30;
+
+/// A start's window as base indices, [`NONE`] where there is no base.
+type Window = [u8; LEN];
+
+/// No base at a window slot: off the sequence, or not A/C/G/T.
+const NONE: u8 = 4;
 
 /// The position of window slot `k` for a start codon at `pos` (strand
 /// coordinates), if it is on the sequence (of length `n`).
@@ -55,17 +84,44 @@ fn window(seq: &[u8], pos: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
     (0..LEN).filter_map(move |k| slot(pos, k, seq.len()).and_then(|p| base(seq[p])).map(|b| (k, b)))
 }
 
+/// The window around a start at `pos` on `seq`, as an array.
+fn window_array(seq: &[u8], pos: usize) -> Window {
+    let mut w = [NONE; LEN];
+    for (k, b) in window(seq, pos) {
+        w[k] = b as u8;
+    }
+    w
+}
+
+/// The sum of per-slot log probabilities `lp` over `slots` of window `x`.
+fn log_lik(lp: &[[f64; 4]], x: &Window, slots: std::ops::Range<usize>) -> f64 {
+    slots.filter(|&k| x[k] != NONE).map(|k| lp[k][x[k] as usize]).sum()
+}
+
+/// Per-slot log probabilities from counts (pseudocounts included).
+fn log_probs(counts: &[[f64; 4]]) -> Vec<[f64; 4]> {
+    counts
+        .iter()
+        .map(|c| {
+            let t: f64 = c.iter().sum();
+            std::array::from_fn(|b| (c[b] / t).ln())
+        })
+        .collect()
+}
+
 /// Counts for training a [`ContextModel`].
 #[derive(Clone, Debug)]
 pub struct ContextCounts {
     chosen: Vec<[u64; 4]>,
     available: Vec<[u64; 4]>,
     n_chosen: u64,
+    /// The chosen starts' windows, for the mixture.
+    windows: Vec<Window>,
 }
 
 impl Default for ContextCounts {
     fn default() -> Self {
-        Self { chosen: vec![[0; 4]; LEN], available: vec![[0; 4]; LEN], n_chosen: 0 }
+        Self { chosen: vec![[0; 4]; LEN], available: vec![[0; 4]; LEN], n_chosen: 0, windows: Vec::new() }
     }
 }
 
@@ -82,9 +138,11 @@ impl ContextCounts {
     pub fn add(&mut self, seq: &[u8], orf: &Orf, chosen: Option<usize>, min_len: usize) {
         let Some(chosen) = chosen else { return };
         self.n_chosen += 1;
-        for (k, b) in window(seq, chosen) {
-            self.chosen[k][b] += 1;
+        let w = window_array(seq, chosen);
+        for (k, &b) in w.iter().enumerate().filter(|(_, b)| **b != NONE) {
+            self.chosen[k][b as usize] += 1;
         }
+        self.windows.push(w);
         for s in orf.starts.iter().filter(|s| s.pos != chosen && orf.end - s.pos >= min_len) {
             for (k, b) in window(seq, s.pos) {
                 self.available[k][b] += 1;
@@ -102,7 +160,79 @@ impl ContextCounts {
     /// of the starts chosen in `centre` (for weights learned from a subset of
     /// the genes, centred on all of them).
     pub fn model_centred_on(&self, centre: &ContextCounts) -> ContextModel {
-        let w: Vec<[f64; 4]> = self
+        let w = self.log_ratios();
+        // The weights are additive over slots, so the mean over the chosen
+        // starts comes from the counts.
+        let total: f64 = centre.chosen.iter().zip(&w).map(|(c, w)| (0..4).map(|b| c[b] as f64 * w[b]).sum::<f64>()).sum();
+        let offset = if centre.n_chosen == 0 { 0.0 } else { total / centre.n_chosen as f64 };
+        ContextModel { w, mixture: None, offset }
+    }
+
+    /// The mixture model with `classes` upstream classes (see the module
+    /// documentation), learned from these counts and centred on the mean
+    /// weight of the starts chosen in `centre`. With one class, or no starts
+    /// to learn from, it is the plain model.
+    ///
+    /// EM starts from a split of the chosen starts by their upstream weight
+    /// under the plain model (in `classes` equal parts), so it is
+    /// deterministic.
+    pub fn mixture_centred_on(&self, centre: &ContextCounts, classes: usize) -> ContextModel {
+        assert!(classes >= 1, "at least one class is needed");
+        if classes == 1 || self.windows.is_empty() {
+            return self.model_centred_on(centre);
+        }
+        let w = self.log_ratios();
+        let other = log_probs(
+            &self.available.iter().map(|a| std::array::from_fn(|b| a[b] as f64 + 1.0)).collect::<Vec<[f64; 4]>>(),
+        );
+        let n = self.windows.len();
+        let mut resp = vec![vec![0.0f64; classes]; n];
+        let up: Vec<f64> = self.windows.iter().map(|x| log_lik(&w, x, 0..UP)).collect();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| up[a].total_cmp(&up[b]).then(a.cmp(&b)));
+        for (rank, &i) in order.iter().enumerate() {
+            resp[i][rank * classes / n] = 1.0;
+        }
+        let mut comps = Vec::new();
+        for iteration in 0..=MIXTURE_ITERATIONS {
+            // M step: each class's share and upstream base distributions,
+            // with a pseudocount of one.
+            comps = (0..classes)
+                .map(|c| {
+                    let mut counts = vec![[1.0f64; 4]; UP];
+                    let mut share = 0.0;
+                    for (x, r) in self.windows.iter().zip(&resp) {
+                        share += r[c];
+                        for k in (0..UP).filter(|&k| x[k] != NONE) {
+                            counts[k][x[k] as usize] += r[c];
+                        }
+                    }
+                    (((share + 1.0) / (n + classes) as f64).ln(), log_probs(&counts))
+                })
+                .collect::<Vec<_>>();
+            if iteration == MIXTURE_ITERATIONS {
+                break;
+            }
+            // E step: each start's posterior over the classes.
+            for (x, r) in self.windows.iter().zip(resp.iter_mut()) {
+                let l: Vec<f64> = comps.iter().map(|(lw, lp)| lw + log_lik(lp, x, 0..UP)).collect();
+                let z = log_sum_exp(l.iter().copied());
+                for (r, l) in r.iter_mut().zip(&l) {
+                    *r = (l - z).exp();
+                }
+            }
+        }
+        let mut model = ContextModel { w, mixture: Some(Mixture { classes: comps, other }), offset: 0.0 };
+        if !centre.windows.is_empty() {
+            model.offset = centre.windows.iter().map(|x| model.window_weight(x)).sum::<f64>() / centre.windows.len() as f64;
+        }
+        model
+    }
+
+    /// Per-slot log ratios, chosen starts against the others, with a
+    /// pseudocount of one per base in both distributions.
+    fn log_ratios(&self) -> Vec<[f64; 4]> {
+        self
             .chosen
             .iter()
             .zip(&self.available)
@@ -111,20 +241,32 @@ impl ContextCounts {
                 let ta = a.iter().sum::<u64>() as f64 + 4.0;
                 std::array::from_fn(|b| ((c[b] as f64 + 1.0) / tc).ln() - ((a[b] as f64 + 1.0) / ta).ln())
             })
-            .collect();
-        // The weights are additive over slots, so the mean over the chosen
-        // starts comes from the counts.
-        let total: f64 = centre.chosen.iter().zip(&w).map(|(c, w)| (0..4).map(|b| c[b] as f64 * w[b]).sum::<f64>()).sum();
-        let offset = if centre.n_chosen == 0 { 0.0 } else { total / centre.n_chosen as f64 };
-        ContextModel { w, offset }
+            .collect()
     }
 }
 
-/// Per-offset base weights (log ratios), and the offset that centres them.
+fn log_sum_exp(xs: impl Iterator<Item = f64> + Clone) -> f64 {
+    let m = xs.clone().fold(f64::NEG_INFINITY, f64::max);
+    m + xs.map(|x| (x - m).exp()).sum::<f64>().ln()
+}
+
+/// The upstream part of a mixture model.
+#[derive(Clone, Debug, PartialEq)]
+struct Mixture {
+    /// Per class: ln of its share, and per upstream slot ln P(base | class).
+    classes: Vec<(f64, Vec<[f64; 4]>)>,
+    /// Per upstream slot, ln P(base) at the candidate starts not chosen.
+    other: Vec<[f64; 4]>,
+}
+
+/// Per-offset base weights (log ratios), or a mixture for the upstream part,
+/// and the offset that centres them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ContextModel {
     /// Empty for the flat model.
     w: Vec<[f64; 4]>,
+    /// If set, it scores the upstream slots instead of `w`.
+    mixture: Option<Mixture>,
     offset: f64,
 }
 
@@ -139,7 +281,23 @@ impl ContextModel {
         if self.w.is_empty() {
             return 0.0;
         }
+        if self.mixture.is_some() {
+            return self.window_weight(&window_array(seq, pos)) - self.offset;
+        }
         window(seq, pos).map(|(k, b)| self.w[k][b]).sum::<f64>() - self.offset
+    }
+
+    /// The shares of the mixture's upstream classes (empty without one), for
+    /// diagnostics.
+    pub fn class_shares(&self) -> Vec<f64> {
+        self.mixture.as_ref().map_or_else(Vec::new, |m| m.classes.iter().map(|(lw, _)| lw.exp()).collect())
+    }
+
+    /// The uncentred weight of a window, for a mixture model.
+    fn window_weight(&self, x: &Window) -> f64 {
+        let m = self.mixture.as_ref().expect("a mixture model");
+        let up = log_sum_exp(m.classes.iter().map(|(lw, lp)| lw + log_lik(lp, x, 0..UP))) - log_lik(&m.other, x, 0..UP);
+        up + log_lik(&self.w, x, UP..LEN)
     }
 }
 
@@ -215,5 +373,79 @@ mod tests {
         assert!((mc.weight(&seq, a) - (m.weight(&seq, a) - m.weight(&seq, c))).abs() < 1e-9);
         assert_eq!(ContextModel::flat().weight(&seq, a), 0.0);
         assert_eq!(ContextCounts::new().model().weight(&seq, a), 0.0);
+        // A mixture of one class is the plain model.
+        assert_eq!(counts.mixture_centred_on(&other, 1), mc);
+        assert!(mc.class_shares().is_empty());
+    }
+
+    /// Training starts in random sequence, half of them with `motifs[0]` at
+    /// `at[0]` bases before the start codon, half with `motifs[1]` at `at[1]`;
+    /// each gene's ORF has a second start, in random sequence, not chosen.
+    /// Returns the sequence and the counts.
+    fn two_classes(motifs: [&[u8]; 2], at: [usize; 2]) -> (Vec<u8>, ContextCounts) {
+        let mut state = 11u64;
+        let mut rnd = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            b"ACGT"[((state >> 33) % 4) as usize]
+        };
+        let mut seq = Vec::new();
+        let mut counts = ContextCounts::new();
+        for i in 0..400 {
+            let begin = seq.len();
+            seq.extend((0..UP).map(|_| rnd()));
+            let (m, a) = (motifs[i % 2], at[i % 2]);
+            let chosen = seq.len();
+            seq[chosen - a..chosen - a + m.len()].copy_from_slice(m);
+            seq.extend_from_slice(b"ATG");
+            seq.extend((0..DOWN + UP).map(|_| rnd()));
+            let second = seq.len();
+            seq.extend_from_slice(b"ATG");
+            seq.extend((0..DOWN).map(|_| rnd()));
+            let orf = Orf {
+                strand: Strand::Forward,
+                begin,
+                end: seq.len(),
+                open_5p: false,
+                open_3p: false,
+                starts: vec![Start { pos: chosen, codon: Atg }, Start { pos: second, codon: Atg }],
+            };
+            counts.add(&seq, &orf, Some(chosen), 0);
+        }
+        (seq, counts)
+    }
+
+    #[test]
+    fn mixture_finds_two_classes() {
+        let (_, counts) = two_classes([b"AGGAGG", b"TTTTTT"], [14, 28]);
+        let plain = counts.model();
+        let mix = counts.mixture_centred_on(&counts, 2);
+        let shares = mix.class_shares();
+        assert_eq!(shares.len(), 2);
+        assert!(shares.iter().all(|&s| (s - 0.5).abs() < 0.1), "{shares:?}");
+        // Probe windows: each motif alone in otherwise poly-C sequence (C is
+        // as common as any base in the training windows), and neither.
+        let probe = |motif: Option<(&[u8], usize)>| {
+            let mut s = vec![b'C'; UP];
+            if let Some((m, a)) = motif {
+                s[UP - a..UP - a + m.len()].copy_from_slice(m);
+            }
+            s.extend_from_slice(b"ATG");
+            s.extend(std::iter::repeat_n(b'C', DOWN));
+            s
+        };
+        let sd = probe(Some((b"AGGAGG", 14)));
+        let box_ = probe(Some((b"TTTTTT", 28)));
+        let none = probe(None);
+        // Both models prefer either motif to none, but the plain one counts
+        // each motif at half strength (it is in half the genes), the mixture
+        // at full strength, within its class.
+        for s in [&sd, &box_] {
+            let gain_plain = plain.weight(s, UP) - plain.weight(&none, UP);
+            let gain_mix = mix.weight(s, UP) - mix.weight(&none, UP);
+            assert!(gain_plain > 0.0 && gain_mix > gain_plain + 2.0, "{gain_plain} {gain_mix}");
+        }
+        // Centred: the training starts average zero.
+        let mean = counts.windows.iter().map(|x| mix.window_weight(x)).sum::<f64>() / counts.windows.len() as f64;
+        assert!((mean - mix.offset).abs() < 1e-9);
     }
 }

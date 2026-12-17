@@ -25,6 +25,10 @@ enum Model {
     /// As `coding-start`, plus learned weights for the bases around the start
     /// codon (30 bp upstream, 15 bp downstream).
     CodingStartContext,
+    /// As `coding-start-context`, but the upstream bases are scored by a
+    /// mixture of two learned classes (e.g. genes with and without a
+    /// Shine-Dalgarno site).
+    CodingStartContextMix,
 }
 
 /// Predict protein-coding genes in a microbial genome.
@@ -83,10 +87,11 @@ fn main() -> Result<()> {
         stops.as_mut().map(|s| contigs.iter().map(|c| s.remove(&c.id).unwrap_or_default()).collect());
     let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
     let (genes, missing): (Vec<Vec<Gene>>, Vec<Vec<StopSite>>) = match (args.model, &given) {
-        (Model::Coding | Model::CodingStart | Model::CodingStartContext, _) => {
+        (Model::Coding | Model::CodingStart | Model::CodingStartContext | Model::CodingStartContextMix, _) => {
             let features = predict::Features {
                 start_prior: !matches!(args.model, Model::Coding),
-                context: matches!(args.model, Model::CodingStartContext),
+                context: matches!(args.model, Model::CodingStartContext | Model::CodingStartContextMix),
+                context_mix: matches!(args.model, Model::CodingStartContextMix),
             };
             let max_rounds = args.max_rounds as usize;
             let (prediction, missing) = match &given {
@@ -153,7 +158,12 @@ fn describe_round(i: usize, r: &predict::Round) -> String {
         r.new,
         per_gene(r.upstream_starts),
         per_gene(r.trimmed_bp)
-    )
+    ) + &if r.context_classes.is_empty() {
+        String::new()
+    } else {
+        let shares: Vec<String> = r.context_classes.iter().map(|s| format!("{s:.2}")).collect();
+        format!("; upstream classes {}", shares.join(" / "))
+    }
 }
 
 fn unscored(genes: Vec<predict::Scored>) -> Vec<Gene> {
