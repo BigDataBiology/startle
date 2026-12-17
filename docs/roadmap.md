@@ -195,7 +195,8 @@ their ORFs, not all of them (`5d0f991`).
   verified set, and the weights learned from those predictions settle at
   that biased point. A fix needs evidence outside the model's own labels
   (training starts on confident genes only; a positional prior; RBS).
-- A genome takes 0.07–0.8 s of CPU time, 2.4–5× the baselines (see
+- `coding-start-context` takes 0.1–1.3 s of CPU time per genome, 2.3–9×
+  the baselines (median 5×) and about a tenth of Prodigal's time (see
   "Speed" below).
 
 ### Phase 4: first-order chain with soft β (the key experiment)
@@ -246,40 +247,52 @@ their ORFs, not all of them (`5d0f991`).
 
 ## Speed
 
-Single-worker timing run (startle-benchmarks, startle `1053eaa`,
-2026-12-15): each tool runs 3 times in a row on each genome, and the
-median is kept. CPU time in seconds (user + system; wall time is within
-a few percent, because every tool here runs on one thread, except Balrog,
-which is up to 8% above wall time):
+Single-worker timing run (startle-benchmarks, startle `5d0f991` built
+with pixi's rustc 1.100, 2026-12-16/17): each tool runs 3 times in a row
+on each genome, and the median is kept. CPU time in seconds (user +
+system). Wall time is within 1% of CPU time for Prodigal, pyrodigal and
+startle (up to 7% on the smallest runs); Balrog's CPU time is up to 8%
+above wall time, and deeprok's up to 12%, although it runs with
+`--threads 1`. deeprok assumes table 11, so it is not run on
+*M. genitalium* (table 4).
 
-| Genome | Mb | Prodigal | pyrodigal | Balrog | `longest` | `atg` | `coding` | `coding-start` |
-|---|---|---|---|---|---|---|---|---|
-| *P. fluorescens* | 6.06 | 11.5 | 3.85 | 244 | 0.17 | 0.16 | 0.78 | 0.82 |
-| *B. fragilis* | 5.37 | 12.3 | 4.02 | 155 | 0.16 | 0.15 | 0.61 | 0.61 |
-| E. coli K-12 | 4.64 | 6.77 | 2.72 | 144 | 0.13 | 0.12 | 0.54 | 0.58 |
-| *M. tuberculosis* H37Rv | 4.41 | 12.0 | 2.88 | 179 | 0.12 | 0.12 | 0.60 | 0.61 |
-| *R. denitrificans* | 4.33 | 7.27 | 2.83 | 223 | 0.13 | 0.12 | 0.56 | 0.58 |
-| *B. subtilis* | 4.04 | 5.04 | 2.04 | 114 | 0.12 | 0.11 | 0.42 | 0.46 |
-| *C. crescentus* | 4.02 | 5.25 | 2.15 | 132 | 0.11 | 0.10 | 0.48 | 0.48 |
-| *C. glutamicum* | 3.36 | 5.33 | 2.10 | 144 | 0.11 | 0.10 | 0.40 | 0.41 |
-| *S. aureus* | 2.79 | 2.53 | 1.07 | 67 | 0.09 | 0.09 | 0.26 | 0.27 |
-| *N. pharaonis* | 2.75 | 6.79 | 2.36 | 106 | 0.08 | 0.08 | 0.35 | 0.34 |
-| *H. salinarum* | 2.67 | 7.12 | 2.35 | 126 | 0.08 | 0.08 | 0.32 | 0.33 |
-| *S. acidocaldarius* | 2.23 | 3.27 | 1.15 | 42 | 0.07 | 0.07 | 0.20 | 0.22 |
-| *M. genitalium* | 0.58 | 1.05 | 0.47 | 20 | 0.02 | 0.03 | 0.07 | 0.07 |
-| total (Mb/s) | 47.3 | 86 (0.55) | 30 (1.6) | 1696 (0.03) | 1.4 (34) | 1.3 (35) | 5.6 (8.4) | 5.8 (8.2) |
+| Genome | Mb | Prodigal | pyrodigal | Balrog | deeprok | `longest` | `atg` | `coding` | `coding-start` | `coding-start-context` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| *P. fluorescens* | 6.06 | 13.7 | 5.31 | 291 | 1586 | 0.19 | 0.19 | 1.08 | 1.08 | 1.31 |
+| *B. fragilis* | 5.37 | 15.8 | 4.65 | 182 | 1527 | 0.19 | 0.27 | 0.80 | 0.83 | 0.91 |
+| E. coli K-12 | 4.64 | 6.86 | 2.66 | 180 | 1436 | 0.17 | 0.15 | 0.69 | 0.69 | 0.85 |
+| *M. tuberculosis* H37Rv | 4.41 | 12.3 | 2.96 | 187 | 1141 | 0.15 | 0.15 | 0.80 | 0.82 | 0.97 |
+| *R. denitrificans* | 4.33 | 7.24 | 2.94 | 215 | 1413 | 0.16 | 0.16 | 0.80 | 0.80 | 1.22 |
+| *B. subtilis* | 4.04 | 5.17 | 2.08 | 120 | 1131 | 0.14 | 0.14 | 0.61 | 0.61 | 0.68 |
+| *C. crescentus* | 4.02 | 5.34 | 2.20 | 168 | 791 | 0.12 | 0.12 | 0.64 | 0.75 | 1.08 |
+| *C. glutamicum* | 3.36 | 6.51 | 2.69 | 177 | 837 | 0.13 | 0.12 | 0.54 | 0.57 | 0.68 |
+| *S. aureus* | 2.79 | 3.41 | 1.46 | 88 | 601 | 0.11 | 0.11 | 0.35 | 0.37 | 0.39 |
+| *N. pharaonis* | 2.75 | 7.17 | 2.40 | 110 | 587 | 0.10 | 0.09 | 0.48 | 0.46 | 0.55 |
+| *H. salinarum* | 2.67 | 7.37 | 2.49 | 131 | 640 | 0.10 | 0.09 | 0.46 | 0.45 | 0.51 |
+| *S. acidocaldarius* | 2.23 | 3.60 | 1.27 | 67 | 689 | 0.08 | 0.08 | 0.27 | 0.28 | 0.29 |
+| *M. genitalium* | 0.58 | 1.20 | 0.57 | 24 | – | 0.04 | 0.05 | 0.10 | 0.10 | 0.11 |
+| total (Mb/s) | 47.3 | 96 (0.49) | 34 (1.4) | 1941 (0.024) | 12381 (0.0038) | 1.7 (28) | 1.7 (28) | 7.6 (6.2) | 7.8 (6) | 9.5 (5) |
 
-- `coding-start` is 9–22× faster than Prodigal (median 14×) and faster
-  than pyrodigal (4–7×); the baselines are 28–97× faster than Prodigal
-  (median 54×). The self-trained models cost 2.4–5× the baselines
-  (median 4×).
-- pyrodigal is 2.2–4.2× faster than bioconda's Prodigal 2.6.3 (median
+- `coding-start-context`, the current model, is 4.9–17× faster than
+  Prodigal (median 10.5×) and 2.0–5.3× faster than pyrodigal (median
+  4×). The start context costs 2–51% over `coding-start` (median 19%).
+  The baselines are 25–84× faster than Prodigal (median 46×); the
+  self-trained models cost 2.2–6.3× the baselines (median about 4.5×).
+- pyrodigal is 2.1–4.2× faster than bioconda's Prodigal 2.6.3 (median
   2.6×), with identical output.
-- Balrog takes 13–31× Prodigal's time (median 21×; 20 s–4 min per genome).
-- Peak RSS: Balrog 1.9 GiB on every genome, pyrodigal 83–248 MB, Prodigal up
-  to 169 MB, startle-coding up to 55 MB. The benchmark's measurement counts
-  the Python parent's memory at fork (about 43 MB), so smaller values only
-  give an upper bound: the baselines use less than 43 MB.
+- Balrog takes 12–32× Prodigal's time (median 21×; 24 s–5 min per
+  genome). deeprok takes 82–219× (median 138×; 10–26 min per genome,
+  3.4 h for the 12 genomes).
+- Peak RSS (GNU time, without the benchmark's own memory): startle
+  5.6–55 MiB (the baselines at most 32 MiB), Prodigal 16–168 MiB,
+  pyrodigal 81–247 MiB, Balrog 1.9 GiB on every genome, deeprok
+  1.4–2.6 GiB.
+- Prodigal and Balrog took 12–14% longer in all than in the previous
+  timing run (2026-12-15, startle `1053eaa`), on the same versions: that
+  is the size of run-to-run variation on this machine. Startle's
+  `coding` and `coding-start` took 34–36% longer (5.6–5.8 s then,
+  7.6–7.8 s now), more than that variation; the coding score has since
+  become a codon Markov chain (`b09f3b6`).
 
 ## `startle --fast`
 
