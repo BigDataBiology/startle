@@ -17,7 +17,8 @@
 //! predictions until the gene set stops changing or after a given number of
 //! rounds ([`DEFAULT_MAX_ROUNDS`] by default in the CLI). The start-codon
 //! prior and the start context are flat in the first round (the seed's starts are a rule's, not real ones) and learned from the
-//! predictions after that. All contigs are pooled for training. In oracle-stop mode it is
+//! predictions after that, but only from the genes whose start was a clear
+//! choice ([`CONFIDENT_MARGIN`]). All contigs are pooled for training. In oracle-stop mode it is
 //! trained on the given stops' genes instead, with their starts re-chosen each
 //! round.
 //!
@@ -44,6 +45,23 @@ pub const DEFAULT_MAX_ROUNDS: usize = 20;
 
 /// Shortest baseline gene, in bp, used to train the first coding model.
 pub const MIN_SEED_LEN: usize = 300;
+
+/// The start prior and the start context are learned only from the genes
+/// whose start scored at least this much (in nats) above every other
+/// candidate start of its ORF, under the model that predicted it; they are
+/// still centred on all genes.
+///
+/// Hard EM labels each gene with its best-scoring start, so where two starts
+/// score about the same (often a GTG or TTG a few codons upstream of an ATG)
+/// the label is the model's own guess, and learning from it entrenches the
+/// guess: on *M. tuberculosis* the predictions came to use far more GTG and
+/// TTG than the verified starts do, and the learned weights penalized them
+/// too little. A margin of 2 (odds of about 7 to 1) keeps most genes; 1 to 5
+/// all gave about the same results on the benchmark genomes. Centring on the
+/// confident genes only would raise the bar for every gene, as their starts
+/// look better than the rest's: that trades 3′ sensitivity for precision,
+/// which is not this setting's job.
+pub const CONFIDENT_MARGIN: f64 = 2.0;
 
 /// Which features score a candidate, besides coding potential (always on).
 /// Each is a separate `--model` variant, so an ablation can show what it adds.
@@ -249,14 +267,43 @@ fn background(prepared: &[Prepared]) -> HexamerCounts {
     counts
 }
 
+/// Whether the start at `chosen` (strand coordinates) of ORF `o` scores at
+/// least [`CONFIDENT_MARGIN`] above every other start of `o` that gives a gene
+/// at least `min_len` bp long, under `model`. Always true if it has no rival.
+fn confident(o: &Orf, seq: &[u8], model: &Model, chosen: usize, min_len: usize) -> bool {
+    let scores = model.coding.suffix_scores(seq, o.begin, body_end(o));
+    let score = |pos: usize, codon| scores[(pos - o.begin) / 3] + model.start.weight(Some(codon)) + model.context.weight(seq, pos);
+    let mut own = None;
+    let mut rival = f64::NEG_INFINITY;
+    for s in o.starts.iter().filter(|s| o.end - s.pos >= min_len) {
+        if s.pos == chosen {
+            own = Some(score(s.pos, s.codon));
+        } else {
+            rival = rival.max(score(s.pos, s.codon));
+        }
+    }
+    own.is_some_and(|own| own - rival >= CONFIDENT_MARGIN)
+}
+
 /// Train on `genes` (per contig): counts their bodies as coding, on top of
 /// `bg`, and, if `learn_starts`, their start codons for the start prior
 /// (otherwise flat) and, if `learn_context`, their start contexts (otherwise
-/// flat). Partial genes are skipped.
-fn train(bg: &HexamerCounts, prepared: &[Prepared], genes: &[Vec<Scored>], learn_starts: bool, learn_context: bool) -> Model {
+/// flat). Partial genes are skipped. The start prior and context are learned
+/// from the genes whose start is [`confident`] under `prev`, the model that
+/// predicted them (all genes if `None`), and centred on all genes.
+fn train(
+    bg: &HexamerCounts,
+    prepared: &[Prepared],
+    genes: &[Vec<Scored>],
+    learn_starts: bool,
+    learn_context: bool,
+    prev: Option<&Model>,
+) -> Model {
     let mut counts = bg.clone();
+    // Confident genes for the weights, all genes for centring them.
     let mut starts = StartCounts::new();
-    let mut ctx = learn_context.then(ContextCounts::new);
+    let mut all_starts = StartCounts::new();
+    let mut ctx = learn_context.then(|| (ContextCounts::new(), ContextCounts::new()));
     for (p, gs) in prepared.iter().zip(genes) {
         let n = p.seq.len();
         // ORFs by strand and end (strand coordinates), to find a gene's ORF.
@@ -272,16 +319,24 @@ fn train(bg: &HexamerCounts, prepared: &[Prepared], genes: &[Vec<Scored>], learn
             };
             counts.add_coding(p.strand_seq(g.strand), a, b - 3);
             if let Some(o) = by_end.get(&(g.strand, b)) {
+                let seq = p.strand_seq(g.strand);
                 let chosen = g.start_codon.map(|_| a);
-                starts.add(o, chosen, p.min_len);
-                if let Some(ctx) = &mut ctx {
-                    ctx.add(p.strand_seq(g.strand), o, chosen, p.min_len);
+                let sure = chosen.is_some_and(|c| prev.is_none_or(|m| confident(o, seq, m, c, p.min_len)));
+                all_starts.add(o, chosen, p.min_len);
+                if sure {
+                    starts.add(o, chosen, p.min_len);
+                }
+                if let Some((sure_ctx, all_ctx)) = &mut ctx {
+                    all_ctx.add(seq, o, chosen, p.min_len);
+                    if sure {
+                        sure_ctx.add(seq, o, chosen, p.min_len);
+                    }
                 }
             }
         }
     }
-    let start = if learn_starts { starts.prior() } else { StartPrior::flat() };
-    let context = ctx.map_or_else(ContextModel::flat, |c| c.model());
+    let start = if learn_starts { starts.prior_centred_on(&all_starts) } else { StartPrior::flat() };
+    let context = ctx.map_or_else(ContextModel::flat, |(sure, all)| sure.model_centred_on(&all));
     Model { coding: counts.model(), start, context }
 }
 
@@ -308,13 +363,15 @@ where
     let bg = background(prepared);
     let mut genes = seed;
     let mut rounds = Vec::new();
+    let mut prev: Option<Model> = None;
     for round in 0..max_rounds {
-        let model = train(&bg, prepared, &genes, features.start_prior && round > 0, features.context && round > 0);
+        let model = train(&bg, prepared, &genes, features.start_prior && round > 0, features.context && round > 0, prev.as_ref());
         let next: Vec<Vec<Scored>> = prepared.iter().map(|p| predict(p, &model)).collect();
         let stats = round_stats(prepared, &next, &genes, model.start.weights());
         let same = stats.new == 0 && stats.genes == genes.iter().map(Vec::len).sum::<usize>();
         rounds.push(stats);
         genes = next;
+        prev = Some(model);
         if same {
             break;
         }

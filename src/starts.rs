@@ -72,14 +72,21 @@ impl StartCounts {
     /// The prior, with a pseudocount of one for every codon type in both
     /// distributions, centred on the mean log ratio of the chosen starts.
     pub fn prior(&self) -> StartPrior {
+        self.prior_centred_on(self)
+    }
+
+    /// The prior learned from these counts, but centred on the mean log
+    /// ratio of the starts chosen in `centre` (for weights learned from a
+    /// subset of the genes, centred on all of them).
+    pub fn prior_centred_on(&self, centre: &StartCounts) -> StartPrior {
         let tc = self.n_chosen() as f64 + 3.0;
         let ta = self.available.iter().sum::<u64>() as f64 + 3.0;
         let mut w = [0.0; 3];
         for (i, w) in w.iter_mut().enumerate() {
             *w = ((self.chosen[i] as f64 + 1.0) / tc).ln() - ((self.available[i] as f64 + 1.0) / ta).ln();
         }
-        let n = self.n_chosen();
-        let offset = if n == 0 { 0.0 } else { (0..3).map(|i| self.chosen[i] as f64 * w[i]).sum::<f64>() / n as f64 };
+        let n = centre.n_chosen();
+        let offset = if n == 0 { 0.0 } else { (0..3).map(|i| centre.chosen[i] as f64 * w[i]).sum::<f64>() / n as f64 };
         StartPrior { w, offset }
     }
 }
@@ -167,6 +174,27 @@ mod tests {
         // The chosen starts' weights average to zero.
         let mean = (2.0 * p.weight(Some(Atg)) + p.weight(Some(Gtg))) / 3.0;
         assert!(mean.abs() < 1e-12);
+    }
+
+    #[test]
+    fn centred_on_other_counts() {
+        let o = orf(&[(0, Ttg), (30, Gtg), (60, Atg)], 300);
+        let mut some = StartCounts::new();
+        some.add(&o, Some(60), 90);
+        some.add(&o, Some(30), 90);
+        let mut all = some.clone();
+        all.add(&o, Some(0), 90);
+        all.add(&o, Some(0), 90);
+        // The same log ratios, centred on the other counts' chosen starts:
+        // ATG, GTG and two TTG.
+        let p = some.prior_centred_on(&all);
+        assert_eq!(p.weights(), some.prior().weights());
+        let w = p.weights();
+        let offset = (w[0] + w[1] + 2.0 * w[2]) / 4.0;
+        for (c, r) in [Atg, Gtg, Ttg].into_iter().zip(w) {
+            assert!((p.weight(Some(c)) - (r - offset)).abs() < 1e-12);
+        }
+        assert_eq!(some.prior_centred_on(&some), some.prior());
     }
 
     #[test]

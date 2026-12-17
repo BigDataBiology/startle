@@ -95,6 +95,13 @@ impl ContextCounts {
     /// The model, with a pseudocount of one per base in both distributions,
     /// centred on the mean weight of the chosen starts.
     pub fn model(&self) -> ContextModel {
+        self.model_centred_on(self)
+    }
+
+    /// The model learned from these counts, but centred on the mean weight
+    /// of the starts chosen in `centre` (for weights learned from a subset of
+    /// the genes, centred on all of them).
+    pub fn model_centred_on(&self, centre: &ContextCounts) -> ContextModel {
         let w: Vec<[f64; 4]> = self
             .chosen
             .iter()
@@ -107,8 +114,8 @@ impl ContextCounts {
             .collect();
         // The weights are additive over slots, so the mean over the chosen
         // starts comes from the counts.
-        let total: f64 = self.chosen.iter().zip(&w).map(|(c, w)| (0..4).map(|b| c[b] as f64 * w[b]).sum::<f64>()).sum();
-        let offset = if self.n_chosen == 0 { 0.0 } else { total / self.n_chosen as f64 };
+        let total: f64 = centre.chosen.iter().zip(&w).map(|(c, w)| (0..4).map(|b| c[b] as f64 * w[b]).sum::<f64>()).sum();
+        let offset = if centre.n_chosen == 0 { 0.0 } else { total / centre.n_chosen as f64 };
         ContextModel { w, offset }
     }
 }
@@ -199,6 +206,13 @@ mod tests {
         assert!((m.weight(&seq, c) - (expect(c) - offset)).abs() < 1e-9);
         // Centred: the training start scores zero, the other one less.
         assert!(m.weight(&seq, a).abs() < 1e-9 && m.weight(&seq, c) < 0.0);
+        // Centred on other counts: the same weights, shifted. Here on the
+        // start at `c`, so it scores zero and the one at `a` more.
+        let mut other = ContextCounts::new();
+        other.add(&seq, &orf, Some(c), 0);
+        let mc = counts.model_centred_on(&other);
+        assert!(mc.weight(&seq, c).abs() < 1e-9);
+        assert!((mc.weight(&seq, a) - (m.weight(&seq, a) - m.weight(&seq, c))).abs() < 1e-9);
         assert_eq!(ContextModel::flat().weight(&seq, a), 0.0);
         assert_eq!(ContextCounts::new().model().weight(&seq, a), 0.0);
     }

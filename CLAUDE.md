@@ -112,7 +112,11 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   stop. Self-trained (hard EM, at most `--max-rounds` rounds, default 20,
   all contigs pooled) from the `longest` baseline's genes ≥ 300 bp, or in oracle mode from the given
   stops' genes; the start prior and the start context are flat in the first
-  round and learned from the predictions after that. It predicts a whole genome at once, not contig by contig.
+  round and learned from the predictions after that, but only from genes
+  whose start beat the ORF's other candidates by ≥ `CONFIDENT_MARGIN` (2
+  nats) under the previous round's model; they are still centred on all
+  genes (centring on the confident ones only would shift every score and so
+  trade 3′ sensitivity for precision). It predicts a whole genome at once, not contig by contig.
   `predict` and `predict_at_stops` return a `Prediction`: the genes plus one
   `Round` of statistics per EM round (start weights, genes and how many are
   new, start codons, upstream starts skipped), which `-v` prints.
