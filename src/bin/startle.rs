@@ -2,10 +2,10 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use startle::baseline::{self, Gene, StartRule};
-use startle::{StopSite, predict};
+use startle::{GeneticCode, StopSite, predict};
 
 /// Gene-calling model.
 #[derive(Clone, Copy, ValueEnum)]
@@ -31,6 +31,22 @@ enum Model {
     CodingStartContextMix,
 }
 
+/// The `-g` argument.
+#[derive(Clone, Copy)]
+enum Table {
+    Auto,
+    Fixed(u8),
+}
+
+fn parse_table(s: &str) -> Result<Table, String> {
+    if s == "auto" {
+        return Ok(Table::Auto);
+    }
+    let id: u8 = s.parse().map_err(|_| format!("expected a table number or `auto`, not {s:?}"))?;
+    startle::GeneticCode::new(id).map_err(|e| e.to_string())?;
+    Ok(Table::Fixed(id))
+}
+
 /// Predict protein-coding genes in a microbial genome.
 #[derive(Parser)]
 #[command(version)]
@@ -41,9 +57,12 @@ struct Args {
     /// Output GFF3 path.
     #[arg(short, long)]
     output: PathBuf,
-    /// Translation table.
-    #[arg(short = 'g', long, default_value_t = 11)]
-    table: u8,
+    /// Translation table (4, 11 or 25), or `auto`: call genes under tables 11
+    /// and 4 and keep table 4 only if its coding density is more than 0.05
+    /// higher and above 0.70 (CheckM's rule); the choice is written as a
+    /// comment in the GFF. `auto` never picks 25, whose genes are those of 4.
+    #[arg(short = 'g', long, default_value = "11", value_parser = parse_table)]
+    table: Table,
     /// Gene-calling model.
     #[arg(long, value_enum, default_value_t = Model::Longest)]
     model: Model,
@@ -68,7 +87,9 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let code = startle::GeneticCode::new(args.table)?;
+    if matches!(args.table, Table::Auto) && args.stops.is_some() {
+        bail!("-g auto cannot be combined with --stops: give the translation table");
+    }
     let mut stops = match &args.stops {
         Some(p) => {
             let f = File::open(p).with_context(|| format!("cannot open {}", p.display()))?;
@@ -86,44 +107,38 @@ fn main() -> Result<()> {
     let given: Option<Vec<Vec<StopSite>>> =
         stops.as_mut().map(|s| contigs.iter().map(|c| s.remove(&c.id).unwrap_or_default()).collect());
     let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
-    let (genes, missing): (Vec<Vec<Gene>>, Vec<Vec<StopSite>>) = match (args.model, &given) {
-        (Model::Coding | Model::CodingStart | Model::CodingStartContext | Model::CodingStartContextMix, _) => {
-            let features = predict::Features {
-                start_prior: !matches!(args.model, Model::Coding),
-                context: matches!(args.model, Model::CodingStartContext | Model::CodingStartContextMix),
-                context_mix: matches!(args.model, Model::CodingStartContextMix),
-            };
-            let max_rounds = args.max_rounds as usize;
-            let (prediction, missing) = match &given {
-                None => (predict::predict(&seqs, &code, features, max_rounds), vec![]),
-                Some(given) => predict::predict_at_stops(&seqs, &code, given, features, max_rounds),
-            };
+    let (table, Calls { genes, missing, rounds }) = match args.table {
+        Table::Fixed(id) => (id, call_genes(&args, &GeneticCode::new(id)?, &seqs, given.as_deref())),
+        Table::Auto => {
+            let calls_11 = call_genes(&args, &GeneticCode::new(11)?, &seqs, None);
+            let calls_4 = call_genes(&args, &GeneticCode::new(4)?, &seqs, None);
+            let density_11 = startle::coding_density(&seqs, &calls_11.genes);
+            let density_4 = startle::coding_density(&seqs, &calls_4.genes);
+            let table = startle::choose_table(density_11, density_4);
+            let note = format!(
+                "translation table {table} chosen automatically \
+                 (coding density: table 11 {density_11:.4}, table 4 {density_4:.4})"
+            );
+            writeln!(out, "# startle: {note}")?;
             if args.verbose {
-                for (i, r) in prediction.rounds.iter().enumerate() {
-                    eprintln!("startle: {}", describe_round(i + 1, r));
-                }
+                eprintln!("startle: {note}");
             }
-            (prediction.genes.into_iter().map(unscored).collect(), missing)
-        }
-        (Model::Longest | Model::Atg, _) => {
-            let rule = if matches!(args.model, Model::Longest) { StartRule::Longest } else { StartRule::Atg };
-            match &given {
-                None => (seqs.iter().map(|s| baseline::predict(s, &code, rule)).collect(), vec![]),
-                Some(given) => {
-                    seqs.iter().zip(given).map(|(s, g)| baseline::predict_at_stops(s, &code, rule, g)).unzip()
-                }
-            }
+            (table, if table == 4 { calls_4 } else { calls_11 })
         }
     };
+    if args.verbose {
+        for (i, r) in rounds.iter().enumerate() {
+            eprintln!("startle: {}", describe_round(i + 1, r));
+        }
+    }
     let mut unmatched = 0;
     for (i, c) in contigs.iter().enumerate() {
         if let Some(s) = missing.get(i).and_then(|m| m.first()) {
             eprintln!(
-                "startle: warning: {} stop(s) on {} give no gene (no stop codon there in table {}, \
+                "startle: warning: {} stop(s) on {} give no gene (no stop codon there in table {table}, \
                  or no start codon upstream), e.g. {} {}",
                 missing[i].len(),
                 c.id,
-                args.table,
                 s.strand.as_str(),
                 s.pos
             );
@@ -144,6 +159,44 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The genes of one run, per contig, with the given stops that give none
+/// (oracle mode) and the self-training rounds (`coding` models).
+struct Calls {
+    genes: Vec<Vec<Gene>>,
+    missing: Vec<Vec<StopSite>>,
+    rounds: Vec<predict::Round>,
+}
+
+/// Call genes with the model chosen on the command line, in full mode or,
+/// with `given` stops, in oracle mode.
+fn call_genes(args: &Args, code: &GeneticCode, seqs: &[&[u8]], given: Option<&[Vec<StopSite>]>) -> Calls {
+    match args.model {
+        Model::Coding | Model::CodingStart | Model::CodingStartContext | Model::CodingStartContextMix => {
+            let features = predict::Features {
+                start_prior: !matches!(args.model, Model::Coding),
+                context: matches!(args.model, Model::CodingStartContext | Model::CodingStartContextMix),
+                context_mix: matches!(args.model, Model::CodingStartContextMix),
+            };
+            let max_rounds = args.max_rounds as usize;
+            let (prediction, missing) = match given {
+                None => (predict::predict(seqs, code, features, max_rounds), vec![]),
+                Some(given) => predict::predict_at_stops(seqs, code, given, features, max_rounds),
+            };
+            Calls { genes: prediction.genes.into_iter().map(unscored).collect(), missing, rounds: prediction.rounds }
+        }
+        Model::Longest | Model::Atg => {
+            let rule = if matches!(args.model, Model::Longest) { StartRule::Longest } else { StartRule::Atg };
+            let (genes, missing) = match given {
+                None => (seqs.iter().map(|s| baseline::predict(s, code, rule)).collect(), vec![]),
+                Some(given) => {
+                    seqs.iter().zip(given).map(|(s, g)| baseline::predict_at_stops(s, code, rule, g)).unzip()
+                }
+            };
+            Calls { genes, missing, rounds: vec![] }
+        }
+    }
 }
 
 /// One line of `--verbose` output.

@@ -59,6 +59,11 @@ Model variants are selected by CLI flags in one binary, not separate programs.
 - `src/bin/startle.rs`: clap CLI (`-i`, `-o`, `-g` table, `--model`, `--stops`
   oracle-stop file, `--max-rounds` of self-training, `-v` per-round training
   diagnostics on stderr). Keep it thin; logic belongs in the library.
+  `-g auto` (not with `--stops`) runs the chosen model under tables 11 and
+  4, keeps the genes of the table `code::choose_table` picks from the two
+  coding densities (`lib.rs` `coding_density`: CheckM's rule, table 4 only
+  if its density is > 0.05 higher and > 0.70), and records the choice and
+  both densities in a `# startle:` comment line after the GFF header.
 - `src/lib.rs`: FASTA reading (needletail; sequences upper-cased, ID = first
   header word), stop-list reading and GFF writing.
 - Oracle-stop mode (`--stops`): a stop is a `StopSite` (`orfs.rs`): strand
@@ -68,7 +73,7 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   model's rule; no length limit, no overlap resolution); stops that give none
   are warned about on stderr, not errors.
 - `src/code.rs`: translation tables **as data** (stop set + start set; tables
-  11, 4, 25). Codons are 2-bit indices 0..64 (A=0, C=1, G=2, T=3, first base
+  11, 4, 25) and the automatic 11-vs-4 rule (`choose_table`). Codons are 2-bit indices 0..64 (A=0, C=1, G=2, T=3, first base
   most significant); a codon containing a non-ACGT base is neither start nor
   stop.
 - `src/orfs.rs`: stop-to-stop ORFs on both strands, each carrying all

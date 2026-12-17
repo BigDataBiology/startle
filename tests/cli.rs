@@ -170,3 +170,31 @@ fn coding_models_run() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+#[test]
+fn auto_table() {
+    // One gene in table 4; in table 11 its first TGA cuts it to 96 bp (CTG
+    // before each TGA, so no other frame gains a start).
+    let t4 = format!("{FLANK}ATG{}{}TAA{FLANK}", format!("{}TGA", "GCC".repeat(30)).repeat(10), "GCC".repeat(30));
+    let (ok, text) = run("auto-4", &format!(">c\n{t4}\n"), &["-g", "auto"]);
+    assert!(ok);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[2].starts_with("# startle: translation table 4 chosen automatically (coding density: table 11 0.09"), "{text}");
+    let genes: Vec<Vec<&str>> = lines.iter().filter(|l| !l.starts_with('#')).map(|l| l.split('\t').collect()).collect();
+    assert_eq!(genes.len(), 1, "{text}");
+    assert_eq!((genes[0][3], genes[0][4]), ("13", &*(t4.len() - 12).to_string()));
+    let (ok, t4_fixed) = run("auto-4-fixed", &format!(">c\n{t4}\n"), &["-g", "4"]);
+    assert!(ok);
+    assert_eq!(text.lines().filter(|l| !l.starts_with("# ")).collect::<Vec<_>>(), t4_fixed.lines().collect::<Vec<_>>());
+
+    // No TGA at all: both tables give the same genes, so table 11.
+    let (ok, text) = run("auto-11", &format!(">c\n{}\n", two_start_gene()), &["-g", "auto", "--model", "atg"]);
+    assert!(ok);
+    assert!(text.contains("# startle: translation table 11 chosen automatically"), "{text}");
+    assert_eq!(text.lines().filter(|l| !l.starts_with('#')).count(), 1, "{text}");
+
+    let (ok, _) = run("auto-stops", ">c\nACGT\n", &["-g", "auto", "--stops", "/nonexistent"]);
+    assert!(!ok);
+    let (ok, _) = run("auto-bad", ">c\nACGT\n", &["-g", "automatic"]);
+    assert!(!ok);
+}

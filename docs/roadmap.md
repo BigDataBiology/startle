@@ -387,9 +387,23 @@ learned from confident genes only (`c3e0df9`; see the last bullet below).
   more StartLink+ genomes (startle-benchmarks `PLAN.md`, Datasets items 3–6).
 - **Translation tables in earnest:**
   - test 4 and 25 against references;
-  - decide on **automatic table detection**, e.g. decode under 11 and 4 and
-    compare coding density and gene-length distributions. Check what Prodigal
-    does here (`main.c`) before designing our own;
+  - **automatic table detection**: Prodigal has none (`-g` defaults to 11;
+    `main.c` never compares tables). CheckM, CheckM2 and GTDB-Tk run
+    Prodigal under 4 and 11 and pick 4 only if its coding density is
+    > 0.05 higher and > 0.70; they never consider 25 (whose stops, and so
+    genes, are those of 4). *Done (CheckM's rule as `-g auto`, December
+    2026):* on the 23 benchmark genomes it picks 11 on every table-11
+    genome and 4 on *M. genitalium*, with both `longest` and
+    `coding-start-context-mix`. Densities (11 / 4): *M. genitalium*
+    0.904 / 0.976 (`longest`), 0.798 / 0.953 (`-mix`); on table-11 genomes
+    with `-mix`, table 4 is never higher by more than 0.004, and on
+    high-GC genomes it is much lower (*T. bispora* 0.822 / 0.649), as the
+    self-trained model learns little from merged genes. `longest` calls
+    nearly every ORF (density ~0.96), so its gap is small (0.07 on
+    *M. genitalium*, table 4 up to 0.03 higher on table-11 genomes).
+    Next: test on MAG collections (fragmented, contaminated, small), where
+    the rule is known to be used; compare with Codetta calls; consider a
+    likelihood-based rule instead of thresholds tuned on Prodigal;
   - check whether recoded phages (TAG/TGA reassigned, e.g. crAss-like phages)
     need to be supported.
 - Non-canonical starts (CTG, ATT, ATC) as low-prior candidates. Measure
@@ -534,7 +548,7 @@ Output requirements this adds:
 | Issue | Phase | Notes |
 |---|---|---|
 | Translation tables 11 / 4 / 25 (stop and start sets as data) | 2 | design in from the start |
-| Automatic table detection | 5 | compare with Prodigal's behaviour |
+| Automatic table detection | 5 | `-g auto`: CheckM's 11-vs-4 coding-density rule; to test on MAGs |
 | Recoded phages | 5 | decide whether in scope |
 | Selenocysteine / pyrrolysine readthrough | — | out of scope; excluded from references, counted |
 | Programmed frameshifts, pseudogenes | — | out of scope; excluded from references |

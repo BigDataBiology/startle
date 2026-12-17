@@ -45,6 +45,22 @@ const TABLES: &[TableDef] = &[
 /// Translation tables accepted on the command line.
 pub const SUPPORTED_TABLES: &[u8] = &[4, 11, 25];
 
+/// Automatic choice between tables 11 and 4: CheckM's rule (also CheckM2's
+/// and GTDB-Tk's). Genes are called under both tables, and table 4 is chosen
+/// only if its coding density beats table 11's by more than this...
+pub const AUTO_MIN_GAIN: f64 = 0.05;
+/// ...and is itself above this. Otherwise table 11.
+pub const AUTO_MIN_DENSITY: f64 = 0.70;
+
+/// The table [`AUTO_MIN_GAIN`] and [`AUTO_MIN_DENSITY`] choose, given the
+/// coding densities (coding bases over all bases) under tables 11 and 4.
+///
+/// Table 25 (TGA = Gly) has the same stops as table 4, so it gives the same
+/// genes: telling the two apart needs the protein sequences, not gene calls.
+pub fn choose_table(density_11: f64, density_4: f64) -> u8 {
+    if density_4 - density_11 > AUTO_MIN_GAIN && density_4 > AUTO_MIN_DENSITY { 4 } else { 11 }
+}
+
 /// Two-bit code of a base, or None for anything but A/C/G/T (upper case).
 #[inline]
 pub fn base_code(b: u8) -> Option<u8> {
@@ -128,6 +144,15 @@ mod tests {
         assert!(!t4.is_stop_at(b"TGA", 0));
         assert!(!t25.is_stop_at(b"TGA", 0));
         assert!(!t11.is_stop_at(b"ATG", 0));
+    }
+
+    #[test]
+    fn auto_table_rule() {
+        assert_eq!(choose_table(0.88, 0.89), 11); // a table-11 genome: TGA read-through gains little
+        assert_eq!(choose_table(0.60, 0.90), 4);
+        assert_eq!(choose_table(0.60, 0.66), 11); // gain, but too low a density
+        assert_eq!(choose_table(0.80, 0.85), 11); // not more than 0.05
+        assert_eq!(choose_table(0.0, 0.0), 11);
     }
 
     #[test]

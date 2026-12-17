@@ -20,7 +20,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 pub use baseline::Gene;
-pub use code::{GeneticCode, SUPPORTED_TABLES};
+pub use code::{GeneticCode, SUPPORTED_TABLES, choose_table};
 pub use orfs::{StopSite, Strand};
 
 /// One input sequence (contig, chromosome or plasmid).
@@ -29,6 +29,15 @@ pub struct Contig {
     pub id: String,
     /// Upper-cased nucleotide sequence.
     pub seq: Vec<u8>,
+}
+
+/// Coding density: the bases in genes (including stop codons) over all
+/// bases, as CheckM computes it, so overlapping bases count once per gene.
+/// `genes` and `seqs` are per contig; 0 if there is no sequence.
+pub fn coding_density(seqs: &[&[u8]], genes: &[Vec<Gene>]) -> f64 {
+    let total: usize = seqs.iter().map(|s| s.len()).sum();
+    let coding: usize = genes.iter().flatten().map(Gene::len).sum();
+    if total == 0 { 0.0 } else { coding as f64 / total as f64 }
 }
 
 /// Read all records of a FASTA file (optionally gzipped).
@@ -153,6 +162,23 @@ mod tests {
         for bad in ["c1\t+\n", "c1\t.\t3\n", "c1\t+\tx\n", "c1\t+\t0\n", "c1 + 3\n"] {
             assert!(read_stops(bad.as_bytes()).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn coding_density_counts_overlaps_twice() {
+        let g = |left, right| Gene {
+            strand: Strand::Forward,
+            left,
+            right,
+            partial_5p: false,
+            partial_3p: false,
+            start_codon: Some(code::StartCodon::Atg),
+        };
+        let (a, b) = (vec![b'A'; 100], vec![b'A'; 300]);
+        let seqs: Vec<&[u8]> = vec![&a, &b];
+        assert_eq!(coding_density(&seqs, &[vec![], vec![]]), 0.0);
+        assert_eq!(coding_density(&seqs, &[vec![g(0, 90)], vec![g(0, 90), g(60, 150)]]), 270.0 / 400.0);
+        assert_eq!(coding_density(&[], &[]), 0.0);
     }
 
     #[test]
