@@ -36,10 +36,11 @@ use crate::orfs::{self, Orf, StopSite, Strand, reverse_complement};
 use crate::starts::{self, StartCounts, StartPrior};
 use crate::context::{ContextCounts, ContextModel};
 
-/// Default for the most training rounds (each: train, then predict). Five
-/// rounds do not always reach a fixed point: on *E. coli*, about 30 genes
-/// still change in the fifth.
-pub const DEFAULT_MAX_ROUNDS: usize = 5;
+/// Default for the most training rounds (each: train, then predict). On the
+/// benchmark genomes self-training reaches a fixed point after 6–14 rounds,
+/// so this default normally means "until convergence"; five rounds, the old
+/// default, left about 30 *E. coli* genes still changing.
+pub const DEFAULT_MAX_ROUNDS: usize = 20;
 
 /// Shortest baseline gene, in bp, used to train the first coding model.
 pub const MIN_SEED_LEN: usize = 300;

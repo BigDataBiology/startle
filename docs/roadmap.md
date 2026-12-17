@@ -105,7 +105,7 @@ not in the original plan, the start context:
 - step 1, coding potential (`--model coding`): an in-frame LLR of a
   first-order Markov chain on codons, `ln P(c_1) + Σ ln P(c_{j+1} | c_j)`,
   coding against an all-frames background, both from hexamer counts;
-  self-trained (hard EM, at most 5 rounds) from the `longest` baseline's
+  self-trained (hard EM, at most `--max-rounds` rounds: 5 until `34d1f4f`, now 20 by default) from the `longest` baseline's
   genes ≥ 300 bp. In full mode every (start, stop) pair is a candidate and
   the decoder is the exact weighted interval DP.
 - step 2, start-codon priors (`--model coding-start`): per codon type,
