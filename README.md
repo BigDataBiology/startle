@@ -39,6 +39,7 @@ startle -i genome.fna[.gz] -o genes.gff -g 11
 | `-g`, `--table` | translation table: 11 (default), 4 or 25 |
 | `--model` | `longest` (default; most upstream start of each ORF) or `atg` (most upstream ATG, else GTG/TTG): baselines that keep genes ≥ 90 bp and resolve overlaps greedily by length. `coding`: genes ≥ 90 bp scored by a self-trained coding log-likelihood ratio (a first-order Markov chain on codons); the non-overlapping set with the best total score. `coding-start`: as `coding`, plus per-genome learned ATG/GTG/TTG weights |
 | `--stops` | oracle-stop mode: one gene per stop in this file, with only its start chosen by `--model` (no length limit, no overlap resolution). Tab-separated: sequence ID, strand (`+`/`-`), 1-based coordinate of the stop codon's last base on its strand (the GFF end on `+`, the GFF start on `-`); `#` lines are comments. Stops that give no gene are reported on stderr |
+| `--max-rounds` | `coding` models: most rounds of self-training (default 5, at least 1); it stops earlier once a round predicts the same genes as the one before |
 | `-v`, `--verbose` | `coding` models: print what each self-training round did to stderr (start-codon weights, genes predicted and how many are new, start codons used, and how far starts are downstream of their ORF's most upstream start) |
 
 Output: GFF3 with `CDS` features in 1-based inclusive coordinates that

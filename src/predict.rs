@@ -14,9 +14,9 @@
 //!
 //! Training is self-training (hard EM): the coding model is first trained on
 //! the long genes of the `longest` baseline, then retrained on its own
-//! predictions until the gene set stops changing or after [`MAX_ROUNDS`]
-//! rounds. The start-codon prior and the start context are flat in the first
-//! round (the seed's starts are a rule's, not real ones) and learned from the
+//! predictions until the gene set stops changing or after a given number of
+//! rounds ([`DEFAULT_MAX_ROUNDS`] by default in the CLI). The start-codon
+//! prior and the start context are flat in the first round (the seed's starts are a rule's, not real ones) and learned from the
 //! predictions after that. All contigs are pooled for training. In oracle-stop mode it is
 //! trained on the given stops' genes instead, with their starts re-chosen each
 //! round.
@@ -36,8 +36,10 @@ use crate::orfs::{self, Orf, StopSite, Strand, reverse_complement};
 use crate::starts::{self, StartCounts, StartPrior};
 use crate::context::{ContextCounts, ContextModel};
 
-/// Most training rounds (each: train, then predict).
-pub const MAX_ROUNDS: usize = 5;
+/// Default for the most training rounds (each: train, then predict). Five
+/// rounds do not always reach a fixed point: on *E. coli*, about 30 genes
+/// still change in the fifth.
+pub const DEFAULT_MAX_ROUNDS: usize = 5;
 
 /// Shortest baseline gene, in bp, used to train the first coding model.
 pub const MIN_SEED_LEN: usize = 300;
@@ -294,17 +296,18 @@ fn predict_contig(p: &Prepared, model: &Model) -> Vec<Scored> {
 }
 
 /// Run hard EM from the seed gene sets: train, predict with `predict`, repeat
-/// until the prediction stops changing or after [`MAX_ROUNDS`] rounds. The
+/// until the prediction stops changing or after `max_rounds` rounds. The
 /// start prior and start context (if in `features`) are learned from the
 /// second round on.
-fn self_train<F>(prepared: &[Prepared], seed: Vec<Vec<Scored>>, features: Features, predict: F) -> Prediction
+fn self_train<F>(prepared: &[Prepared], seed: Vec<Vec<Scored>>, features: Features, max_rounds: usize, predict: F) -> Prediction
 where
     F: Fn(&Prepared, &Model) -> Vec<Scored>,
 {
+    assert!(max_rounds >= 1, "at least one training round is needed");
     let bg = background(prepared);
     let mut genes = seed;
     let mut rounds = Vec::new();
-    for round in 0..MAX_ROUNDS {
+    for round in 0..max_rounds {
         let model = train(&bg, prepared, &genes, features.start_prior && round > 0, features.context && round > 0);
         let next: Vec<Vec<Scored>> = prepared.iter().map(|p| predict(p, &model)).collect();
         let stats = round_stats(prepared, &next, &genes, model.start.weights());
@@ -318,8 +321,9 @@ where
     Prediction { genes, rounds }
 }
 
-/// Predict the genes of a genome (one or more contigs, trained together).
-pub fn predict(contigs: &[&[u8]], code: &GeneticCode, features: Features) -> Prediction {
+/// Predict the genes of a genome (one or more contigs, trained together),
+/// with at most `max_rounds` (≥ 1) rounds of self-training.
+pub fn predict(contigs: &[&[u8]], code: &GeneticCode, features: Features, max_rounds: usize) -> Prediction {
     let prepared = prepare(contigs, code, MIN_GENE_LEN);
     let seed = contigs
         .iter()
@@ -331,12 +335,13 @@ pub fn predict(contigs: &[&[u8]], code: &GeneticCode, features: Features) -> Pre
                 .collect()
         })
         .collect();
-    self_train(&prepared, seed, features, predict_contig)
+    self_train(&prepared, seed, features, max_rounds, predict_contig)
 }
 
 /// Oracle-stop mode: one gene per given stop (`stops[i]` for `contigs[i]`),
 /// its start the one with the best score; no length limit, no overlap
-/// resolution. The model is self-trained on these genes. Returns the
+/// resolution. The model is self-trained on these genes, for at most
+/// `max_rounds` (≥ 1) rounds. Returns the
 /// prediction, and the stops that give no gene (as
 /// [`baseline::predict_at_stops`]).
 pub fn predict_at_stops(
@@ -344,6 +349,7 @@ pub fn predict_at_stops(
     code: &GeneticCode,
     stops: &[Vec<StopSite>],
     features: Features,
+    max_rounds: usize,
 ) -> (Prediction, Vec<Vec<StopSite>>) {
     assert_eq!(contigs.len(), stops.len());
     let mut prepared = prepare(contigs, code, 0);
@@ -370,7 +376,7 @@ pub fn predict_at_stops(
             genes.into_iter().map(|gene| Scored { gene, score: 0.0 }).collect()
         })
         .collect();
-    let genes = self_train(&prepared, seed, features, |p, model| {
+    let genes = self_train(&prepared, seed, features, max_rounds, |p, model| {
         let n = p.seq.len();
         let mut genes: Vec<Scored> = p
             .orfs
@@ -500,8 +506,8 @@ mod tests {
         let code = GeneticCode::new(11).unwrap();
         let mut state = 5;
         let (seq, truth) = synthetic_genome(&mut state);
-        let Prediction { genes, rounds } = predict(&[&seq], &code, Features::default());
-        check_rounds(&rounds, &genes);
+        let Prediction { genes, rounds } = predict(&[&seq], &code, Features::default(), DEFAULT_MAX_ROUNDS);
+        check_rounds(&rounds, &genes, DEFAULT_MAX_ROUNDS);
         let stops: HashSet<(Strand, usize)> = genes[0].iter().map(|s| (s.gene.strand, s.gene.right)).collect();
         let found = truth.iter().filter(|&&(_, r)| stops.contains(&(Strand::Forward, r))).count();
         assert!(found >= truth.len() - 1, "found {found} of {}", truth.len());
@@ -517,9 +523,9 @@ mod tests {
         let sites: Vec<StopSite> = truth.iter().map(|&(_, r)| StopSite { strand: Strand::Forward, pos: r }).collect();
         let exact = |features| {
             let (Prediction { genes: oracle, rounds }, missing) =
-                predict_at_stops(&[&seq], &code, std::slice::from_ref(&sites), features);
+                predict_at_stops(&[&seq], &code, std::slice::from_ref(&sites), features, DEFAULT_MAX_ROUNDS);
             assert!(missing[0].is_empty());
-            check_rounds(&rounds, &oracle);
+            check_rounds(&rounds, &oracle, DEFAULT_MAX_ROUNDS);
             if features.start_prior && rounds.len() > 1 {
                 // Learned from the first round's ATG-rich starts.
                 let w = rounds[1].start_weights;
@@ -546,15 +552,40 @@ mod tests {
         let no_start = StopSite { strand: Strand::Forward, pos: 27 };
         let not_a_stop = StopSite { strand: Strand::Forward, pos: 15 };
         let (Prediction { genes, .. }, missing) =
-            predict_at_stops(&[seq], &code, &[vec![not_a_stop, plus, no_start, plus]], Features::default());
+            predict_at_stops(&[seq], &code, &[vec![not_a_stop, plus, no_start, plus]], Features::default(), 1);
         assert_eq!(genes[0].len(), 1);
         assert_eq!((genes[0][0].gene.left, genes[0][0].gene.right), (3, 18));
         assert_eq!(missing[0], vec![not_a_stop, no_start]);
     }
 
+    #[test]
+    fn max_rounds_limits_training() {
+        let code = GeneticCode::new(11).unwrap();
+        let mut state = 7;
+        let (seq, _) = synthetic_genome(&mut state);
+        let features = Features { start_prior: true, context: true };
+        // One round: the coding model only, start weights still flat.
+        let one = predict(&[&seq], &code, features, 1);
+        assert_eq!(one.rounds.len(), 1);
+        check_rounds(&one.rounds, &one.genes, 1);
+        // More rounds: the first rounds are the same, whatever the limit.
+        let many = predict(&[&seq], &code, features, 20);
+        check_rounds(&many.rounds, &many.genes, 20);
+        assert_eq!(many.rounds[0], one.rounds[0]);
+        let three = predict(&[&seq], &code, features, 3);
+        assert!(three.rounds.len() <= 3);
+        assert_eq!(three.rounds[..], many.rounds[..three.rounds.len()]);
+    }
+
+    #[test]
+    #[should_panic(expected = "at least one training round")]
+    fn zero_rounds_is_an_error() {
+        predict(&[b"ATGAAATAA"], &GeneticCode::new(11).unwrap(), Features::default(), 0);
+    }
+
     /// Invariants of the round statistics of a prediction of `genes`.
-    fn check_rounds(rounds: &[Round], genes: &[Vec<Scored>]) {
-        assert!(!rounds.is_empty() && rounds.len() <= MAX_ROUNDS);
+    fn check_rounds(rounds: &[Round], genes: &[Vec<Scored>], max_rounds: usize) {
+        assert!(!rounds.is_empty() && rounds.len() <= max_rounds);
         assert_eq!(rounds[0].start_weights, [0.0; 3], "the first round's start prior is flat");
         let last = rounds.last().unwrap();
         assert_eq!(last.genes, genes.iter().map(Vec::len).sum::<usize>());
@@ -565,7 +596,7 @@ mod tests {
             assert!(r.trimmed_bp >= 3 * r.upstream_starts);
         }
         // It stops early only once the gene set is unchanged.
-        if rounds.len() < MAX_ROUNDS {
+        if rounds.len() < max_rounds {
             assert_eq!(last.new, 0);
         }
     }

@@ -55,8 +55,8 @@ Model variants are selected by CLI flags in one binary, not separate programs.
 ## Architecture
 
 - `src/bin/startle.rs`: clap CLI (`-i`, `-o`, `-g` table, `--model`, `--stops`
-  oracle-stop file, `-v` per-round training diagnostics on stderr). Keep it
-  thin; logic belongs in the library.
+  oracle-stop file, `--max-rounds` of self-training, `-v` per-round training
+  diagnostics on stderr). Keep it thin; logic belongs in the library.
 - `src/lib.rs`: FASTA reading (needletail; sequences upper-cased, ID = first
   header word), stop-list reading and GFF writing.
 - Oracle-stop mode (`--stops`): a stop is a `StopSite` (`orfs.rs`): strand
@@ -109,8 +109,8 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   candidate ≥ 90 bp with a positive score; full mode takes the best-scoring
   set with overlaps ≤ 60 bp (`decode`: exact weighted interval scheduling on
   intervals shrunk by 30 bp at each end); oracle mode the best start per
-  stop. Self-trained (hard EM, ≤ 5 rounds, all contigs pooled) from the
-  `longest` baseline's genes ≥ 300 bp, or in oracle mode from the given
+  stop. Self-trained (hard EM, at most `--max-rounds` rounds, default 5,
+  all contigs pooled) from the `longest` baseline's genes ≥ 300 bp, or in oracle mode from the given
   stops' genes; the start prior and the start context are flat in the first
   round and learned from the predictions after that. It predicts a whole genome at once, not contig by contig.
   `predict` and `predict_at_stops` return a `Prediction`: the genes plus one

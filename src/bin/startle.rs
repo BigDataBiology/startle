@@ -49,6 +49,11 @@ struct Args {
     /// base on its strand (GFF end on +, GFF start on -).
     #[arg(long)]
     stops: Option<PathBuf>,
+    /// Most rounds of self-training (`coding` models only): it stops earlier
+    /// if a round predicts the same genes as the one before.
+    #[arg(long, default_value_t = predict::DEFAULT_MAX_ROUNDS as u32,
+          value_parser = clap::value_parser!(u32).range(1..))]
+    max_rounds: u32,
     /// Print what each self-training round did to stderr (`coding` models
     /// only): its start-codon weights, the genes it predicted and how many
     /// are new, their start codons, and how far their starts are downstream
@@ -83,9 +88,10 @@ fn main() -> Result<()> {
                 start_prior: !matches!(args.model, Model::Coding),
                 context: matches!(args.model, Model::CodingStartContext),
             };
+            let max_rounds = args.max_rounds as usize;
             let (prediction, missing) = match &given {
-                None => (predict::predict(&seqs, &code, features), vec![]),
-                Some(given) => predict::predict_at_stops(&seqs, &code, given, features),
+                None => (predict::predict(&seqs, &code, features, max_rounds), vec![]),
+                Some(given) => predict::predict_at_stops(&seqs, &code, given, features, max_rounds),
             };
             if args.verbose {
                 for (i, r) in prediction.rounds.iter().enumerate() {
