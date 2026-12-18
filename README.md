@@ -65,16 +65,17 @@ genes.
 
 - `GOALS.md`: the aim.
 - `docs/design-notes.md`: modelling background (start selection as a chain
-  DP rather than a general QUBO).
-- `docs/roadmap.md`: development phases, the planned `--fast` mode, and what
-  complexity gets handled when.
+  DP rather than a general QUBO; what Prodigal's source does).
+- `docs/roadmap.md`: development phases with their results, speed, the
+  planned `--fast` mode, and what complexity gets handled when.
 
 ## Benchmark
 
 startle is evaluated in a separate repository,
 [startle-benchmarks](https://github.com/luispedro/startle-benchmarks), which
-includes this one as a git submodule and compares it with Prodigal, pyrodigal
-and Balrog on genomes with experimentally verified start sites.
+includes this one as a git submodule and compares it with Prodigal, pyrodigal,
+Balrog and deeprok on genomes with experimentally verified start sites, and
+tests its choice of translation table on metagenome-assembled genomes.
 
 ## License
 

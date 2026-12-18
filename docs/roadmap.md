@@ -102,10 +102,11 @@ Decoding:
 **Exit:** α-only results across the Phase 1–2 genomes, with an ablation showing
 the contribution of each feature.
 
-Status (2026-12-18): steps 1–2 are done, each its own `--model` variant,
-and benchmarked (startle-benchmarks, startle `c3e0df9`), and so is a feature
-not in the original plan, the start context, with a first part of step 3
-(classes of upstream sequence, including one without an SD site):
+Status (2026-12-18): steps 1, 2 and 4 are done, each feature its own
+`--model` variant, benchmarked in startle-benchmarks (latest full run:
+startle `adc166e`), and so are two features not in the original plan, the
+start context and a gene length prior, with a first part of step 3 (classes
+of upstream sequence, including one without an SD site):
 
 - step 1, coding potential (`--model coding`): an in-frame LLR of a
   first-order Markov chain on codons, `ln P(c_1) + Σ ln P(c_{j+1} | c_j)`,
@@ -215,43 +216,16 @@ The first coding score, a sum of hexamer LLRs (startle `1053eaa`), gave
 `coding-start` 80.8% verified and 72.7% silver pooled on the first five
 and three genomes, against 84.8 and 80.8% with the Markov chain then.
 
-What the expanded panel (*Synechocystis* verified; eight more silver
-genomes: three non-SD Bacteroidetes, three archaea, *T. bispora* and
-*B. aphidicola*) showed, at `42050e7` (before balanced alternatives):
-
-- The upstream classes help only on the genomes they were developed on.
-  Against `coding-start-context`, `coding-start-context-mix` is −1.0
-  (*P. abyssi*) to +0.6 (*T. bispora*) on the new silver genomes and −0.7
-  on *Synechocystis*: pooled silver 93.3 → 93.5%, verified 92.7 → 93.1%.
-  3′ precision still rises on most genomes (by up to 3.0 points;
-  −0.3 to −0.1 on seven), sensitivity changes by at most 0.5.
-- Startle is no longer above Prodigal on the silver set pooled (93.5 vs
-  93.7%). It is above it on the four non-SD Bacteroidetes (+1.1 to +2.9;
-  Prodigal has too many too-long starts there) and *C. glutamicum*, and
-  below it on *T. bispora* (85.0 vs 91.4%), *M. paludicola* (87.5 vs
-  92.4%), *A. camini*, *B. aphidicola* and *P. abyssi* (1.7–3.3 points).
-- The two worst are the Mtb problem again: *T. bispora* (72% GC) and
-  *M. paludicola*, both with SD and leaderless genes, have 243 and 155
-  too-long starts (Prodigal 98 and 61) against 65 and 42 too short. That
-  is more evidence for a feature that tells a leaderless start from the
-  sequence upstream of it (see the diagnosis below).
-- 3′ ends, over the 23 genomes: `coding-start-context-mix` sensitivity
-  88.8–99.6%, precision 85.6–97.8% (Prodigal 92.8–99.6% and 89.8–98.8%;
-  deeprok 91.5–99.3% and 93.9–99.1%). Its lowest sensitivity is on
-  *P. gingivalis* (88.8 vs 92.8%), its lowest precision on Mtb.
-
 The bullets below were measured on the first eight genomes with verified
 or silver starts, at the commits they name.
 
-Since `97aacbb` (the first benchmark of the start context), four changes
-moved these numbers by less than a point each: the start-codon weights are
-centred (`7185ec5`; 3′ precision up by 0.3–3.6 points); both learned
-start features contrast the chosen starts with the *other* candidates of
-their ORFs, not all of them (`5d0f991`); and self-training runs to
-convergence, up to 20 rounds instead of 5 (`7d8f464`; `coding-start-context`
-starts +0.2 points pooled, 3′ precision +0–0.6, sensitivity −0–0.3;
-`coding-start` 3′ precision up to +2.4); and the start features are
-learned from confident genes only (`c3e0df9`; see the last bullet below).
+Smaller design choices, each worth less than a point: the start-codon
+weights are centred (`7185ec5`; 3′ precision +0.3–3.6); both learned start
+features contrast the chosen starts with the *other* candidates of their
+ORFs, not all of them (`5d0f991`); self-training runs to convergence, up to
+20 rounds instead of 5 (`7d8f464`; starts +0.2 pooled, 3′ precision
++0–0.6, sensitivity −0–0.3); the start features are learned from confident
+genes only (`c3e0df9`; below).
 
 - **Upstream classes** (`coding-start-context-mix`) add 0.3–1.4 points of
   start accuracy on six of the eight genomes with verified or silver
@@ -317,23 +291,16 @@ learned from confident genes only (`c3e0df9`; see the last bullet below).
   *A. camini* (90.3 vs 96.3%), and 3′ precision 93.9–99.1%. It may have
   seen some of these genomes or close relatives in training. It takes
   about half an hour of CPU per genome.
-- **Start weights are too weak in GC-rich genomes:** doubling them (a test
-  knob, not committed; 5 rounds of EM) raises Mtb from 82.7 to 86.8% and *H.
-  salinarum* from 91.3 to 94.9%. The cause is self-training: in Mtb the
-  predicted starts are ATG 53 / GTG 37 / TTG 10%, against 67 / 30 / 3% in
-  the verified set, and the weights learned from those predictions settle at
-  that biased point. A fix needs evidence outside the model's own labels.
-  Learning the start features only from genes whose start beat the other
-  candidates of its ORF by ≥ 2 nats (`c3e0df9`) helps a little:
-  `coding-start-context` pooled 91.6 → 92.0% verified, 94.5 → 94.7% silver
-  (Mtb 83.1 → 84.1, *H. salinarum* 91.9 → 92.4, E. coli 95.0 → 94.8), 3′
-  metrics within a point; margins of 1–5 nats all gave about the same.
-  Centring the weights on the confident genes too would shift every score
-  down, trading 3′ sensitivity for precision (Mtb 96.3 / 84.6 → 95.5 /
-  89.0% at 5 nats), so they are centred on all genes. Soft EM counts (each
-  candidate start weighted by its posterior) did worse. Doubling the weights
-  gave more on Mtb and *H. salinarum* (above, measured before this change),
-  but the attenuation itself is now mostly gone: see the next bullet.
+- **Confident genes** (`c3e0df9`): hard EM learned the start weights from
+  its own predictions, biased towards GTG/TTG in GC-rich genomes (Mtb
+  predicted ATG 53 / GTG 37 / TTG 10% against 67 / 30 / 3% verified), so
+  the weights settled too weak. Learning the start features only from genes
+  whose start beat its ORF's other candidates by ≥ 2 nats (margins of 1–5
+  gave about the same) gave +0.4 / +0.2 points pooled verified / silver
+  (Mtb +1.0). They are still centred on all genes: centring on the
+  confident ones would shift every score and trade 3′ sensitivity for
+  precision. Soft EM counts (each candidate weighted by its posterior) did
+  worse.
 - **What is left is not attenuation** (measured on `c3e0df9`, oracle-stop
   mode, the eight genomes with verified or silver starts; a patched binary
   dumped the three score components of every candidate start, and the
@@ -374,12 +341,50 @@ learned from confident genes only (`c3e0df9`; see the last bullet below).
     `coding-start-context` from Prodigal. Recalibration is therefore not
     the way forward; a feature that distinguishes a real leaderless start
     from the sequence 30 bp upstream of it is (RBS with a no-RBS state, a
-    positional prior).
+    positional prior). The balanced alternatives (`adc166e`, above) have
+    since fixed most of these too-long starts.
 - With EM run to convergence, `coding-start-context` takes 0.1–2.8 s of
   CPU time per genome and `coding-start-context-mix` 0.1–7.1 s; that is
   5× and 3.9× faster than Prodigal (medians over 23 genomes), but the
   mixture is slower than pyrodigal on three large genomes (see "Speed"
   below).
+
+**3′ ends are now the larger gap** (startle `adc166e`, 23 genomes):
+`coding-start-context-mix` misses 2,337 reference genes (Prodigal 1,378,
+deeprok 1,590) and makes 3,556 false positives (Prodigal 2,812, deeprok
+2,132); 3′ sensitivity is lowest on *P. gingivalis*, precision on Mtb. The
+genes that only startle misses have atypical composition, as horizontally
+transferred genes do: per genome, in 56–98% of them the GC3 differs from the
+typical genes' median by more than 0.1, against 12–29% of the genes both
+find (*E. coli* GC3 0.38 against 0.56, *M. paludicola* 0.35 against 0.78);
+their median length is 420–890 bp. startle's false positives are short
+(median 111–213 bp; Prodigal's 160–477 bp), and in high-GC genomes many
+overlap a gene on the other strand (Mtb: 91 such false positives and 60 such
+misses, Prodigal 48 and 31). The gene length prior removes 14% of the false
+positives at the same true positives (quickscore), but none on Mtb or
+*S. acidocaldarius*.
+
+Ideas not tried yet:
+
+- a two-class coding model (typical and atypical genes), like the upstream
+  classes, for the atypical genes missed;
+- an explicit shadow (antisense) hypothesis against the opposite-strand
+  false positives;
+- a score threshold above 0, chosen on principle rather than tuned:
+  centring the start features on the confident genes only shifts every
+  score down, and gave Mtb 3′ sensitivity / precision 96.3 / 84.6 →
+  95.5 / 89.0% (at `c3e0df9`, 5-nat margin);
+- a positional prior on the start (how many candidate starts it skips),
+  which Prodigal effectively has; beware that self-training learns it from
+  its own errors;
+- an RBS model with a no-RBS state (step 3), which the upstream classes
+  cover only in part;
+- the start-codon prior's denominator balanced like the context's
+  (`starts.rs` still pools the other candidates): the wrong starts left are
+  now mostly too short (`-mix`, verified: 74 too long, 138 too short;
+  silver: 318 and 608);
+- per-gene scores in GFF column 6. The minimum length (90 bp) and the
+  score threshold (> 0) are untuned.
 
 ### Phase 4: first-order chain with soft β (the key experiment)
 
@@ -418,9 +423,15 @@ learned from confident genes only (`c3e0df9`; see the last bullet below).
     self-trained model learns little from merged genes. `longest` calls
     nearly every ORF (density ~0.96), so its gap is small (0.07 on
     *M. genitalium*, table 4 up to 0.03 higher on table-11 genomes).
-    Next: test on MAG collections (fragmented, contaminated, small), where
-    the rule is known to be used; compare with Codetta calls; consider a
-    likelihood-based rule instead of thresholds tuned on Prodigal;
+    On 3,754 SPIRE MAGs (startle-benchmarks `PLAN.md`, "Translation-table
+    detection on MAGs"), `coding-start-context-mix` agrees with CheckM2's
+    call on the lineages known to use table 4 or 25 (all but 2 of 1,439
+    table-25 MAGs) and on the related table-11 lineages, and rejects 71 of
+    CheckM2's 109 table-4 calls elsewhere (large, fragmented, contaminated
+    MAGs: likely false positives of the rule on Prodigal's calls);
+    `longest` is too weak (misses 251 of the table-25 MAGs). Codetta runs
+    as an independent check. Next: a likelihood-based rule instead of
+    thresholds tuned on Prodigal, and table 25;
   - check whether recoded phages (TAG/TGA reassigned, e.g. crAss-like phages)
     need to be supported.
 - Non-canonical starts (CTG, ATT, ATC) as low-prior candidates. Measure
@@ -501,11 +512,6 @@ above wall time, and deeprok's up to 12%, although it runs with
   (median 1.5×), and the start context costs nothing on average over
   `coding-start` (0.73–2.0×, median 1.03×), as it often converges in
   fewer rounds.
-- Since the previous timing run (startle `5d0f991`, 5 rounds of EM), EM
-  runs to convergence (`7d8f464`) and the start features are learned from
-  confident genes only (`c3e0df9`). On the previous run's 13 genomes,
-  `coding-start-context` took 20.0 s in all instead of 9.5 s, `coding`
-  12.2 instead of 7.6, `coding-start` 19.9 instead of 7.8.
 - The baselines are 15–104× faster than Prodigal (median 47×).
 - pyrodigal is 1.4–4.2× faster than bioconda's Prodigal 2.6.3 (median
   2.6×), with identical output.
@@ -565,7 +571,7 @@ Output requirements this adds:
 | Issue | Phase | Notes |
 |---|---|---|
 | Translation tables 11 / 4 / 25 (stop and start sets as data) | 2 | design in from the start |
-| Automatic table detection | 5 | `-g auto`: CheckM's 11-vs-4 coding-density rule; to test on MAGs |
+| Automatic table detection | 5 | `-g auto`: CheckM's 11-vs-4 coding-density rule; tested on SPIRE MAGs; table 25 not chosen |
 | Recoded phages | 5 | decide whether in scope |
 | Selenocysteine / pyrrolysine readthrough | — | out of scope; excluded from references, counted |
 | Programmed frameshifts, pseudogenes | — | out of scope; excluded from references |
@@ -591,6 +597,9 @@ Output requirements this adds:
 
 ## Open questions
 
+- Circular replicons: genes spanning the origin are not built (Prodigal
+  does not build them either). Add `--circular`? The benchmark has no
+  topology information, though its evaluator accepts such genes.
 - Output: GFF3 only, or also protein FASTA and per-gene score tables?
   The downstream benchmark needs protein FASTA with Prodigal-compatible
   headers; per-gene scores are still open.

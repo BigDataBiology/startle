@@ -240,7 +240,41 @@ which is rare and biologically implausible. Options:
    violations.
 3. Ignore it and post-filter. This is probably fine for a first version.
 
+## Prodigal's length and short-gene terms
+
+*Added 2026-12-18. Read in Prodigal's source (`node.c`, the `GoogleImport`
+branch on GitHub) and the paper (Hyatt et al. 2010, which describes
+v1.20); not run.*
+
+- **Length factor.** `raw_coding_score` adds to each gene's coding score
+  `lfac = ln((1 − q^L) / q^L)` minus its value at L = 80 codons, where q is
+  the probability that a codon is not a stop (from the genome's GC) and L
+  the length in codons; it is linear above 1,000 codons. At 50% GC: 90 bp
+  −2.6, 450 bp +3.4, 999 bp +12.2 nats. An interior start loses the length
+  it skips. If `lfac` > 3, the coding score is floored at `lfac / 2`, which
+  rescues long ORFs of atypical composition. The paper does not describe
+  `lfac` itself; it calls the floor a "minor tweak" (~700 bp at low GC,
+  ~1,200 bp at high GC; in the code, `lfac` > 3 is at ~350–670 bp).
+- **Short genes.** In `score_nodes`, for genes under 250 bp not at a
+  contig edge, each start-score component (RBS, upstream, start type) is
+  scaled by its own sign: negative ones × 250 / length, positive ones ×
+  length / 250. The paper describes it on the summed start score instead,
+  and says 250 bp is the length at which a gene with positive coding score
+  is "equally likely" true or false (empirical). `st_wt` is 4.35 in the
+  code, 4.25 in the paper. There is no `max(0, w · (150 − length))` term.
+- All these rules and constants were set by trial and error on ~13 curated
+  genomes (plus > 100 from GenBank), the test genomes included.
+
+startle has none of these terms: only a 90 bp minimum and a score above 0,
+plus the gene length prior of `--model coding-start-context-mix-length`.
+Any length term must not count twice the stop-free evidence that startle's
+coding score already has (its background chain emits stops, the coding
+chain none).
+
 ## Benchmarks
+
+*These were the first ideas (2026-12-09). The benchmark as built, with its
+datasets and metrics, is in startle-benchmarks (`PLAN.md`).*
 
 ### 1. Gold standard: experimentally verified starts
 

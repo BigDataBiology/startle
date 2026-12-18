@@ -16,8 +16,11 @@ coding-start-context-mix`), and that with a learned gene-length prior
 (`--model coding-start-context-mix-length`).
 
 `docs/roadmap.md` has the phased plan (the current phase is Phase 3: the α-only
-model, one feature at a time); `docs/design-notes.md` the modelling background (start selection
-as a chain DP rather than the general QUBO sketched in `GOALS.md`).
+model, one feature at a time), the results so far, what was tried and the ideas
+not tried yet; `docs/design-notes.md` the modelling background (start selection
+as a chain DP rather than the general QUBO sketched in `GOALS.md`, and what
+Prodigal's source does). Results come from startle-benchmarks, which includes
+this repository as its `startle/` submodule.
 
 ## Commands
 
@@ -41,6 +44,7 @@ GitHub Actions (`.github/workflows/`):
   tests and builds binaries for x86-64/ARM64 Linux (glibc, plus static musl on
   x86-64) and macOS, and attaches `.tar.gz` archives with SHA-256 files to a
   **draft** release, to be published by hand. Run by hand, it only builds.
+  It has never run yet (no tag exists): run it by hand before the first tag.
 
 The code is not rustfmt-formatted and CI does not check fmt, so don't reformat
 whole files.
@@ -145,6 +149,9 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   new, start codons, upstream starts skipped), which `-v` prints.
 - Tests: unit tests per module, including invariants checked on random
   sequences in `orfs.rs`; CLI tests in `tests/cli.rs` run the built binary.
+  A synthetic test genome must use all sense codons: one built from a few
+  codons has long antisense ORFs over every gene, and the `longest` seed
+  then locks self-training onto the shadow strand.
 
 ## Conventions
 
