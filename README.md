@@ -9,7 +9,9 @@ feature at a time: coding potential only (`--model coding`), with learned
 start-codon priors (`--model coding-start`), with a learned model of the bases
 around the start (`--model coding-start-context`), and with that model's
 upstream part split into two learned classes, such as genes with and without
-a Shine-Dalgarno site (`--model coding-start-context-mix`, the best so far).
+a Shine-Dalgarno site (`--model coding-start-context-mix`), and with a
+learned prior on gene length on top of that
+(`--model coding-start-context-mix-length`, the best so far).
 It finds genes nearly as well as Prodigal; its starts are better than
 Prodigal's on some benchmark genomes and still worse on others. See
 `docs/roadmap.md` for results and what comes next.
@@ -42,7 +44,7 @@ startle -i genome.fna[.gz] -o genes.gff -g 11
 | `-i`, `--input` | FASTA, optionally gzipped: one genome, possibly several contigs |
 | `-o`, `--output` | output GFF3 |
 | `-g`, `--table` | translation table: 11 (default), 4 or 25, or `auto` to choose between 11 and 4 by coding density (see below) |
-| `--model` | `longest` (default; most upstream start of each ORF) or `atg` (most upstream ATG, else GTG/TTG): baselines that keep genes ≥ 90 bp and resolve overlaps greedily by length. `coding`: genes ≥ 90 bp scored by a self-trained coding log-likelihood ratio (a first-order Markov chain on codons); the non-overlapping set with the best total score. `coding-start`: as `coding`, plus per-genome learned ATG/GTG/TTG weights. `coding-start-context`: as `coding-start`, plus learned weights for the bases around the start codon (30 bp upstream, 15 downstream). `coding-start-context-mix`: as `coding-start-context`, but the upstream bases are scored by a mixture of two learned classes |
+| `--model` | `longest` (default; most upstream start of each ORF) or `atg` (most upstream ATG, else GTG/TTG): baselines that keep genes ≥ 90 bp and resolve overlaps greedily by length. `coding`: genes ≥ 90 bp scored by a self-trained coding log-likelihood ratio (a first-order Markov chain on codons); the non-overlapping set with the best total score. `coding-start`: as `coding`, plus per-genome learned ATG/GTG/TTG weights. `coding-start-context`: as `coding-start`, plus learned weights for the bases around the start codon (30 bp upstream, 15 downstream). `coding-start-context-mix`: as `coding-start-context`, but the upstream bases are scored by a mixture of two learned classes. `coding-start-context-mix-length`: as `coding-start-context-mix`, plus the log-probability of the gene's length under a learned log-normal distribution (short genes are less likely) |
 | `--stops` | oracle-stop mode: one gene per stop in this file, with only its start chosen by `--model` (no length limit, no overlap resolution). Tab-separated: sequence ID, strand (`+`/`-`), 1-based coordinate of the stop codon's last base on its strand (the GFF end on `+`, the GFF start on `-`); `#` lines are comments. Stops that give no gene are reported on stderr |
 | `--max-rounds` | `coding` models: most rounds of self-training (default 20, at least 1); it stops earlier once a round predicts the same genes as the one before |
 | `-v`, `--verbose` | `coding` models: print what each self-training round did to stderr (start-codon weights, genes predicted and how many are new, start codons used, and how far starts are downstream of their ORF's most upstream start) |

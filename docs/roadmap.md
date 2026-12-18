@@ -137,6 +137,23 @@ not in the original plan, the start context, with a first part of step 3
   the single model's upstream score) on the confident training starts; the
   15 downstream bases keep the single model. This is the learned form of
   step 3's "RBS or no RBS" states, without a fixed motif.
+- gene length prior (`--model coding-start-context-mix-length`, not in the
+  original plan; quickscore only, not yet benchmarked): `ln P(L | gene)`
+  for a log-normal on the length in codons, fitted to each round's
+  complete genes and centred on them (`src/length.rs`). The stop-free
+  evidence of a long ORF is not added again: the coding score has it
+  already (its background chain emits stops, the coding chain none), so
+  this is the gene-length term that score lacks. Real gene lengths are
+  close to log-normal on all 23 genomes (median 240–320 codons, sd of
+  ln L 0.64–0.80); the fit converges to medians 225–252 and sd 0.69–0.83
+  on *E. coli*, Mtb and *S. acidocaldarius*, without drifting to long
+  genes. Against `-mix` (quickscore, 23 genomes): 3′ precision +0.7 on
+  average (93.5 → 95.0 *E. coli*, 93.2 → 94.9 *P. gingivalis*, 97.9 → 99.0
+  *T. bispora*; −0.6 *S. acidocaldarius*, −0.3 *Synechocystis*),
+  sensitivity unchanged (96.79 → 96.82 mean), 494 fewer genes; start
+  accuracy within ±0.4 per genome (mean −0.05 verified, +0.05 silver in
+  full mode). Capping the weight at the mode, so that it never falls with
+  length, gave the same results (within 0.15).
 
 Ablation, full mode, start accuracy (startle `adc166e`, benchmark of
 2026-12-18 on 23 genomes; column "+ context": `coding-start-context`;

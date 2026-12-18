@@ -1,0 +1,198 @@
+//! Gene length prior: `ln P(L | gene)`, learned per genome.
+//!
+//! A candidate gene's [coding score](crate::coding) is a log-likelihood ratio,
+//! coding against background, of its codons. The background chain generates
+//! stop codons at their genomic rate and the coding chain none, so each sense
+//! codon of a candidate already scores about `−ln(1 − P(stop))` more than it
+//! would otherwise: the evidence of a long stretch without a stop is in the
+//! coding score already. What the ratio lacks is how long genes are: a gene
+//! of `L` codons is the coding chain's codons *and* a length drawn from the
+//! genes' length distribution, and the background has no length term besides
+//! its stops (they already end it). So the term missing from a gene's log
+//! odds is `ln P(L | gene)`.
+//!
+//! Gene lengths in codons are close to log-normal (on the 23 benchmark
+//! genomes the standard deviation of `ln L` is 0.64–0.80, the median 240–320
+//! codons, with only a slightly heavier tail of short genes), so the
+//! distribution is a log-normal, fitted to the complete genes of each
+//! self-training round. The density per codon peaks at `exp(μ − σ²)`, about
+//! 170 codons, and falls off on both sides: it penalizes short candidates
+//! most (about −2 nats at 90 bp), and long ones mildly, but their coding
+//! scores dwarf that.
+//!
+//! The weight is **centred**, like the [start prior](crate::starts): the mean
+//! of `ln P(L | gene)` over the training genes is subtracted (for a fitted
+//! log-normal, `−μ − ln(σ √(2π)) − ½`), so a typical gene scores zero and the
+//! score > 0 threshold keeps its meaning.
+//!
+//! A partial gene (running off a contig edge) shows only part of its length.
+//! For a gene cut at a random point, the visible length `L` has density
+//! `P(length ≥ L) / E[length]` (length-biased sampling of the gene that
+//! covers the edge, and a uniform cut within it), centred by the same
+//! constant. So a short partial gene is not penalized for its length.
+
+/// Fewer complete training genes than this give a flat model.
+pub const MIN_GENES: usize = 20;
+
+/// Smallest standard deviation of `ln L` used, against degenerate fits.
+const MIN_SIGMA: f64 = 0.1;
+
+/// Sums for fitting a [`LengthModel`]: the log lengths of complete genes.
+#[derive(Clone, Debug, Default)]
+pub struct LengthCounts {
+    n: usize,
+    sum: f64,
+    sum_sq: f64,
+}
+
+impl LengthCounts {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Count a complete gene of `codons` codons (without the stop codon).
+    /// Empty genes are ignored.
+    pub fn add(&mut self, codons: usize) {
+        if codons == 0 {
+            return;
+        }
+        let x = (codons as f64).ln();
+        self.n += 1;
+        self.sum += x;
+        self.sum_sq += x * x;
+    }
+
+    /// The fitted, centred model: the maximum-likelihood log-normal, or a
+    /// flat model with fewer than [`MIN_GENES`] genes.
+    pub fn model(&self) -> LengthModel {
+        if self.n < MIN_GENES {
+            return LengthModel::flat();
+        }
+        let n = self.n as f64;
+        let mu = self.sum / n;
+        let sigma = (self.sum_sq / n - mu * mu).max(0.0).sqrt().max(MIN_SIGMA);
+        LengthModel::log_normal(mu, sigma)
+    }
+}
+
+/// A centred log-normal length prior, or a flat one (all weights zero).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LengthModel {
+    /// Mean and standard deviation of `ln L` (L in codons); None if flat.
+    params: Option<(f64, f64)>,
+}
+
+impl LengthModel {
+    pub fn flat() -> Self {
+        LengthModel { params: None }
+    }
+
+    /// The model with `ln L ~ N(mu, sigma²)`.
+    pub fn log_normal(mu: f64, sigma: f64) -> Self {
+        assert!(sigma > 0.0, "sigma must be positive");
+        LengthModel { params: Some((mu, sigma)) }
+    }
+
+    /// Mean and standard deviation of `ln L`, or None if flat.
+    pub fn params(&self) -> Option<(f64, f64)> {
+        self.params
+    }
+
+    /// The weight of a gene of `codons` codons (stop codon excluded): the
+    /// centred `ln P(L | gene)`, or for a `partial` gene that of its visible
+    /// length. Zero if flat.
+    pub fn weight(&self, codons: usize, partial: bool) -> f64 {
+        let Some((mu, sigma)) = self.params else { return 0.0 };
+        let x = (codons.max(1) as f64).ln();
+        let z = (x - mu) / sigma;
+        // Mean of ln P(L | gene) over the genes it was fitted to.
+        let centre = -mu - (sigma * (2.0 * std::f64::consts::PI).sqrt()).ln() - 0.5;
+        let ln_p = if partial {
+            // ln P(length ≥ L) − ln E[length].
+            ln_erfc(z / std::f64::consts::SQRT_2) - std::f64::consts::LN_2 - (mu + sigma * sigma / 2.0)
+        } else {
+            // Density of ln L, less ln L for the density per codon.
+            -0.5 * z * z - (sigma * (2.0 * std::f64::consts::PI).sqrt()).ln() - x
+        };
+        ln_p - centre
+    }
+}
+
+/// `ln erfc(x)`, with relative error below 1.2e-7 in `erfc` (Numerical
+/// Recipes' Chebyshev fit), computed in logs so it does not underflow for
+/// large `x`.
+fn ln_erfc(x: f64) -> f64 {
+    let a = x.abs();
+    let t = 1.0 / (1.0 + 0.5 * a);
+    let poly = -1.26551223
+        + t * (1.00002368
+            + t * (0.37409196
+                + t * (0.09678418
+                    + t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277))))))));
+    let ln_pos = t.ln() - a * a + poly;
+    if x >= 0.0 { ln_pos } else { (2.0 - ln_pos.exp()).ln() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn erfc_values() {
+        for (x, e) in [(0.0, 1.0), (0.5, 0.4795001221869535), (1.0, 0.15729920705028513), (-1.0, 1.8427007929497148), (3.0, 2.209049699858544e-05)] {
+            let got = ln_erfc(x).exp();
+            assert!((got - e).abs() / e < 2e-7, "erfc({x}) = {got}, not {e}");
+        }
+        // No underflow far in the tail: ln erfc(30) ≈ −900 − ln(30 √π).
+        assert!((ln_erfc(30.0) - (-903.974)).abs() < 1e-3, "{}", ln_erfc(30.0));
+    }
+
+    #[test]
+    fn flat_and_too_few_genes() {
+        assert_eq!(LengthModel::flat().weight(5, false), 0.0);
+        let mut c = LengthCounts::new();
+        for _ in 0..MIN_GENES - 1 {
+            c.add(300);
+        }
+        assert_eq!(c.model(), LengthModel::flat());
+        c.add(300);
+        assert!(c.model().params().is_some());
+    }
+
+    #[test]
+    fn fit_is_centred() {
+        // Lengths spread over two orders of magnitude: the weights of the
+        // genes fitted to average zero, short ones score below long ones up
+        // to the mode, and the mode is exp(μ − σ²).
+        let mut c = LengthCounts::new();
+        let lens: Vec<usize> = (0..200).map(|i| 30 + 7 * i * i / 40).collect();
+        for &l in &lens {
+            c.add(l);
+        }
+        let m = c.model();
+        let mean = lens.iter().map(|&l| m.weight(l, false)).sum::<f64>() / lens.len() as f64;
+        assert!(mean.abs() < 1e-9, "{mean}");
+        let (mu, sigma) = m.params().unwrap();
+        let mode = (mu - sigma * sigma).exp();
+        assert!(m.weight(30, false) < m.weight(60, false));
+        assert!(m.weight(mode as usize, false) > m.weight((mode * 3.0) as usize, false));
+        assert!(m.weight(mode as usize, false) >= m.weight(mode as usize + 1, false) - 1e-3);
+    }
+
+    #[test]
+    fn partial_genes_are_not_penalized_for_being_short() {
+        let m = LengthModel::log_normal(5.5, 0.7);
+        // The visible length's density falls with length.
+        assert!(m.weight(30, true) > m.weight(300, true));
+        assert!(m.weight(300, true) > m.weight(3000, true));
+        // A short partial gene scores far above a short complete one.
+        assert!(m.weight(30, true) > m.weight(30, false) + 2.0);
+        // It is a density over L: summed over codons it is about 1 (the
+        // complete one too), once the centring is undone.
+        let centre = -5.5 - (0.7 * (2.0 * std::f64::consts::PI).sqrt()).ln() - 0.5;
+        for partial in [false, true] {
+            let total: f64 = (1..200_000).map(|l| (m.weight(l, partial) + centre).exp()).sum();
+            assert!((total - 1.0).abs() < 0.01, "partial {partial}: {total}");
+        }
+    }
+}

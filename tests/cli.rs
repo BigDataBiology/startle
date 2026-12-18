@@ -152,7 +152,7 @@ fn coding_models_run() {
     // right contig.
     let seq = format!("{FLANK}GTG{}ATG{}TAAATGAAATAA{FLANK}", "AAA".repeat(30), "AAA".repeat(30));
     let fasta = format!(">a\n{FLANK}\n>c\n{seq}\n");
-    for model in ["coding", "coding-start", "coding-start-context", "coding-start-context-mix"] {
+    for model in ["coding", "coding-start", "coding-start-context", "coding-start-context-mix", "coding-start-context-mix-length"] {
         let (ok, text) = run(model, &fasta, &["--model", model]);
         assert!(ok);
         assert!(text.starts_with(&format!("##gff-version 3\n##sequence-region a 1 12\n##sequence-region c 1 {}\n", seq.len())));

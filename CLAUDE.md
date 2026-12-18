@@ -12,7 +12,8 @@ potential (`--model coding`), learned start-codon priors on top of it
 (`--model coding-start`), a learned model of the bases around the start
 on top of that (`--model coding-start-context`), and that model with its
 upstream part a mixture of two learned classes (`--model
-coding-start-context-mix`).
+coding-start-context-mix`), and that with a learned gene-length prior
+(`--model coding-start-context-mix-length`).
 
 `docs/roadmap.md` has the phased plan (the current phase is Phase 3: the α-only
 model, one feature at a time); `docs/design-notes.md` the modelling background (start selection
@@ -117,8 +118,14 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   on the training starts (`mixture_centred_on`; e.g. Shine-Dalgarno vs
   leaderless genes), against the other candidates' model; the downstream
   part stays shared.
+- `src/length.rs`: gene length prior, `ln P(L | gene)` for a log-normal
+  fitted to the training genes' lengths in codons, centred (mean over them
+  subtracted). Not a stop-free reward: the coding score has that already,
+  as its background chain emits stops and the coding chain none. Partial
+  genes score their visible length's density, `P(length ≥ L) / E[length]`.
 - `src/predict.rs`: the Phase 3 model (`--model coding`, `coding-start`,
-  `coding-start-context`, `coding-start-context-mix`).
+  `coding-start-context`, `coding-start-context-mix`,
+  `coding-start-context-mix-length`).
   Which features are on is a `Features` value; each feature is its own
   `--model` variant, so the ablation can show what it adds. Every (start, stop)
   candidate ≥ 90 bp with a positive score; full mode takes the best-scoring
@@ -126,8 +133,9 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   intervals shrunk by 30 bp at each end); oracle mode the best start per
   stop. Self-trained (hard EM, at most `--max-rounds` rounds, default 20,
   all contigs pooled) from the `longest` baseline's genes ≥ 300 bp, or in oracle mode from the given
-  stops' genes; the start prior and the start context are flat in the first
-  round and learned from the predictions after that, but only from genes
+  stops' genes; the start prior, the start context and the length prior
+  are flat in the first round and learned from the predictions after that
+  (the length prior from all complete genes), the first two only from genes
   whose start beat the ORF's other candidates by ≥ `CONFIDENT_MARGIN` (2
   nats) under the previous round's model; they are still centred on all
   genes (centring on the confident ones only would shift every score and so

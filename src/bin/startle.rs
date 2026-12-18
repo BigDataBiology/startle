@@ -29,6 +29,9 @@ enum Model {
     /// mixture of two learned classes (e.g. genes with and without a
     /// Shine-Dalgarno site).
     CodingStartContextMix,
+    /// As `coding-start-context-mix`, plus a learned gene length
+    /// distribution (log-normal): short genes are less likely.
+    CodingStartContextMixLength,
 }
 
 /// The `-g` argument.
@@ -173,11 +176,17 @@ struct Calls {
 /// with `given` stops, in oracle mode.
 fn call_genes(args: &Args, code: &GeneticCode, seqs: &[&[u8]], given: Option<&[Vec<StopSite>]>) -> Calls {
     match args.model {
-        Model::Coding | Model::CodingStart | Model::CodingStartContext | Model::CodingStartContextMix => {
+        Model::Coding
+        | Model::CodingStart
+        | Model::CodingStartContext
+        | Model::CodingStartContextMix
+        | Model::CodingStartContextMixLength => {
+            use Model::*;
             let features = predict::Features {
-                start_prior: !matches!(args.model, Model::Coding),
-                context: matches!(args.model, Model::CodingStartContext | Model::CodingStartContextMix),
-                context_mix: matches!(args.model, Model::CodingStartContextMix),
+                start_prior: !matches!(args.model, Coding),
+                context: matches!(args.model, CodingStartContext | CodingStartContextMix | CodingStartContextMixLength),
+                context_mix: matches!(args.model, CodingStartContextMix | CodingStartContextMixLength),
+                length: matches!(args.model, CodingStartContextMixLength),
             };
             let max_rounds = args.max_rounds as usize;
             let (prediction, missing) = match given {
@@ -216,7 +225,7 @@ fn describe_round(i: usize, r: &predict::Round) -> String {
     } else {
         let shares: Vec<String> = r.context_classes.iter().map(|s| format!("{s:.2}")).collect();
         format!("; upstream classes {}", shares.join(" / "))
-    }
+    } + &r.length.map_or_else(String::new, |(median, sigma)| format!("; length median {median:.0} codons, sd(ln) {sigma:.2}"))
 }
 
 fn unscored(genes: Vec<predict::Scored>) -> Vec<Gene> {
