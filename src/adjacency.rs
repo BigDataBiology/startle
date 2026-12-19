@@ -14,6 +14,16 @@
 //! arrangement's constant `far` weight, so β never acts as a per-base cost of
 //! intergenic sequence. The first gene of a contig has no predecessor and
 //! adds nothing.
+//!
+//! β is learned per genome ([`AdjacencyCounts::model`]): for each
+//! arrangement and distance bin, the log ratio of how many consecutive genes
+//! of a call fall in it to how many would if genes were placed with no
+//! structure (strands independent, distances geometric with the same mean),
+//! smoothed by a pseudo-count and centred on the call's pairs. One
+//! table so holds the three kinds of term: overlaps (negative distances),
+//! intergenic spacing (positive ones) and strand persistence (the
+//! arrangements' levels).
+
 
 use crate::baseline::{Gene, MAX_OVERLAP};
 use crate::orfs::Strand;
@@ -104,6 +114,7 @@ impl Adjacency {
     pub fn far(&self, a: Arrangement) -> f64 {
         self.far[a.index()]
     }
+
 }
 
 /// The call with the largest total score, α (each gene's score) plus β
@@ -198,6 +209,147 @@ pub fn decode(mut cands: Vec<Scored>, beta: &Adjacency) -> Vec<Scored> {
 /// call sorted by position): α plus β between consecutive genes.
 pub fn total(genes: &[Scored], beta: &Adjacency) -> f64 {
     genes.iter().map(|c| c.score).sum::<f64>() + genes.windows(2).map(|w| beta.weight(&w[0].gene, &w[1].gene)).sum::<f64>()
+}
+
+/// Lower edges of the distance bins below [`NEAR`] (each bin ends where the
+/// next begins, the last at `NEAR`): one bin per base for overlaps of up to
+/// 15 bp, where the overlaps of translational coupling (`ATGA`, `TAATG`)
+/// and of stop codons on opposite strands lie; 5 bp bins for longer
+/// overlaps; 10 bp bins for the spacing between genes. The bin `N_BINS`
+/// holds all distances ≥ [`NEAR`].
+fn bin_edges() -> Vec<isize> {
+    let lo = -(MAX_OVERLAP as isize);
+    (lo..-15).step_by(5).chain(-15..1).chain((1..NEAR as isize).step_by(10)).collect()
+}
+
+const N_BINS: usize = (MAX_OVERLAP - 15) / 5 + 16 + (NEAR - 1).div_ceil(10);
+
+/// For each distance in `-MAX_OVERLAP..NEAR` (as `d + MAX_OVERLAP`), its bin.
+fn bin_table() -> Vec<usize> {
+    let edges = bin_edges();
+    debug_assert_eq!(edges.len(), N_BINS);
+    (0..N_NEAR).map(|i| edges.partition_point(|&e| e <= i as isize - MAX_OVERLAP as isize) - 1).collect()
+}
+
+/// The distances of bin `b` as `d + MAX_OVERLAP`, from `lo` to `hi`
+/// (exclusive; None for the far bin, which has no end).
+fn bin_range(edges: &[isize], b: usize) -> (usize, Option<usize>) {
+    let x = |d: isize| (d + MAX_OVERLAP as isize) as usize;
+    if b < N_BINS {
+        (x(edges[b]), Some(edges.get(b + 1).map_or(N_NEAR, |&e| x(e))))
+    } else {
+        (N_NEAR, None)
+    }
+}
+
+/// Pseudo-count added to both the observed and the null's expected count of
+/// every bin, so that β is shrunk towards zero where the null expects few
+/// pairs: an empty bin where the null expects E pairs gets ln(1 / (1 + E)),
+/// so a large penalty only where an absence means something.
+pub const PSEUDO_COUNT: f64 = 1.0;
+
+/// Fewer consecutive pairs than this give a flat β.
+pub const MIN_PAIRS: usize = 20;
+
+/// Counts of the arrangements and distances of consecutive genes, to learn β.
+#[derive(Clone, Debug)]
+pub struct AdjacencyCounts {
+    /// Per arrangement and bin.
+    n: [Vec<f64>; 3],
+    pairs: usize,
+    /// Sum over the pairs of `distance + MAX_OVERLAP`.
+    sum_x: f64,
+    /// Genes per strand (forward, reverse).
+    strands: [usize; 2],
+    /// [`bin_table`].
+    bins: Vec<usize>,
+}
+
+impl Default for AdjacencyCounts {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AdjacencyCounts {
+    pub fn new() -> Self {
+        AdjacencyCounts { n: std::array::from_fn(|_| vec![0.0; N_BINS + 1]), pairs: 0, sum_x: 0.0, strands: [0; 2], bins: bin_table() }
+    }
+
+    /// Count the genes of one contig, sorted by position, and their
+    /// consecutive pairs. Pairs overlapping by more than [`MAX_OVERLAP`] (not
+    /// a legal call) are skipped.
+    pub fn add_contig(&mut self, genes: &[Gene]) {
+        for g in genes {
+            self.strands[usize::from(g.strand == Strand::Reverse)] += 1;
+        }
+        for w in genes.windows(2) {
+            let d = distance(&w[0], &w[1]);
+            if d < -(MAX_OVERLAP as isize) {
+                continue;
+            }
+            let a = Arrangement::of(w[0].strand, w[1].strand);
+            let b = self.bins.get((d + MAX_OVERLAP as isize) as usize).copied().unwrap_or(N_BINS);
+            self.n[a.index()][b] += 1.0;
+            self.pairs += 1;
+            self.sum_x += (d + MAX_OVERLAP as isize) as f64;
+        }
+    }
+
+    /// Consecutive pairs counted.
+    pub fn pairs(&self) -> usize {
+        self.pairs
+    }
+
+    /// β: per arrangement and bin, `ln((n + c) / (E + c))`, with n the pairs
+    /// counted in the bin, E the number the null expects there and c
+    /// [`PSEUDO_COUNT`], centred on the counted pairs (their mean subtracted).
+    ///
+    /// The null is genes with no structure: each gene's strand drawn
+    /// independently with the counted strand shares, so tandem pairs have
+    /// probability `f² + r²` and each of the other two `f·r`; and the distance
+    /// plus [`MAX_OVERLAP`] geometric with the counted mean, independent of
+    /// the arrangement. Comparing each bin with the null's count in the same
+    /// bin makes the weights independent of the bins' widths, and puts the
+    /// far bin on the same footing as the others; where the calls are spaced
+    /// as randomly placed genes would be, β is zero.
+    ///
+    /// Centring keeps β from inflating every gene's score (the uncentred
+    /// mean over the pairs is about their divergence from the null, ≥ 0),
+    /// which would call more genes. Flat with fewer than [`MIN_PAIRS`] pairs.
+    pub fn model(&self) -> Adjacency {
+        if self.pairs < MIN_PAIRS {
+            return Adjacency::zero();
+        }
+        let genes = (self.strands[0] + self.strands[1]) as f64;
+        let fwd = (self.strands[0] as f64 + 1.0) / (genes + 2.0);
+        let rev = 1.0 - fwd;
+        let arrangement_p = |a: Arrangement| match a {
+            Arrangement::Tandem => fwd * fwd + rev * rev,
+            Arrangement::Convergent | Arrangement::Divergent => fwd * rev,
+        };
+        // Geometric on x = d + MAX_OVERLAP ≥ 0 with mean m: P(x) = (1 − s) s^x,
+        // s = m / (1 + m), so a bin [lo, hi) has mass s^lo − s^hi.
+        let mean = (self.sum_x / self.pairs as f64).max(1.0);
+        let ln_s = (mean / (1.0 + mean)).ln();
+        let edges = bin_edges();
+        let bin_p = |b: usize| {
+            let (lo, hi) = bin_range(&edges, b);
+            let upper = (lo as f64 * ln_s).exp();
+            hi.map_or(upper, |hi| upper - (hi as f64 * ln_s).exp()).max(f64::MIN_POSITIVE)
+        };
+        let n = self.pairs as f64;
+        let w: [Vec<f64>; 3] = Arrangement::ALL.map(|a| {
+            (0..=N_BINS)
+                .map(|b| {
+                    let expected = n * arrangement_p(a) * bin_p(b);
+                    ((self.n[a.index()][b] + PSEUDO_COUNT) / (expected + PSEUDO_COUNT)).ln()
+                })
+                .collect()
+        });
+        let mean_w = Arrangement::ALL.iter().map(|a| (0..=N_BINS).map(|b| self.n[a.index()][b] * w[a.index()][b]).sum::<f64>()).sum::<f64>() / n;
+        Adjacency::from_fn(|a, d| w[a.index()][d.map_or(N_BINS, |d| self.bins[(d + MAX_OVERLAP as isize) as usize])] - mean_w)
+    }
 }
 
 #[cfg(test)]
@@ -327,6 +479,96 @@ mod tests {
         assert_eq!(decode(vec![rev.clone(), fwd.clone()], &zero), vec![rev, fwd.clone()]);
         assert_eq!(decode(vec![scored(Reverse, 1000, 1300, 3.0), fwd.clone()], &beta), vec![fwd]);
         assert!(decode(vec![], &beta).is_empty());
+    }
+
+    #[test]
+    fn bins_cover_the_near_distances() {
+        let edges = bin_edges();
+        assert_eq!(edges.len(), N_BINS);
+        let table = bin_table();
+        assert_eq!(table.len(), N_NEAR);
+        assert_eq!((table[0], table[N_NEAR - 1]), (0, N_BINS - 1));
+        assert!(table.windows(2).all(|w| w[1] == w[0] || w[1] == w[0] + 1));
+        // One bin per base for short overlaps.
+        let bin = |d: isize| table[(d + MAX_OVERLAP as isize) as usize];
+        for d in -15..0 {
+            assert_eq!(bin(d) + 1, bin(d + 1));
+        }
+        let total: usize = (0..N_BINS).map(|b| bin_range(&edges, b)).map(|(lo, hi)| hi.unwrap() - lo).sum();
+        assert_eq!(total, N_NEAR);
+    }
+
+    /// Genes on one contig: each pair's arrangement and distance from
+    /// `next(rng)`, lengths 300–900.
+    fn layout(rng: &mut Rng, pairs: usize, mut next: impl FnMut(&mut Rng, Strand) -> (Strand, isize)) -> Vec<Gene> {
+        let mut genes = vec![scored(Strand::Forward, 0, 600, 0.0).gene];
+        for _ in 0..pairs {
+            let prev = genes.last().unwrap();
+            let (strand, d) = next(rng, prev.strand);
+            let left = (prev.right as isize + d) as usize;
+            let len = 300 + rng.next(600) as usize;
+            genes.push(scored(strand, left, left + len, 0.0).gene);
+        }
+        genes
+    }
+
+    fn random_strand(rng: &mut Rng) -> Strand {
+        if rng.next(2) == 0 { Strand::Forward } else { Strand::Reverse }
+    }
+
+    /// Geometric on d + MAX_OVERLAP, with mean `mean`.
+    fn geometric(rng: &mut Rng, mean: f64) -> isize {
+        let u = (rng.next(1 << 30) as f64 + 0.5) / (1u64 << 30) as f64;
+        let s = mean / (1.0 + mean);
+        (u.ln() / s.ln()).floor() as isize - MAX_OVERLAP as isize
+    }
+
+    #[test]
+    fn no_structure_gives_flat_beta() {
+        let mut rng = Rng(19);
+        let genes = layout(&mut rng, 20000, |rng, _| (random_strand(rng), geometric(rng, 150.0)));
+        let mut counts = AdjacencyCounts::new();
+        counts.add_contig(&genes);
+        let beta = counts.model();
+        for a in Arrangement::ALL {
+            for d in [-50, -10, -4, 0, 5, 50, 150, 250] {
+                assert!(beta.at(a, d).abs() < 0.6, "{a:?} {d}: {}", beta.at(a, d));
+            }
+            assert!(beta.far(a).abs() < 0.2, "{a:?} far: {}", beta.far(a));
+        }
+    }
+
+    #[test]
+    fn learns_planted_structure() {
+        let mut rng = Rng(23);
+        // Mostly tandem, a third of tandem pairs coupled at −4; divergent
+        // pairs never overlap and are far apart.
+        let genes = layout(&mut rng, 5000, |rng, prev| {
+            if rng.next(10) < 7 {
+                let d = if rng.next(3) == 0 { -4 } else { 1 + rng.next(80) as isize };
+                (prev, d)
+            } else {
+                let strand = if prev == Strand::Forward { Strand::Reverse } else { Strand::Forward };
+                let d = if prev == Strand::Reverse { 150 + rng.next(200) as isize } else { -20 + rng.next(200) as isize };
+                (strand, d)
+            }
+        });
+        let mut counts = AdjacencyCounts::new();
+        counts.add_contig(&genes);
+        assert_eq!(counts.pairs(), 5000);
+        let beta = counts.model();
+        let t = |d| beta.at(Arrangement::Tandem, d);
+        assert!(t(-4) > 2.0 && t(-4) > t(-5) + 2.0 && t(-4) > t(-1) + 2.0, "{} {} {}", t(-4), t(-5), t(-1));
+        assert!(t(20) > t(200), "tandem genes are close");
+        let div = |d| beta.at(Arrangement::Divergent, d);
+        assert!(div(-10) < -2.0 && div(-10) < div(200) - 2.0, "{} {}", div(-10), div(200));
+        // Centred: zero mean over the pairs.
+        let mean: f64 = genes.windows(2).map(|w| beta.weight(&w[0], &w[1])).sum::<f64>() / 5000.0;
+        assert!(mean.abs() < 1e-9, "{mean}");
+        // Too few pairs: flat.
+        let mut few = AdjacencyCounts::new();
+        few.add_contig(&genes[..MIN_PAIRS]);
+        assert_eq!(few.model(), Adjacency::zero());
     }
 
     #[test]

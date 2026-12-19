@@ -403,18 +403,85 @@ Ideas not tried yet:
   - If (a) ≈ (b), stop investing in β and go to α features (Phase 5).
   - If (b) > (a), keep β and consider second-order terms.
 
-Status (2026-12-19): the decoder is in (`src/adjacency.rs`): exact, tested
-against brute force, β tabulated by arrangement and distance up to 300 bp,
-constant beyond. No model uses it yet. What β would see (consecutive CDSs,
-reference annotation against `coding-start-context-mix-length` calls, on
-*E. coli*, Mtb, *B. fragilis*, *H. salinarum*, *T. bispora*): startle's
-spacing already matches the reference's closely, with two exceptions.
-Head-to-head (divergent) overlaps are almost absent from the references
+Status (2026-12-19): **first model in** (`--model
+coding-start-context-mix-length-beta`; quickscore only, not yet
+benchmarked). The decoder (`src/adjacency.rs`) is the exact first-order
+chain, tested against brute force. β is one table per arrangement (tandem,
+convergent → ←, divergent ← →) over the distance between the genes
+(negative for overlaps), so it holds the overlap, spacing and strand terms
+together: one weight per base for overlaps up to 15 bp (the `ATGA` and
+`TAATG` overlaps of translational coupling, opposite-strand stop overlaps),
+5 bp bins for longer overlaps, 10 bp bins up to 300 bp and one far weight,
+so never a per-base cost of intergenic DNA. It is learned in the EM loop
+from the previous round's consecutive pairs, `ln((n + 1) / (E + 1))` per
+bin with E the count a no-structure null expects (strands independent,
+distance geometric with the call's mean), centred on the pairs.
+
+What β would see (consecutive CDSs, reference annotation against
+`-mix-length` calls, on *E. coli*, Mtb, *B. fragilis*, *H. salinarum*,
+*T. bispora*): startle's spacing already matches the reference's closely,
+except head-to-head (divergent) overlaps, almost absent from the references
 (0–1.4% of divergent pairs) but not from startle's calls (Mtb 6.6% at 9–60
-bp; Prodigal 0%). Tail-to-tail overlaps over 60 bp (Mtb reference 2.6%) are
-impossible under the hard 60 bp limit; Prodigal allows 200 bp. Tandem
-overlaps of 4 bp (`ATGA`) are 6–19% of tandem pairs and of 1 bp (`TAATG`)
-2–5%, in every call set alike.
+bp; Prodigal 0%). Tail-to-tail overlaps over 60 bp (Mtb reference 2.6%)
+are impossible under the hard 60 bp limit; Prodigal allows 200 bp. Tandem
+overlaps of 4 bp are 6–19% of tandem pairs and of 1 bp 2–5%, in every call
+set alike.
+
+What it learns: on every genome tandem −4 is the largest weight (+2.8 to
++3.3 nats; −1: +1.6 to +2.4), divergent overlaps the most negative (−2.8 to
+−4.2; the penalty grows over the EM rounds as the calls lose these
+overlaps, and settles), generic overlaps of 20 bp are −1.2 to −2.6 in
+tandem and −1.2 to −2.1 tail to tail, and the far weights are all negative
+(−0.6 to −2.0: genes cluster). Time is unchanged (it often converges in
+fewer rounds).
+
+Against `-mix-length` (quickscore, startle `a659bdf` + this change, 23
+genomes, full mode, pooled): false positives 3,040 → 2,393 (−21%), missed
+reference genes 2,313 → 2,467 (+7%), 3′ sensitivity 96.53 → 96.30%,
+precision 95.48 → 96.40%; start accuracy 94.63 → 94.85% verified, 95.02 →
+95.31% silver (too-long / too-short starts: verified 74 / 141 → 71 / 135,
+silver 312 / 607 → 320 / 544). Of the genes that change, most overlap a
+reference gene: 362 of the 668 false positives removed and 106 of the 169
+real genes lost (median 210 bp); so it is mainly the overlap part. Per
+genome (3′ sensitivity, precision, false positives, misses, start accuracy
+on verified starts or else silver):
+
+| Genome | sens. | prec. | FP | missed | starts |
+|---|---|---|---|---|---|
+| *E. coli* K-12 | 95.6 → 95.1 | 95.0 → 95.6 | 210 → 182 | 182 → 202 | 96.6 → 96.7 |
+| *M. tuberculosis* | 96.3 → 96.2 | 87.9 → 90.9 | 517 → 374 | 143 → 148 | 89.0 → 90.5 |
+| *R. denitrificans* | 96.6 → 96.3 | 97.4 → 97.8 | 104 → 86 | 137 → 149 | 96.0 → 96.6 |
+| *H. salinarum* | 93.0 → 92.6 | 95.5 → 96.0 | 120 → 105 | 193 → 203 | 97.2 → 96.4 |
+| *N. pharaonis* | 98.5 → 98.2 | 98.0 → 98.3 | 58 → 48 | 43 → 50 | 98.7 → 98.4 |
+| *Synechocystis* | 97.4 → 97.2 | 92.3 → 94.3 | 293 → 212 | 93 → 102 | 93.8 → 93.8 |
+| *B. subtilis* | 98.0 → 97.8 | 98.6 → 98.9 | 54 → 44 | 79 → 89 | – |
+| *C. crescentus* | 93.0 → 92.9 | 94.9 → 95.0 | 186 → 182 | 262 → 267 | – |
+| *M. genitalium* | 99.2 → 98.9 | 87.6 → 88.9 | 67 → 59 | 4 → 5 | – |
+| *P. fluorescens* | 94.3 → 93.9 | 95.3 → 95.8 | 241 → 214 | 293 → 317 | – |
+| *S. aureus* | 98.6 → 98.5 | 96.3 → 96.7 | 95 → 83 | 35 → 37 | – |
+| *C. jejuni* | 97.1 → 97.1 | 94.0 → 94.2 | 100 → 96 | 46 → 46 | – |
+| *B. fragilis* | 96.7 → 96.6 | 97.8 → 98.1 | 91 → 77 | 138 → 145 | 96.8 → 97.2 |
+| *P. gingivalis* | 88.9 → 88.4 | 94.9 → 96.1 | 92 → 69 | 214 → 223 | 95.6 → 95.9 |
+| *G. forsetii* | 99.0 → 98.9 | 96.3 → 98.1 | 131 → 65 | 33 → 36 | 96.0 → 96.9 |
+| *F. psychrophilum* | 99.0 → 98.8 | 97.9 → 98.1 | 49 → 44 | 24 → 28 | 98.0 → 98.2 |
+| *C. glutamicum* | 96.1 → 95.9 | 97.2 → 98.1 | 85 → 55 | 118 → 123 | 93.9 → 94.6 |
+| *T. bispora* | 97.7 → 97.5 | 99.0 → 99.1 | 35 → 30 | 83 → 89 | 90.8 → 90.0 |
+| *B. aphidicola* | 99.6 → 99.6 | 91.1 → 92.9 | 55 → 43 | 2 → 2 | 95.6 → 95.6 |
+| *S. acidocaldarius* | 99.2 → 99.1 | 89.4 → 92.0 | 269 → 198 | 19 → 21 | 95.1 → 95.9 |
+| *A. camini* | 98.5 → 98.4 | 98.2 → 98.6 | 29 → 23 | 24 → 26 | 95.0 → 94.3 |
+| *P. abyssi* | 98.2 → 98.1 | 98.4 → 98.7 | 30 → 25 | 35 → 37 | 95.3 → 95.5 |
+| *M. paludicola* | 96.3 → 96.0 | 95.8 → 97.4 | 129 → 79 | 113 → 122 | 92.0 → 92.4 |
+
+Tried and dropped (quickscore): Prodigal's coupling rule, cancelling the
+downstream gene's start context, when negative, for tandem genes at −4 or
+−1 (`intergenic_mod` does so with its RBS and upstream scores): against β
+alone, pooled start accuracy −0.07 verified and −0.13 silver, 3′ metrics
+within 0.02. The learned β at −4 already rewards these starts.
+
+Next for Phase 4: the full benchmark of `-beta`; whether the genes it loses
+(short, overlapping a neighbour) could be kept, e.g. by an overlap limit per
+arrangement (200 bp tail to tail, as Prodigal; none of startle's calls can
+have these now); the stratified experiment of the exit criterion below.
 
 ### Phase 5: broaden
 

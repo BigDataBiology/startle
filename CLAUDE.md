@@ -13,7 +13,9 @@ potential (`--model coding`), learned start-codon priors on top of it
 on top of that (`--model coding-start-context`), and that model with its
 upstream part a mixture of two learned classes (`--model
 coding-start-context-mix`), and that with a learned gene-length prior
-(`--model coding-start-context-mix-length`).
+(`--model coding-start-context-mix-length`), and the first Phase 4 model:
+that with learned interactions between consecutive genes (β; `--model
+coding-start-context-mix-length-beta`).
 
 `docs/roadmap.md` has the phased plan (the current phase is Phase 3: the α-only
 model, one feature at a time), the results so far, what was tried and the ideas
@@ -144,19 +146,32 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   nats) under the previous round's model; they are still centred on all
   genes (centring on the confident ones only would shift every score and so
   trade 3′ sensitivity for precision). It predicts a whole genome at once, not contig by contig.
+  With `Features::adjacency` (`-beta`), full mode decodes with
+  `adjacency::decode` and β is learned like the length prior (flat in the
+  first round, then from all consecutive pairs of the previous round's
+  call); oracle mode ignores it.
   `predict` and `predict_at_stops` return a `Prediction`: the genes plus one
   `Round` of statistics per EM round (start weights, genes and how many are
-  new, start codons, upstream starts skipped), which `-v` prints.
+  new, start codons, upstream starts skipped, β), which `-v` prints.
 - `src/adjacency.rs`: β, the Phase 4 interactions between consecutive
-  genes, and the chain decoder that uses them (`adjacency::decode`; not yet
-  used by any `--model`). β depends on the `Arrangement` (tandem,
+  genes, and the chain decoder that uses them (`adjacency::decode`, used
+  with `Features::adjacency`). β depends on the `Arrangement` (tandem,
   convergent → ←, divergent ← →; unchanged by reverse-complementing) and on
   the distance (bases between the genes, negative if they overlap), one
   weight per distance in −60..300 bp and one for all larger distances, so it
-  is never a per-base cost of intergenic sequence. The decoder is exact (a
+  is never a per-base cost of intergenic sequence. One table so covers
+  overlaps, spacing and strand persistence. The decoder is exact (a
   first-order chain over the shrunk-interval order of `predict::decode`;
   far predecessors through a running maximum per strand) and with β = 0
-  gives `predict::decode`'s total.
+  gives `predict::decode`'s total. `AdjacencyCounts::model` learns β from a
+  call's consecutive pairs: per arrangement and distance bin (one per base
+  for overlaps up to 15 bp, 5 bp bins for longer overlaps, 10 bp bins for
+  gaps, one far bin), `ln((n + 1) / (E + 1))` with E the count expected
+  under a no-structure null (independent strands with the call's shares,
+  distance + 60 geometric with the call's mean), centred on the pairs. The
+  null puts every bin, the far one included, on the same footing whatever
+  its width; the pseudo-count makes an empty bin a large penalty only where
+  the null expects many pairs.
 - Tests: unit tests per module, including invariants checked on random
   sequences in `orfs.rs`; CLI tests in `tests/cli.rs` run the built binary.
   A synthetic test genome must use all sense codons: one built from a few

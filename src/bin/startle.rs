@@ -32,6 +32,10 @@ enum Model {
     /// As `coding-start-context-mix`, plus a learned gene length
     /// distribution (log-normal): short genes are less likely.
     CodingStartContextMixLength,
+    /// As `coding-start-context-mix-length`, plus learned interactions
+    /// between consecutive genes (β: overlap, spacing and strand, by
+    /// distance and arrangement).
+    CodingStartContextMixLengthBeta,
 }
 
 /// The `-g` argument.
@@ -180,13 +184,19 @@ fn call_genes(args: &Args, code: &GeneticCode, seqs: &[&[u8]], given: Option<&[V
         | Model::CodingStart
         | Model::CodingStartContext
         | Model::CodingStartContextMix
-        | Model::CodingStartContextMixLength => {
+        | Model::CodingStartContextMixLength
+        | Model::CodingStartContextMixLengthBeta => {
             use Model::*;
+            let m = args.model;
+            let beta = matches!(m, CodingStartContextMixLengthBeta);
+            let length = beta || matches!(m, CodingStartContextMixLength);
+            let mix = length || matches!(m, CodingStartContextMix);
             let features = predict::Features {
-                start_prior: !matches!(args.model, Coding),
-                context: matches!(args.model, CodingStartContext | CodingStartContextMix | CodingStartContextMixLength),
-                context_mix: matches!(args.model, CodingStartContextMix | CodingStartContextMixLength),
-                length: matches!(args.model, CodingStartContextMixLength),
+                start_prior: !matches!(m, Coding),
+                context: mix || matches!(m, CodingStartContext),
+                context_mix: mix,
+                length,
+                adjacency: beta,
             };
             let max_rounds = args.max_rounds as usize;
             let (prediction, missing) = match given {
@@ -226,6 +236,30 @@ fn describe_round(i: usize, r: &predict::Round) -> String {
         let shares: Vec<String> = r.context_classes.iter().map(|s| format!("{s:.2}")).collect();
         format!("; upstream classes {}", shares.join(" / "))
     } + &r.length.map_or_else(String::new, |(median, sigma)| format!("; length median {median:.0} codons, sd(ln) {sigma:.2}"))
+        + &r.adjacency.as_ref().map_or_else(String::new, describe_beta)
+}
+
+/// A few of the β weights, for `--verbose`.
+fn describe_beta(b: &startle::adjacency::Adjacency) -> String {
+    use startle::adjacency::Arrangement::*;
+    format!(
+        "; beta tandem -4 {:+.2} -1 {:+.2} -20 {:+.2} 10 {:+.2} 100 {:+.2} far {:+.2}; \
+         convergent -20 {:+.2} 10 {:+.2} 100 {:+.2} far {:+.2}; divergent -20 {:+.2} 10 {:+.2} 100 {:+.2} far {:+.2}",
+        b.at(Tandem, -4),
+        b.at(Tandem, -1),
+        b.at(Tandem, -20),
+        b.at(Tandem, 10),
+        b.at(Tandem, 100),
+        b.far(Tandem),
+        b.at(Convergent, -20),
+        b.at(Convergent, 10),
+        b.at(Convergent, 100),
+        b.far(Convergent),
+        b.at(Divergent, -20),
+        b.at(Divergent, 10),
+        b.at(Divergent, 100),
+        b.far(Divergent),
+    )
 }
 
 fn unscored(genes: Vec<predict::Scored>) -> Vec<Gene> {

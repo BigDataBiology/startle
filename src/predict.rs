@@ -10,9 +10,11 @@
 //! [log-probability](crate::length) of its length among genes. Candidates scoring at most zero
 //! are dropped. In full mode, the genes are the set of candidates with the
 //! largest total score such that no two overlap by more than
-//! [`MAX_OVERLAP`] bp (an exact weighted-interval DP; see [`decode`]). In
+//! [`MAX_OVERLAP`] bp (an exact weighted-interval DP; see [`decode`]); with
+//! [`Features::adjacency`], the total also counts the learned interactions
+//! between consecutive genes ([`crate::adjacency`]). In
 //! oracle-stop mode, each given stop takes its best-scoring start, whatever
-//! its score.
+//! its score (no interactions).
 //!
 //! Training is self-training (hard EM): the coding model is first trained on
 //! the long genes of the `longest` baseline, then retrained on its own
@@ -39,6 +41,7 @@ use crate::orfs::{self, Orf, StopSite, Strand, reverse_complement};
 use crate::starts::{self, StartCounts, StartPrior};
 use crate::context::{ContextCounts, ContextModel, UPSTREAM_CLASSES};
 use crate::length::{LengthCounts, LengthModel};
+use crate::adjacency::{self, Adjacency, AdjacencyCounts};
 
 /// Default for the most training rounds (each: train, then predict). On the
 /// benchmark genomes self-training reaches a fixed point after 6–14 rounds,
@@ -80,6 +83,9 @@ pub struct Features {
     pub context_mix: bool,
     /// Learned gene length distribution ([`crate::length`]).
     pub length: bool,
+    /// Learned interactions between consecutive genes (β:
+    /// [`crate::adjacency`]), in full mode.
+    pub adjacency: bool,
 }
 
 /// The trained parameters.
@@ -88,6 +94,8 @@ struct Model {
     start: StartPrior,
     context: ContextModel,
     length: LengthModel,
+    /// None: the α-only decoder.
+    adjacency: Option<Adjacency>,
 }
 
 impl Model {
@@ -145,6 +153,9 @@ pub struct Round {
     /// The length prior the round predicted with: the median gene length in
     /// codons and the standard deviation of its log (None while flat or off).
     pub length: Option<(f64, f64)>,
+    /// The interactions between consecutive genes the round predicted with
+    /// (None without them; all zero while flat).
+    pub adjacency: Option<Adjacency>,
 }
 
 impl Round {
@@ -168,6 +179,7 @@ fn round_stats(prepared: &[Prepared], genes: &[Vec<Scored>], prev: &[Vec<Scored>
         trimmed_bp: 0,
         context_classes: model.context.class_shares(),
         length: model.length.params().map(|(mu, sigma)| (mu.exp(), sigma)),
+        adjacency: model.adjacency.clone(),
     };
     for (i, (p, gs)) in prepared.iter().zip(genes).enumerate() {
         let n = p.seq.len();
@@ -325,7 +337,9 @@ fn confident(o: &Orf, seq: &[u8], model: &Model, chosen: usize, min_len: usize) 
 /// Train on `genes` (per contig): counts their bodies as coding, on top of
 /// `bg`, and, if `learn` (otherwise these are flat), for the `features` on:
 /// their start codons for the start prior, their start contexts (with an
-/// upstream mixture if `context_mix`) and their lengths. Partial genes are skipped. The start prior and context are learned
+/// upstream mixture if `context_mix`), their lengths and the arrangements and
+/// distances of consecutive genes. Partial genes are skipped (but not for the
+/// last, where only positions matter). The start prior and context are learned
 /// from the genes whose start is [`confident`] under `prev`, the model that
 /// predicted them (all genes if `None`), and centred on all genes.
 fn train(
@@ -344,8 +358,12 @@ fn train(
     let mut starts = StartCounts::new();
     let mut all_starts = StartCounts::new();
     let mut ctx = learn_context.then(|| (ContextCounts::new(), ContextCounts::new()));
+    let mut pairs = AdjacencyCounts::new();
     for (p, gs) in prepared.iter().zip(genes) {
         let n = p.seq.len();
+        if features.adjacency && learn {
+            pairs.add_contig(&gs.iter().map(|s| s.gene.clone()).collect::<Vec<_>>());
+        }
         // ORFs by strand and end (strand coordinates), to find a gene's ORF.
         let by_end: HashMap<(Strand, usize), &Orf> = if learn_starts || ctx.is_some() {
             p.orfs.iter().map(|o| ((o.strand, o.end), o)).collect()
@@ -380,7 +398,8 @@ fn train(
     let classes = if features.context_mix { UPSTREAM_CLASSES } else { 1 };
     let context = ctx.map_or_else(ContextModel::flat, |(sure, all)| sure.mixture_centred_on(&all, classes));
     let length = if features.length && learn { lengths.model() } else { LengthModel::flat() };
-    Model { coding: counts.model(), start, context, length }
+    let adjacency = features.adjacency.then(|| if learn { pairs.model() } else { Adjacency::zero() });
+    Model { coding: counts.model(), start, context, length, adjacency }
 }
 
 fn predict_contig(p: &Prepared, model: &Model) -> Vec<Scored> {
@@ -391,7 +410,10 @@ fn predict_contig(p: &Prepared, model: &Model) -> Vec<Scored> {
         .flat_map(|o| orf_candidates(o, p.strand_seq(o.strand), model, n, MIN_GENE_LEN))
         .filter(|c| c.score > 0.0)
         .collect();
-    decode(cands)
+    match &model.adjacency {
+        Some(beta) => adjacency::decode(cands, beta),
+        None => decode(cands),
+    }
 }
 
 /// Run hard EM from the seed gene sets: train, predict with `predict`, repeat
@@ -641,8 +663,8 @@ mod tests {
         // penalizes the GTG and TTG starts of the random upstream sequence.
         let with_prior = exact(Features { start_prior: true, ..Features::default() });
         let with_context = exact(Features { start_prior: true, context: true, ..Features::default() });
-        let with_mix = exact(Features { start_prior: true, context: true, context_mix: true, length: false });
-        let with_length = exact(Features { start_prior: true, context: true, context_mix: true, length: true });
+        let with_mix = exact(Features { start_prior: true, context: true, context_mix: true, ..Features::default() });
+        let with_length = exact(Features { start_prior: true, context: true, context_mix: true, length: true, ..Features::default() });
         eprintln!(
             "exact starts: coding {coding}, with start prior {with_prior}, and context {with_context}, mixture {with_mix}, length {with_length}, of {}",
             truth.len()
@@ -669,12 +691,13 @@ mod tests {
         let code = GeneticCode::new(11).unwrap();
         let mut state = 7;
         let (seq, _) = synthetic_genome(&mut state);
-        let features = Features { start_prior: true, context: true, context_mix: true, length: true };
+        let features = Features { start_prior: true, context: true, context_mix: true, length: true, adjacency: true };
         // One round: the coding model only, start weights still flat.
         let one = predict(&[&seq], &code, features, 1);
         assert_eq!(one.rounds.len(), 1);
         assert!(one.rounds[0].context_classes.is_empty());
         assert_eq!(one.rounds[0].length, None);
+        assert_eq!(one.rounds[0].adjacency, Some(Adjacency::zero()));
         check_rounds(&one.rounds, &one.genes, 1);
         // More rounds: the first rounds are the same, whatever the limit.
         let many = predict(&[&seq], &code, features, 20);
@@ -686,6 +709,11 @@ mod tests {
             // The planted genes are 100–300 codons long.
             let (median, sigma) = r.length.unwrap();
             assert!((100.0..300.0).contains(&median) && sigma < 1.0, "{median} {sigma}");
+            // β is learned: the planted genes are all on one strand, 50–150
+            // bp apart.
+            let beta = r.adjacency.as_ref().unwrap();
+            use adjacency::Arrangement::{Convergent, Tandem};
+            assert!(beta.at(Tandem, 100) > beta.at(Convergent, 100) + 1.0, "{beta:?}");
         }
         assert_eq!(many.rounds[0], one.rounds[0]);
         let three = predict(&[&seq], &code, features, 3);
@@ -729,6 +757,7 @@ mod tests {
             start: StartPrior::with_weights(w),
             context: ContextModel::flat(),
             length: LengthModel::flat(),
+            adjacency: None,
         };
         let gene = |left, start_codon| Scored {
             gene: Gene { strand: Strand::Forward, left, right: 24, partial_5p: false, partial_3p: false, start_codon: Some(start_codon) },
@@ -745,7 +774,8 @@ mod tests {
                 upstream_starts: 2,
                 trimmed_bp: 12,
                 context_classes: vec![],
-                length: None
+                length: None,
+                adjacency: None,
             }
         );
         let r = round_stats(&p, &[vec![gene(9, Gtg)]], &[vec![gene(9, Gtg)]], &model([0.0; 3]));
