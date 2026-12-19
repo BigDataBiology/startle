@@ -407,7 +407,7 @@ Status (2026-12-19): **first model in** (`--model
 coding-start-context-mix-length-beta`; benchmarked at `3bccbd0`, same
 numbers as quickscore below; exit experiment further down), then
 `-beta-seed`, the coding chain also trained on the seed (end of this
-section; quickscore only). The decoder (`src/adjacency.rs`) is the exact first-order
+section; benchmarked at `50c3776`, same numbers as quickscore). The decoder (`src/adjacency.rs`) is the exact first-order
 chain, tested against brute force. β is one table per arrangement (tandem,
 convergent → ←, divergent ← →) over the distance between the genes
 (negative for overlaps), so it holds the overlap, spacing and strand terms
