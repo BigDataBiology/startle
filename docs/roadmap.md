@@ -404,8 +404,8 @@ Ideas not tried yet:
   - If (b) > (a), keep β and consider second-order terms.
 
 Status (2026-12-19): **first model in** (`--model
-coding-start-context-mix-length-beta`; quickscore only, not yet
-benchmarked). The decoder (`src/adjacency.rs`) is the exact first-order
+coding-start-context-mix-length-beta`; benchmarked at `3bccbd0`, same
+numbers as quickscore below; exit experiment at the end of this section). The decoder (`src/adjacency.rs`) is the exact first-order
 chain, tested against brute force. β is one table per arrangement (tandem,
 convergent → ←, divergent ← →) over the distance between the genes
 (negative for overlaps), so it holds the overlap, spacing and strand terms
@@ -478,10 +478,61 @@ downstream gene's start context, when negative, for tandem genes at −4 or
 alone, pooled start accuracy −0.07 verified and −0.13 silver, 3′ metrics
 within 0.02. The learned β at −4 already rewards these starts.
 
-Next for Phase 4: the full benchmark of `-beta`; whether the genes it loses
-(short, overlapping a neighbour) could be kept, e.g. by an overlap limit per
-arrangement (200 bp tail to tail, as Prodigal; none of startle's calls can
-have these now); the stratified experiment of the exit criterion below.
+**Exit experiment** (benchmark at `3bccbd0`, full mode, pooled within each
+stratum; starts on verified starts where a genome has them, else silver;
+GC from the genome sequence):
+
+| Stratum (genomes) | Model | sens. | prec. | missed | FP | starts |
+|---|---|---|---|---|---|---|
+| GC < 40% (7) | (a) α | 98.76 | 94.43 | 163 | 766 | 96.45 |
+| | (b) α + β | 98.67 | 95.67 | 175 | 588 | 97.11 |
+| | (c) Prodigal | 98.78 | 96.57 | 160 | 462 | 94.77 |
+| GC 40–60% (10) | (a) | 96.40 | 96.45 | 1,133 | 1,117 | 95.02 |
+| | (b) | 96.13 | 97.26 | 1,218 | 852 | 95.30 |
+| | (c) | 98.04 | 96.06 | 617 | 1,268 | 93.97 |
+| GC ≥ 60% (6) | (a) | 95.36 | 94.76 | 1,017 | 1,157 | 92.11 |
+| | (b) | 95.10 | 95.63 | 1,074 | 953 | 91.77 |
+| | (c) | 97.26 | 95.17 | 601 | 1,082 | 92.36 |
+| SD (9) | (a) | 96.66 | 96.10 | 813 | 956 | 95.82 |
+| | (b) | 96.37 | 96.58 | 884 | 832 | 96.04 |
+| | (c) | 98.47 | 95.75 | 373 | 1,065 | 95.32 |
+| SD + leaderless (6) | (a) | 96.07 | 94.87 | 743 | 981 | 92.30 |
+| | (b) | 95.90 | 96.06 | 775 | 743 | 92.41 |
+| | (c) | 97.44 | 96.00 | 484 | 767 | 92.36 |
+| leaderless (3) | (a) | 96.76 | 94.45 | 255 | 447 | 96.19 |
+| | (b) | 96.51 | 95.58 | 274 | 351 | 96.43 |
+| | (c) | 97.71 | 96.42 | 180 | 285 | 95.52 |
+| non-SD (4) | (a) | 96.56 | 96.93 | 409 | 363 | 96.65 |
+| | (b) | 96.36 | 97.82 | 432 | 255 | 97.13 |
+| | (c) | 97.73 | 95.47 | 270 | 551 | 94.35 |
+| weak SD (1) | (a) | 97.43 | 92.32 | 93 | 293 | 93.80 |
+| | (b) | 97.18 | 94.31 | 102 | 212 | 93.80 |
+| | (c) | 98.04 | 96.10 | 71 | 144 | 94.49 |
+
+(b) beats (a) on precision in every stratum (+0.5 to +2.0 points) and on
+starts in all but high GC (−0.3, from *H. salinarum* and *T. bispora*), for
+0.1–0.3 points of sensitivity. By the exit rule, β stays. Pooled, (b) now
+matches Prodigal on verified starts (94.85 vs 94.87%), beats it on silver
+starts (95.31 vs 93.73%) and on 3′ precision (96.40 vs 95.87%), and trails
+it on 3′ sensitivity (96.30 vs 97.93%): 2,467 missed reference genes
+against Prodigal's 1,378.
+
+That miss gap is not about overlaps. The evaluator classifies a missed
+gene by what overlaps it by more than 60 bp in the call: (b) misses 2,119
+genes with nothing called over them (Prodigal 1,032; (a) 1,915), 276
+under an opposite-strand gene (Prodigal 257) and 72 under a same-strand
+gene (Prodigal 89). So a 200 bp tail-to-tail limit, as Prodigal's, has
+little to win (at most part of the 276), and the gap is genes whose α is
+too low to be called on their own, a Phase 3/5 matter (atypical genes,
+threshold). β adds about 200 of these misses itself. Of the 169 reference
+genes (a) calls and (b) does not, only 2 would overlap a gene of (b)'s call
+by more than 60 bp and 9 by less; 83 have no gene of (b)'s call within 300
+bp on either side, and 75 one nearer. A gene alone in a gap replaces one
+far pair by two, so it pays one more far weight (−0.6 to −2.0): β has made
+isolated weak genes harder to call.
+
+Next for Phase 4: second-order terms only once the α misses are better
+understood; the overlap limit per arrangement is low priority.
 
 ### Phase 5: broaden
 
