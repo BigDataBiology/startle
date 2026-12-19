@@ -546,6 +546,29 @@ false positives per missed gene recovered); the mean over the pairs gives
 the fewest errors, so it stays. Zeroing the far weights does not recover
 the isolated genes (self-training moves the rest).
 
+What the missed genes look like (`-beta` at `3bccbd0` on *E. coli*, Mtb,
+*H. salinarum*, *C. crescentus*, *P. fluorescens*, *B. fragilis*,
+*P. gingivalis*, *C. glutamicum*; each ORF's best candidate under the last
+round's model, scored by component; a throwaway dump, not in the code):
+
+| Reference genes | n | length | α | coding | per codon | start | context | length prior |
+|---|---|---|---|---|---|---|---|---|
+| called | 27,259 | 873 | +54.9 | +54.3 | +0.198 | +0.38 | +0.09 | +0.30 |
+| missed, nothing called over them, Prodigal has them | 802 | 231 | −5.0 | −2.9 | −0.030 | +0.30 | −2.20 | +0.10 |
+| missed, nothing over them, Prodigal misses them too | 597 | 162 | −11.0 | −5.9 | −0.111 | −0.82 | −2.82 | −0.50 |
+| missed under a called gene (> 60 bp) | 189 | 306 | −11.7 | −8.1 | −0.106 | +0.30 | −2.25 | +0.31 |
+
+(medians). Only 3% of the 802 have a positive α. They are short and look
+non-coding to the coding model, and their start context costs another ~2
+nats. They are also of another composition: their GC is 5–14 points below
+that of the called genes on every genome but Mtb (*E. coli* 42 vs 52%,
+GC3 43 vs 58%; *P. fluorescens* 52 vs 62%; *H. salinarum* 54 vs 68%;
+*P. gingivalis* 38 vs 50%; *B. fragilis* 38 vs 44%; *C. glutamicum* 49 vs
+55%; *C. crescentus* 63 vs 68%), the signature of horizontally transferred
+genes, which the one coding chain, trained on the typical genes, scores as
+background. This is the case for the two-class coding model of Phase 3's
+ideas.
+
 Next for Phase 4: second-order terms only once the α misses are better
 understood; the overlap limit per arrangement is low priority.
 
