@@ -700,72 +700,73 @@ limit per arrangement is low priority.
 
 ## Speed
 
-Single-worker timing run (startle-benchmarks, startle `42050e7` built
-with pixi's rustc 1.100, 2026-12-17/18; 23 genomes): each tool runs 3
-times in a row on each genome, and the median is kept. CPU time in
-seconds (user + system). The other tools' times on the 13 genomes of the
-previous run are that run's (2026-12-16/17, same versions, not rerun);
-their times on the 10 new genomes, and all of startle's, are from this
-run. Wall time is within 1% of CPU time for Prodigal, pyrodigal and
-startle (up to 7% on the smallest runs); Balrog's CPU time is up to 8%
-above wall time, and deeprok's up to 12%, although it runs with
-`--threads 1`. deeprok assumes table 11, so it is not run on
-*M. genitalium* (table 4). `-context` is `coding-start-context`.
+Single-worker timing run (startle-benchmarks, startle `50c3776` built
+with pixi's rustc 1.100.1, binary `c88f8ac3b7fa52d3`, 2026-12-19; 23
+genomes): each tool runs 3 times in a row on each genome, and the median
+is kept. CPU time in seconds (user + system). All startle times are from
+this run; the other tools' are from earlier runs of the same versions
+(2026-12-16/18, not rerun). Wall time is within 2.3% of CPU time for
+Prodigal, pyrodigal and startle; Balrog's CPU time is up to 8% above wall
+time, and deeprok's up to 12%, although it runs with `--threads 1`.
+deeprok assumes table 11, so it is not run on *M. genitalium* (table 4).
+`-context` is `coding-start-context`; `-mix`, `-length`, `-beta` and
+`-beta-seed` are `coding-start-context-mix` and its successors
+(`-mix-length`, `-mix-length-beta`, `-mix-length-beta-seed`).
 
-| Genome | Mb | Prodigal | pyrodigal | Balrog | deeprok | `longest` | `atg` | `coding` | `coding-start` | `-context` | `-context-mix` |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| *P. fluorescens* | 6.06 | 13.7 | 5.31 | 291 | 1586 | 0.19 | 0.25 | 1.97 | 3.89 | 2.84 | 7.13 |
-| *B. fragilis* | 5.37 | 15.8 | 4.65 | 182 | 1527 | 0.15 | 0.20 | 1.01 | 2.15 | 2.07 | 2.96 |
-| *E. coli* K-12 | 4.64 | 6.86 | 2.66 | 180 | 1436 | 0.25 | 0.17 | 0.88 | 1.87 | 1.88 | 4.10 |
-| *M. tuberculosis* H37Rv | 4.41 | 12.3 | 2.96 | 187 | 1141 | 0.20 | 0.27 | 1.90 | 2.64 | 2.73 | 4.55 |
-| *R. denitrificans* | 4.33 | 7.24 | 2.94 | 215 | 1413 | 0.15 | 0.23 | 1.52 | 3.27 | 2.82 | 2.79 |
-| *T. bispora* | 4.19 | 7.01 | 3.82 | 184 | 994 | 0.12 | 0.11 | 1.17 | 2.00 | 1.49 | 2.68 |
-| *B. subtilis* | 4.04 | 5.17 | 2.08 | 120 | 1131 | 0.20 | 0.17 | 0.67 | 1.53 | 1.22 | 1.34 |
-| *C. crescentus* | 4.02 | 5.34 | 2.20 | 168 | 791 | 0.12 | 0.19 | 1.22 | 0.91 | 1.26 | 1.72 |
-| *Synechocystis* PCC 6803 | 3.95 | 6.15 | 2.20 | 213 | 1077 | 0.13 | 0.13 | 0.75 | 0.90 | 1.77 | 2.08 |
-| *G. forsetii* | 3.80 | 8.82 | 3.40 | 99 | 861 | 0.12 | 0.12 | 0.45 | 0.77 | 1.05 | 1.58 |
-| *C. glutamicum* | 3.36 | 6.51 | 2.69 | 177 | 837 | 0.17 | 0.16 | 0.88 | 0.98 | 1.43 | 2.20 |
-| *M. paludicola* | 2.96 | 4.91 | 1.66 | 124 | 785 | 0.10 | 0.09 | 0.59 | 0.71 | 0.94 | 1.44 |
-| *S. aureus* | 2.79 | 3.41 | 1.46 | 88 | 601 | 0.09 | 0.10 | 0.40 | 0.76 | 0.69 | 0.77 |
-| *N. pharaonis* | 2.75 | 7.17 | 2.40 | 110 | 587 | 0.12 | 0.14 | 0.64 | 0.57 | 0.76 | 1.24 |
-| *F. psychrophilum* | 2.72 | 5.56 | 1.60 | 82 | 642 | 0.10 | 0.09 | 0.37 | 0.57 | 0.51 | 1.06 |
-| *H. salinarum* | 2.67 | 7.37 | 2.49 | 131 | 640 | 0.10 | 0.14 | 0.69 | 0.90 | 1.64 | 1.72 |
-| *P. gingivalis* | 2.34 | 8.38 | 2.27 | 116 | 566 | 0.08 | 0.08 | 0.52 | 0.73 | 0.79 | 1.62 |
-| *S. acidocaldarius* | 2.23 | 3.60 | 1.27 | 67 | 689 | 0.08 | 0.08 | 0.32 | 0.35 | 0.51 | 0.66 |
-| *P. abyssi* | 1.77 | 1.91 | 0.878 | 62 | 368 | 0.07 | 0.07 | 0.24 | 0.29 | 0.49 | 0.74 |
-| *C. jejuni* | 1.64 | 1.57 | 0.986 | 46 | 415 | 0.09 | 0.08 | 0.27 | 0.39 | 0.29 | 0.42 |
-| *A. camini* | 1.60 | 4.56 | 1.20 | 52 | 310 | 0.06 | 0.06 | 0.39 | 0.37 | 0.36 | 0.84 |
-| *B. aphidicola* | 0.64 | 0.512 | 0.361 | 23 | 144 | 0.03 | 0.04 | 0.08 | 0.12 | 0.10 | 0.12 |
-| *M. genitalium* | 0.58 | 1.20 | 0.566 | 24 | – | 0.03 | 0.03 | 0.08 | 0.10 | 0.12 | 0.22 |
-| total (Mb/s) | 72.9 | 145 (0.502) | 52.1 (1.40) | 2943 (0.0248) | 18543 (0.00390) | 2.73 (26.7) | 3.01 (24.2) | 17.0 (4.29) | 26.8 (2.72) | 27.8 (2.63) | 44.0 (1.66) |
+| Genome | Mb | Prodigal | pyrodigal | Balrog | deeprok | `longest` | `atg` | `coding` | `coding-start` | `-context` | `-mix` | `-length` | `-beta` | `-beta-seed` |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| *P. fluorescens* | 6.06 | 13.7 | 5.31 | 291 | 1586 | 0.13 | 0.13 | 1.33 | 2.15 | 1.73 | 1.97 | 2.02 | 2.85 | 2.62 |
+| *B. fragilis* | 5.37 | 15.8 | 4.65 | 182 | 1527 | 0.12 | 0.12 | 0.72 | 1.43 | 1.31 | 1.46 | 1.90 | 1.50 | 1.76 |
+| *E. coli* K-12 | 4.64 | 6.86 | 2.66 | 180 | 1436 | 0.12 | 0.11 | 0.94 | 1.06 | 1.39 | 2.10 | 2.33 | 1.74 | 1.86 |
+| *M. tuberculosis* H37Rv | 4.41 | 12.3 | 2.96 | 187 | 1141 | 0.10 | 0.11 | 0.96 | 1.78 | 2.05 | 3.04 | 4.86 | 3.51 | 3.58 |
+| *R. denitrificans* | 4.33 | 7.24 | 2.94 | 215 | 1413 | 0.10 | 0.10 | 1.06 | 2.38 | 2.83 | 1.76 | 2.19 | 1.87 | 1.78 |
+| *T. bispora* | 4.19 | 7.01 | 3.82 | 184 | 994 | 0.11 | 0.12 | 1.21 | 1.54 | 1.59 | 2.60 | 2.38 | 2.16 | 2.61 |
+| *B. subtilis* | 4.04 | 5.17 | 2.08 | 120 | 1131 | 0.13 | 0.13 | 0.66 | 1.21 | 0.77 | 2.07 | 1.35 | 1.80 | 1.29 |
+| *C. crescentus* | 4.02 | 5.34 | 2.20 | 168 | 791 | 0.09 | 0.08 | 0.67 | 0.87 | 0.93 | 1.24 | 1.59 | 1.54 | 1.66 |
+| *Synechocystis* PCC 6803 | 3.95 | 6.15 | 2.20 | 213 | 1077 | 0.10 | 0.09 | 0.57 | 0.70 | 1.00 | 1.48 | 1.46 | 1.58 | 1.57 |
+| *G. forsetii* | 3.80 | 8.82 | 3.40 | 99.1 | 861 | 0.08 | 0.08 | 0.36 | 0.57 | 0.73 | 1.13 | 1.20 | 1.58 | 1.30 |
+| *C. glutamicum* | 3.36 | 6.51 | 2.69 | 177 | 837 | 0.10 | 0.12 | 0.75 | 1.06 | 1.41 | 1.92 | 1.77 | 2.64 | 1.86 |
+| *M. paludicola* | 2.96 | 4.91 | 1.66 | 124 | 785 | 0.07 | 0.07 | 0.45 | 0.57 | 0.77 | 1.43 | 1.52 | 1.44 | 1.59 |
+| *S. aureus* | 2.79 | 3.41 | 1.46 | 88.2 | 601 | 0.07 | 0.07 | 0.33 | 0.41 | 0.42 | 0.62 | 0.75 | 0.63 | 0.60 |
+| *N. pharaonis* | 2.75 | 7.17 | 2.40 | 110 | 587 | 0.07 | 0.07 | 0.40 | 0.45 | 0.69 | 1.01 | 0.71 | 0.73 | 1.12 |
+| *F. psychrophilum* | 2.72 | 5.56 | 1.60 | 82.2 | 642 | 0.06 | 0.07 | 0.27 | 0.45 | 0.58 | 0.70 | 0.73 | 0.65 | 0.69 |
+| *H. salinarum* | 2.67 | 7.37 | 2.49 | 131 | 640 | 0.06 | 0.06 | 0.52 | 0.80 | 0.78 | 0.91 | 1.17 | 0.99 | 0.93 |
+| *P. gingivalis* | 2.34 | 8.38 | 2.27 | 116 | 566 | 0.06 | 0.06 | 0.40 | 0.55 | 0.94 | 0.74 | 1.04 | 1.43 | 1.08 |
+| *S. acidocaldarius* | 2.23 | 3.60 | 1.27 | 66.5 | 689 | 0.06 | 0.05 | 0.23 | 0.39 | 0.66 | 0.67 | 0.69 | 0.66 | 0.78 |
+| *P. abyssi* | 1.77 | 1.91 | 0.88 | 61.7 | 368 | 0.06 | 0.05 | 0.18 | 0.24 | 0.32 | 0.62 | 0.65 | 0.66 | 0.74 |
+| *C. jejuni* | 1.64 | 1.57 | 0.99 | 46.1 | 415 | 0.04 | 0.04 | 0.14 | 0.19 | 0.22 | 0.37 | 0.44 | 0.46 | 0.35 |
+| *A. camini* | 1.60 | 4.56 | 1.20 | 52.3 | 310 | 0.05 | 0.06 | 0.26 | 0.37 | 0.34 | 0.66 | 0.54 | 0.51 | 0.82 |
+| *B. aphidicola* | 0.64 | 0.51 | 0.36 | 22.6 | 144 | 0.02 | 0.03 | 0.05 | 0.08 | 0.11 | 0.12 | 0.15 | 0.14 | 0.14 |
+| *M. genitalium* | 0.58 | 1.20 | 0.57 | 24.4 | – | 0.02 | 0.03 | 0.06 | 0.08 | 0.10 | 0.16 | 0.21 | 0.14 | 0.12 |
+| total (Mb/s) | 72.9 | 145 (0.502) | 52.1 (1.40) | 2943 (0.0248) | 18543 (0.00390) | 1.83 (39.9) | 1.85 (39.4) | 12.5 (5.81) | 19.3 (3.77) | 21.7 (3.36) | 28.8 (2.53) | 31.6 (2.30) | 31.2 (2.34) | 30.9 (2.36) |
 
-- `coding-start-context-mix`, the most accurate model, is 1.7–5.8×
-  faster than Prodigal (median 3.9×), and `coding-start-context`
-  2.6–12.5× (median 5×). Against pyrodigal, `coding-start-context` is
-  1.0–4.9× faster (median 2.1×), but `coding-start-context-mix` only
-  0.65–2.9× (median 1.4×): it is slower than pyrodigal on *E. coli*,
-  *M. tuberculosis* and *P. fluorescens*.
+- `coding-start-context-mix-length-beta-seed`, the most accurate model,
+  is 2.6–9.9× faster than Prodigal (median 4.4×) and 0.83–4.7× faster
+  than pyrodigal (median 1.65×). It is slower than pyrodigal only on
+  *M. tuberculosis* (3.6 s vs 3.0 s). The same holds for `-mix`,
+  `-mix-length` and `-mix-length-beta`. `coding-start-context` is
+  2.6–13× faster than Prodigal (median 6.8×) and never slower than
+  pyrodigal (1.0–6.0×, median 2.8×).
+- Phase 4 costs nothing in speed: over all genomes, `-mix-length` takes
+  0.65–1.6× the time of `-mix` (median 1.06×), `-mix-length-beta`
+  0.69–1.5× that of `-mix-length` (median 0.95×), and training the
+  coding chain on the seed 0.71–1.6× (median 0.99×). The mixture costs
+  0.62–2.7× `coding-start-context` (median 1.5×), and the start context
+  0.63–1.7× `coding-start` (median 1.2×).
 - Most of the self-trained models' time is EM, and the number of rounds
-  differs from model to model and genome to genome: 3–16 rounds to a
-  fixed point, and on *P. fluorescens* `coding-start-context-mix` does
-  not reach one (4–10 genes still change every round) and stops at the
-  20-round cap, so it takes 2.5× `coding-start-context`'s time there.
-  Not re-timed since: with balanced alternatives (`adc166e`) it reaches a
-  fixed point there in 8 rounds, and on every genome in 7–16, so its
-  *P. fluorescens* time should fall to about that of the other genomes
-  of its size; single runs (not the timing graph) put it at 2.6 s CPU.
-  Over all genomes, the mixture costs 1.0–2.5× `coding-start-context`
-  (median 1.5×), and the start context costs nothing on average over
-  `coding-start` (0.73–2.0×, median 1.03×), as it often converges in
-  fewer rounds.
-- The baselines are 15–104× faster than Prodigal (median 47×).
+  differs from model to model and genome to genome, so per-genome times
+  do not grow smoothly with genome size or model complexity. Since
+  balanced alternatives (`adc166e`), `-mix` reaches a fixed point on
+  *P. fluorescens* (now 1.97 s, vs 7.13 s at `42050e7`'s timing).
+- The baselines are 19–138× faster than Prodigal (median 64–68×), about
+  40 Mb/s.
 - pyrodigal is 1.4–4.2× faster than bioconda's Prodigal 2.6.3 (median
   2.6×), with identical output.
 - Balrog takes 11–44× Prodigal's time (median 23×; 23 s–5 min per
   genome). deeprok takes 67–281× (median 145×; 2.4–26 min per genome,
   5.2 h for the 22 genomes).
 - Peak RSS (GNU time, without the benchmark's own memory): startle
-  5.8–55 MiB (the baselines at most 32 MiB), Prodigal 16–168 MiB,
+  5.7–55 MiB (the baselines at most 32 MiB), Prodigal 16–168 MiB,
   pyrodigal 81–247 MiB, Balrog 1.9 GiB on every genome, deeprok
   1.2–2.6 GiB.
 
