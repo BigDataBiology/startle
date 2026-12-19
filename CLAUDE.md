@@ -147,6 +147,16 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   `predict` and `predict_at_stops` return a `Prediction`: the genes plus one
   `Round` of statistics per EM round (start weights, genes and how many are
   new, start codons, upstream starts skipped), which `-v` prints.
+- `src/adjacency.rs`: β, the Phase 4 interactions between consecutive
+  genes, and the chain decoder that uses them (`adjacency::decode`; not yet
+  used by any `--model`). β depends on the `Arrangement` (tandem,
+  convergent → ←, divergent ← →; unchanged by reverse-complementing) and on
+  the distance (bases between the genes, negative if they overlap), one
+  weight per distance in −60..300 bp and one for all larger distances, so it
+  is never a per-base cost of intergenic sequence. The decoder is exact (a
+  first-order chain over the shrunk-interval order of `predict::decode`;
+  far predecessors through a running maximum per strand) and with β = 0
+  gives `predict::decode`'s total.
 - Tests: unit tests per module, including invariants checked on random
   sequences in `orfs.rs`; CLI tests in `tests/cli.rs` run the built binary.
   A synthetic test genome must use all sense codons: one built from a few

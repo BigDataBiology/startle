@@ -403,6 +403,19 @@ Ideas not tried yet:
   - If (a) ≈ (b), stop investing in β and go to α features (Phase 5).
   - If (b) > (a), keep β and consider second-order terms.
 
+Status (2026-12-19): the decoder is in (`src/adjacency.rs`): exact, tested
+against brute force, β tabulated by arrangement and distance up to 300 bp,
+constant beyond. No model uses it yet. What β would see (consecutive CDSs,
+reference annotation against `coding-start-context-mix-length` calls, on
+*E. coli*, Mtb, *B. fragilis*, *H. salinarum*, *T. bispora*): startle's
+spacing already matches the reference's closely, with two exceptions.
+Head-to-head (divergent) overlaps are almost absent from the references
+(0–1.4% of divergent pairs) but not from startle's calls (Mtb 6.6% at 9–60
+bp; Prodigal 0%). Tail-to-tail overlaps over 60 bp (Mtb reference 2.6%) are
+impossible under the hard 60 bp limit; Prodigal allows 200 bp. Tandem
+overlaps of 4 bp (`ATGA`) are 6–19% of tandem pairs and of 1 bp (`TAATG`)
+2–5%, in every call set alike.
+
 ### Phase 5: broaden
 
 - Bring in the full verified-start set, the rest of the diversity panel and
