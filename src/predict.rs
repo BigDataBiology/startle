@@ -17,8 +17,8 @@
 //! its score (no interactions).
 //!
 //! Training is self-training (hard EM): the coding model is first trained on
-//! the long genes of the `longest` baseline, then retrained on its own
-//! predictions until the gene set stops changing or after a given number of
+//! the long genes of the `longest` baseline (the seed), then retrained on its own
+//! predictions (with [`Features::seed_coding`], on them and the seed) until the gene set stops changing or after a given number of
 //! rounds ([`DEFAULT_MAX_ROUNDS`] by default in the CLI). The start-codon
 //! prior, the start context and the length prior are flat in the first round (the seed's starts are a rule's, not real ones, and its genes are only the long ones) and learned from the
 //! predictions after that, the start prior and context only from the genes whose start was a clear
@@ -86,6 +86,14 @@ pub struct Features {
     /// Learned interactions between consecutive genes (β:
     /// [`crate::adjacency`]), in full mode.
     pub adjacency: bool,
+    /// In full mode, train the coding chain in every round on the seed's
+    /// genes (the long ORFs of the `longest` baseline) as well as on the
+    /// previous round's call. Self-training on the call alone narrows the
+    /// chain to the typical genes: atypical ones (often horizontally
+    /// transferred, of another composition) score lower each round, drop
+    /// out of the call and so out of the training set. The seed keeps them
+    /// in it.
+    pub seed_coding: bool,
 }
 
 /// The trained parameters.
@@ -306,6 +314,14 @@ pub fn decode(mut cands: Vec<Scored>) -> Vec<Scored> {
     genes
 }
 
+/// A gene's span in its strand's coordinates, on a contig of length `n`.
+fn strand_span(g: &Gene, n: usize) -> (usize, usize) {
+    match g.strand {
+        Strand::Forward => (g.left, g.right),
+        Strand::Reverse => (n - g.right, n - g.left),
+    }
+}
+
 /// Background hexamer counts of all contigs, both strands.
 fn background(prepared: &[Prepared]) -> HexamerCounts {
     let mut counts = HexamerCounts::new();
@@ -335,7 +351,8 @@ fn confident(o: &Orf, seq: &[u8], model: &Model, chosen: usize, min_len: usize) 
 }
 
 /// Train on `genes` (per contig): counts their bodies as coding, on top of
-/// `bg`, and, if `learn` (otherwise these are flat), for the `features` on:
+/// `bg` (with those of `extra`, per contig too, if any; so a gene in both
+/// counts twice), and, if `learn` (otherwise these are flat), for the `features` on:
 /// their start codons for the start prior, their start contexts (with an
 /// upstream mixture if `context_mix`), their lengths and the arrangements and
 /// distances of consecutive genes. Partial genes are skipped (but not for the
@@ -346,6 +363,7 @@ fn train(
     bg: &HexamerCounts,
     prepared: &[Prepared],
     genes: &[Vec<Scored>],
+    extra: &[Vec<Scored>],
     features: Features,
     learn: bool,
     prev: Option<&Model>,
@@ -371,10 +389,7 @@ fn train(
             HashMap::new()
         };
         for g in gs.iter().map(|s| &s.gene).filter(|g| !g.partial_5p && !g.partial_3p) {
-            let (a, b) = match g.strand {
-                Strand::Forward => (g.left, g.right),
-                Strand::Reverse => (n - g.right, n - g.left),
-            };
+            let (a, b) = strand_span(g, n);
             counts.add_coding(p.strand_seq(g.strand), a, b - 3);
             lengths.add((b - 3 - a) / 3);
             if let Some(o) = by_end.get(&(g.strand, b)) {
@@ -392,6 +407,12 @@ fn train(
                     }
                 }
             }
+        }
+    }
+    for (p, gs) in prepared.iter().zip(extra) {
+        for g in gs.iter().map(|s| &s.gene).filter(|g| !g.partial_5p && !g.partial_3p) {
+            let (a, b) = strand_span(g, p.seq.len());
+            counts.add_coding(p.strand_seq(g.strand), a, b - 3);
         }
     }
     let start = if learn_starts { starts.prior_centred_on(&all_starts) } else { StartPrior::flat() };
@@ -419,18 +440,20 @@ fn predict_contig(p: &Prepared, model: &Model) -> Vec<Scored> {
 /// Run hard EM from the seed gene sets: train, predict with `predict`, repeat
 /// until the prediction stops changing or after `max_rounds` rounds. The
 /// start prior, start context and length prior (if in `features`) are
-/// learned from the second round on.
+/// learned from the second round on. With [`Features::seed_coding`], every
+/// round's coding chain is trained on the seed too.
 fn self_train<F>(prepared: &[Prepared], seed: Vec<Vec<Scored>>, features: Features, max_rounds: usize, predict: F) -> Prediction
 where
     F: Fn(&Prepared, &Model) -> Vec<Scored>,
 {
     assert!(max_rounds >= 1, "at least one training round is needed");
     let bg = background(prepared);
+    let extra = if features.seed_coding { seed.clone() } else { Vec::new() };
     let mut genes = seed;
     let mut rounds = Vec::new();
     let mut prev: Option<Model> = None;
     for round in 0..max_rounds {
-        let model = train(&bg, prepared, &genes, features, round > 0, prev.as_ref());
+        let model = train(&bg, prepared, &genes, &extra, features, round > 0, prev.as_ref());
         let next: Vec<Vec<Scored>> = prepared.iter().map(|p| predict(p, &model)).collect();
         let stats = round_stats(prepared, &next, &genes, &model);
         let same = stats.new == 0 && stats.genes == genes.iter().map(Vec::len).sum::<usize>();
@@ -499,6 +522,8 @@ pub fn predict_at_stops(
             genes.into_iter().map(|gene| Scored { gene, score: 0.0 }).collect()
         })
         .collect();
+    // The seed is the given stops' genes: no call to narrow.
+    let features = Features { seed_coding: false, ..features };
     let genes = self_train(&prepared, seed, features, max_rounds, |p, model| {
         let n = p.seq.len();
         let mut genes: Vec<Scored> = p
@@ -691,7 +716,7 @@ mod tests {
         let code = GeneticCode::new(11).unwrap();
         let mut state = 7;
         let (seq, _) = synthetic_genome(&mut state);
-        let features = Features { start_prior: true, context: true, context_mix: true, length: true, adjacency: true };
+        let features = Features { start_prior: true, context: true, context_mix: true, length: true, adjacency: true, seed_coding: true };
         // One round: the coding model only, start weights still flat.
         let one = predict(&[&seq], &code, features, 1);
         assert_eq!(one.rounds.len(), 1);
@@ -719,6 +744,34 @@ mod tests {
         let three = predict(&[&seq], &code, features, 3);
         assert!(three.rounds.len() <= 3);
         assert_eq!(three.rounds[..], many.rounds[..three.rounds.len()]);
+    }
+
+    #[test]
+    fn extra_genes_count_as_coding_too() {
+        // The coding chain trained on `genes` plus `extra` is the one trained
+        // on both lists joined, duplicates counted twice; the rest of the
+        // model comes from `genes` alone.
+        let code = GeneticCode::new(11).unwrap();
+        let mut state = 11;
+        let (seq, _) = synthetic_genome(&mut state);
+        let prepared = prepare(&[&seq], &code, MIN_GENE_LEN);
+        let bg = background(&prepared);
+        let call = predict(&[&seq], &code, Features::default(), 3).genes;
+        let seed: Vec<Vec<Scored>> = vec![
+            baseline::predict(&seq, &code, StartRule::Longest)
+                .into_iter()
+                .filter(|g| g.len() >= MIN_SEED_LEN)
+                .map(|gene| Scored { gene, score: 0.0 })
+                .collect(),
+        ];
+        let joined: Vec<Vec<Scored>> = vec![call[0].iter().chain(&seed[0]).cloned().collect()];
+        let features = Features::default();
+        let with = train(&bg, &prepared, &call, &seed, features, true, None);
+        let both = train(&bg, &prepared, &joined, &[], features, true, None);
+        let alone = train(&bg, &prepared, &call, &[], features, true, None);
+        let scores = |m: &Model| m.coding.suffix_scores(&seq, 0, seq.len() / 3 * 3);
+        assert_eq!(scores(&with), scores(&both));
+        assert_ne!(scores(&with), scores(&alone));
     }
 
     #[test]

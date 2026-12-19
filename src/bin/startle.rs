@@ -36,6 +36,10 @@ enum Model {
     /// between consecutive genes (β: overlap, spacing and strand, by
     /// distance and arrangement).
     CodingStartContextMixLengthBeta,
+    /// As `coding-start-context-mix-length-beta`, but the coding chain is
+    /// trained in every round on the seed's long ORFs as well as on the
+    /// call, so that atypical genes are not trained away.
+    CodingStartContextMixLengthBetaSeed,
 }
 
 /// The `-g` argument.
@@ -185,10 +189,12 @@ fn call_genes(args: &Args, code: &GeneticCode, seqs: &[&[u8]], given: Option<&[V
         | Model::CodingStartContext
         | Model::CodingStartContextMix
         | Model::CodingStartContextMixLength
-        | Model::CodingStartContextMixLengthBeta => {
+        | Model::CodingStartContextMixLengthBeta
+        | Model::CodingStartContextMixLengthBetaSeed => {
             use Model::*;
             let m = args.model;
-            let beta = matches!(m, CodingStartContextMixLengthBeta);
+            let seed = matches!(m, CodingStartContextMixLengthBetaSeed);
+            let beta = seed || matches!(m, CodingStartContextMixLengthBeta);
             let length = beta || matches!(m, CodingStartContextMixLength);
             let mix = length || matches!(m, CodingStartContextMix);
             let features = predict::Features {
@@ -197,6 +203,7 @@ fn call_genes(args: &Args, code: &GeneticCode, seqs: &[&[u8]], given: Option<&[V
                 context_mix: mix,
                 length,
                 adjacency: beta,
+                seed_coding: seed,
             };
             let max_rounds = args.max_rounds as usize;
             let (prediction, missing) = match given {

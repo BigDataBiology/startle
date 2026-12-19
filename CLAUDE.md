@@ -15,7 +15,9 @@ upstream part a mixture of two learned classes (`--model
 coding-start-context-mix`), and that with a learned gene-length prior
 (`--model coding-start-context-mix-length`), and the first Phase 4 model:
 that with learned interactions between consecutive genes (β; `--model
-coding-start-context-mix-length-beta`).
+coding-start-context-mix-length-beta`), and that with the coding chain
+also trained on the seed in every round (`--model
+coding-start-context-mix-length-beta-seed`, the best so far).
 
 `docs/roadmap.md` has the phased plan (the current phase is Phase 3: the α-only
 model, one feature at a time), the results so far, what was tried and the ideas
@@ -150,6 +152,11 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   `adjacency::decode` and β is learned like the length prior (flat in the
   first round, then from all consecutive pairs of the previous round's
   call); oracle mode ignores it.
+  With `Features::seed_coding` (`-seed`), full mode trains the coding
+  chain in every round on the seed's genes as well as on the call (a gene
+  in both counts twice): on the call alone, self-training narrows the
+  chain to the typical genes and loses the atypical (often AT-richer,
+  horizontally transferred) ones round after round.
   `predict` and `predict_at_stops` return a `Prediction`: the genes plus one
   `Round` of statistics per EM round (start weights, genes and how many are
   new, start codons, upstream starts skipped, β), which `-v` prints.

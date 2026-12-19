@@ -405,7 +405,9 @@ Ideas not tried yet:
 
 Status (2026-12-19): **first model in** (`--model
 coding-start-context-mix-length-beta`; benchmarked at `3bccbd0`, same
-numbers as quickscore below; exit experiment at the end of this section). The decoder (`src/adjacency.rs`) is the exact first-order
+numbers as quickscore below; exit experiment further down), then
+`-beta-seed`, the coding chain also trained on the seed (end of this
+section; quickscore only). The decoder (`src/adjacency.rs`) is the exact first-order
 chain, tested against brute force. β is one table per arrangement (tandem,
 convergent → ←, divergent ← →) over the distance between the genes
 (negative for overlaps), so it holds the overlap, spacing and strand terms
@@ -566,11 +568,86 @@ GC3 43 vs 58%; *P. fluorescens* 52 vs 62%; *H. salinarum* 54 vs 68%;
 *P. gingivalis* 38 vs 50%; *B. fragilis* 38 vs 44%; *C. glutamicum* 49 vs
 55%; *C. crescentus* 63 vs 68%), the signature of horizontally transferred
 genes, which the one coding chain, trained on the typical genes, scores as
-background. This is the case for the two-class coding model of Phase 3's
-ideas.
+background.
 
-Next for Phase 4: second-order terms only once the α misses are better
-understood; the overlap limit per arrangement is low priority.
+At the reference start (Prodigal's, on *E. coli*, *P. fluorescens*,
+*H. salinarum* and *P. gingivalis*), the 583 reference genes that Prodigal
+calls and startle misses score −12.2 nats of coding (median; −0.067 per
+codon, 93% negative), against a start context of only −0.4: it is the
+coding chain that rejects them. Prodigal's coding score is positive for
+82% of them (+0.045 per codon, against +0.36 for the genes both call).
+**Self-training narrows the chain**: of the *P. fluorescens* genes missed
+in the end, the call holds 212 of 252 after round 1 (chain trained on the
+seed, the `longest` baseline's ORFs ≥ 300 bp), 129 after round 2, 57 after
+round 3 and 8 after round 5 (*E. coli*: 81, 74, 49, 10 of 134). Each round
+the chain is trained on fewer atypical genes, scores them lower, and the
+call drops more of them.
+
+Tried (quickscore, 23 genomes, pooled, full mode; errors = missed + false
+positives; starts verified / silver):
+
+| Coding chain trained on | missed | FP | errors | starts |
+|---|---|---|---|---|
+| the call (`-beta`) | 2,467 | 2,393 | 4,860 | 94.85 / 95.31 |
+| a two-class mixture (typical, atypical) on the call | *E. coli*: 6,384 genes called (4,118) | | | |
+| the seed only (frozen after round 1) | 1,808 | 3,444 | 5,252 | 95.14 / 95.12 |
+| the call and the seed genes whose stop it lacks | 1,851 | 2,892 | 4,743 | 95.09 / 95.56 |
+| **the call and the seed** (`-seed`) | **1,894** | **2,734** | **4,628** | **95.13 / 95.55** |
+| the call and the seed, without β (`-mix-length` + seed) | 1,791 | 3,589 | 5,380 | 94.66 / 95.22 |
+
+The two-class coding mixture (a gene-level mixture of two chains, ln Σ π_k
+P_k / P_bg, fitted by hard EM from the lowest-scoring 20% of the genes) is
+not viable as a free model: the second class takes up non-coding and
+shadow ORFs (42% of the genes on *E. coli*), the call then grows each
+round, and fitting it from the second round on or fixing its share at 5%
+still calls 5,798 or 4,908 genes on *E. coli*. The seed works instead: its
+long ORFs hold the atypical genes from the start, and adding it to every
+round's training set keeps them there. Genes in both sets count twice,
+which does better than counting each once (4,628 against 4,743 errors).
+The seed alone adds about as many false positives as it saves misses
+(5,380 against 5,353 errors without β); with β, which removes most of
+those, it is the best model so far: `--model
+coding-start-context-mix-length-beta-seed`. Oracle mode is unchanged
+(there the training set is the given stops already). Against `-beta`, per
+genome (as above):
+
+| Genome | sens. | prec. | FP | missed | starts |
+|---|---|---|---|---|---|
+| *E. coli* K-12 | 95.1 → 95.9 | 95.6 → 95.3 | 182 → 196 | 202 → 169 | 96.7 → 97.0 |
+| *M. tuberculosis* | 96.2 → 96.8 | 90.9 → 89.6 | 374 → 439 | 148 → 126 | 90.5 → 91.1 |
+| *R. denitrificans* | 96.3 → 97.1 | 97.8 → 97.6 | 86 → 95 | 149 → 116 | 96.6 → 97.5 |
+| *H. salinarum* | 92.6 → 96.8 | 96.0 → 93.9 | 105 → 174 | 203 → 89 | 96.4 → 96.2 |
+| *N. pharaonis* | 98.2 → 98.9 | 98.3 → 98.0 | 48 → 57 | 50 → 31 | 98.4 → 98.1 |
+| *Synechocystis* | 97.2 → 97.3 | 94.3 → 94.6 | 212 → 201 | 102 → 98 | 93.8 → 94.0 |
+| *B. subtilis* | 97.8 → 97.8 | 98.9 → 98.9 | 44 → 43 | 89 → 87 | – |
+| *C. crescentus* | 92.9 → 93.8 | 95.0 → 94.4 | 182 → 207 | 267 → 230 | – |
+| *M. genitalium* | 98.9 → 99.2 | 88.9 → 89.2 | 59 → 57 | 5 → 4 | – |
+| *P. fluorescens* | 93.9 → 96.8 | 95.8 → 94.9 | 214 → 272 | 317 → 168 | – |
+| *S. aureus* | 98.5 → 98.5 | 96.7 → 96.7 | 83 → 84 | 37 → 37 | – |
+| *C. jejuni* | 97.1 → 97.1 | 94.2 → 94.5 | 96 → 91 | 46 → 46 | – |
+| *B. fragilis* | 96.6 → 96.8 | 98.1 → 98.1 | 77 → 78 | 145 → 136 | 97.2 → 97.2 |
+| *P. gingivalis* | 88.4 → 90.2 | 96.1 → 95.8 | 69 → 77 | 223 → 188 | 95.9 → 96.3 |
+| *G. forsetii* | 98.9 → 99.0 | 98.1 → 98.1 | 65 → 67 | 36 → 34 | 96.9 → 96.9 |
+| *F. psychrophilum* | 98.8 → 98.8 | 98.1 → 98.1 | 44 → 44 | 28 → 28 | 98.2 → 98.2 |
+| *C. glutamicum* | 95.9 → 96.8 | 98.1 → 98.0 | 55 → 59 | 123 → 97 | 94.6 → 95.1 |
+| *T. bispora* | 97.5 → 99.0 | 99.1 → 97.2 | 30 → 101 | 89 → 36 | 90.0 → 91.7 |
+| *B. aphidicola* | 99.6 → 99.6 | 92.9 → 93.8 | 43 → 37 | 2 → 2 | 95.6 → 95.6 |
+| *S. acidocaldarius* | 99.1 → 99.1 | 92.0 → 92.7 | 198 → 179 | 21 → 21 | 95.9 → 96.1 |
+| *A. camini* | 98.4 → 98.6 | 98.6 → 98.5 | 23 → 24 | 26 → 22 | 94.3 → 94.8 |
+| *P. abyssi* | 98.1 → 98.1 | 98.7 → 98.7 | 25 → 25 | 37 → 37 | 95.5 → 95.4 |
+| *M. paludicola* | 96.0 → 97.0 | 97.4 → 95.9 | 79 → 127 | 122 → 92 | 92.4 → 91.8 |
+
+Pooled, against Prodigal (benchmark at `3bccbd0` for Prodigal): misses
+1,894 vs 1,378, false positives 2,734 vs 2,812, 3′ sensitivity 97.16 vs
+97.93%, precision 95.95 vs 95.87%, starts 95.13 vs 94.87% verified and
+95.55 vs 93.73% silver. The genomes that gain most recall (*H. salinarum*,
+*T. bispora*, *M. paludicola*) also lose some precision: the seed's long
+ORFs include some shadow and non-coding ones.
+
+Next for Phase 4: the false positives `-seed` adds on *H. salinarum*,
+*T. bispora* and *M. paludicola* (a cleaner seed, e.g. without ORFs that
+are another seed ORF's shadow?); second-order terms later; the overlap
+limit per arrangement is low priority.
 
 ### Phase 5: broaden
 
