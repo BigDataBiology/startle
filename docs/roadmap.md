@@ -529,7 +529,22 @@ genes (a) calls and (b) does not, only 2 would overlap a gene of (b)'s call
 by more than 60 bp and 9 by less; 83 have no gene of (b)'s call within 300
 bp on either side, and 75 one nearer. A gene alone in a gap replaces one
 far pair by two, so it pays one more far weight (−0.6 to −2.0): β has made
-isolated weak genes harder to call.
+isolated weak genes harder to call. Tried (quickscore, pooled, full mode):
+other offsets for β, which per gene act as a score threshold. Errors
+(missed + false positives) and starts (verified / silver):
+
+| β offset | missed | FP | sum | starts |
+|---|---|---|---|---|
+| none (α only) | 2,313 | 3,040 | 5,353 | 94.63 / 95.02 |
+| mean over pairs (`-beta`) | 2,467 | 2,393 | 4,860 | 94.85 / 95.31 |
+| far weights set to 0, rest as `-beta` | 2,493 | 2,408 | 4,901 | 94.85 / 95.17 |
+| no centring | 2,370 | 2,627 | 4,997 | 94.88 / 95.31 |
+| centred on the far pairs (far mean 0) | 2,341 | 2,744 | 5,085 | 94.78 / 95.32 |
+
+The offset only moves along the sensitivity–precision curve (about 2.4
+false positives per missed gene recovered); the mean over the pairs gives
+the fewest errors, so it stays. Zeroing the far weights does not recover
+the isolated genes (self-training moves the rest).
 
 Next for Phase 4: second-order terms only once the α misses are better
 understood; the overlap limit per arrangement is low priority.
