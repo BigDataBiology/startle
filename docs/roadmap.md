@@ -367,7 +367,9 @@ positives at the same true positives (quickscore), but none on Mtb or
 Ideas not tried yet:
 
 - a two-class coding model (typical and atypical genes), like the upstream
-  classes, for the atypical genes missed;
+  classes, for the atypical genes missed (*tested as an oracle in December
+  2026: composition does not set those genes apart; see Phase 4, "The
+  misses with nothing over them"*);
 - an explicit shadow (antisense) hypothesis against the opposite-strand
   false positives;
 - a score threshold above 0, chosen on principle rather than tuned:
@@ -769,6 +771,48 @@ not from a start, context or length term. Counting shared bases once
 the weaker frame's negative evidence on those bases; but that evidence is as
 negative for the real covered genes (median −3 to −5 nats) as for the false
 ones, so counting it would not separate them either.
+
+**The misses with nothing over them (December 2026, `-overlap`, 23
+genomes).** 1,466 reference genes with no called gene over them by > 60 bp
+(the evaluator, which classifies a little differently, counts 1,542).
+Scored by the final model (a debug build wrote out every candidate start of
+the reference genes' ORFs in every round, scores ≤ 0 included):
+
+- They are not just below the threshold. The best start's score: median
+  −4.1 nats (10th–90th percentile −12.4 to −0.55); 63 score > 0 (lost to β
+  in decoding), 347 in (−2, 0]. Lowering the threshold would not pay: the
+  call's own genes scoring 0–2 are 611 false and 335 real.
+- The coding score carries it: median −1.4 against +15.8 for the called
+  real genes under 400 bp; the context adds −2.5 (+0.4 for those), start
+  and length about 0. They are short (median 260 bp; called genes 834).
+- Self-training drops most of them early: 799 were called in the first
+  round (seed coding chain, flat priors), 615 last called in rounds 2–4,
+  571 never.
+- Prodigal or deeprok finds 857 of them (Prodigal 690, deeprok 731); 609
+  neither (median 186 bp; 45% annotated as hypothetical, against 11% of the
+  called genes). Prodigal's own scores show how it finds them: of those
+  under 400 bp, coding score median 0.9 (its real genes 26.1, its false
+  positives 2.8), carried by the start score (5.8; real 8.1, false 5.0).
+  They look to Prodigal like its false positives, and its uncentred start
+  score lets in both. Named products: transposases, integrases, HNH
+  endonucleases, restriction-modification and toxin–antitoxin genes,
+  O-antigen glycosyltransferases: horizontally transferred genes.
+- **A second coding class would not find them**, even an oracle one.
+  Trained on the misses themselves (per genome, 2-fold cross-validated),
+  as a codon chain or as plain codon usage, and mixed with the typical
+  chain, it raises the genes < 600 bp with coding score > 0 from 176 to
+  365–527 of the 615 that Prodigal or deeprok finds, but the intergenic
+  ORFs (no reference gene over them) with coding score > 0 from about
+  3,900 to 13,000–20,000 of 43,000. Short, AT-rich and atypical, these
+  genes look like the intergenic DNA around them: their composition does
+  not set them apart. (An earlier try, a free gene-level second class in
+  self-training, likewise filled up with non-coding and shadow ORFs.)
+
+So, of the gap to Prodigal in misses, most is genes whose composition
+gives no evidence, which Prodigal calls through a lenient start score at
+the cost of as many false positives. Evidence beyond composition would be
+needed: conservation (outside startle's scope), or operon structure, which
+β already scores for consecutive genes.
 
 ### Phase 5: broaden
 
