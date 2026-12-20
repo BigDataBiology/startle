@@ -685,8 +685,8 @@ limit per arrangement is low priority.
 - High-GC and non-SD genomes: this is where design-notes expects the remaining
   errors, so improve α here (better RBS models, leaderless state, upstream
   features).
-- Metagenomic fragments: decide between Prodigal-style pre-trained model bins
-  and training on pooled contigs.
+- Metagenomic mode: self-training on long contigs, and a bank of clustered
+  pre-trained models for short ones (below, "Metagenomic mode").
 
 ### Phase 6: advanced
 
@@ -813,6 +813,76 @@ Output requirements this adds:
   `prodigal` wrapper placed first on `PATH` lets us run tools unmodified, which
   also measures how the tool really behaves when used normally.
 
+## Metagenomic mode
+
+*Phase 5; plan written 2026-12-20, not started. The benchmark that decides
+it is in startle-benchmarks (`PLAN.md`, "Metagenomic mode: fragment
+benchmark").*
+
+Short contigs carry too little sequence to self-train on. Inputs that are one
+genome, MAGs included, stay in the normal mode: a MAG is a genome.
+
+**What Prodigal does** (`-p meta`, v2.6.3, read from its code; the method is
+in Hyatt et al. 2012, *Bioinformatics*, not in the 2010 paper):
+
+- 50 complete training files, each from one RefSeq genome (archaea and
+  bacteria, GC 29–70%, three *Mycoplasma* with table 4), compiled into the
+  binary.
+- Each FASTA record is handled alone: contigs are never pooled.
+- Models outside a GC window around the contig's GC are skipped
+  (`[0.885·gc − 0.010, 0.866·gc + 0.113]`: 43–55% at GC 50%).
+- Each remaining model runs the full decoder, and the one whose best path
+  scores highest wins. The translation table comes with the model, so it is
+  chosen implicitly.
+- Contigs under 3 kb get extra rules: internal genes with a coding score
+  under 5 or shorter than 120 bp lose up to 7.5, scaled by
+  (3000 − length)/2700, and edge genes get their own start handling.
+- Earlier versions had 30, then 39 models, chosen by clustering, and a
+  sampling phase that kept the 6 best; v2.6 replaced the sampling by the GC
+  window.
+- Many users self-train Prodigal on long contigs (often > 100 kb) and use
+  `-p meta` only on the rest; CheckM2 uses `-p meta` on genomes under 100 kb.
+
+**Plan:**
+
+1. **Long contigs are self-trained by default.** A contig at or above a
+   length threshold is trained on itself, as in single mode; only shorter
+   contigs use the model bank. The threshold comes from the benchmark
+   (~100 kb is the common manual choice). In between, adapting the chosen
+   bank model to the contig, with its counts as a Dirichlet prior, is worth
+   testing.
+2. **Model export and import.** Export the training counts (`HexamerCounts`,
+   `ContextCounts`, `StartCounts`, `LengthCounts`, `AdjacencyCounts`) and the
+   background chain, not only the parameters. Counts add up, so a cluster's
+   model can be retrained from its members' pooled counts and used as a
+   prior; log ratios do not average.
+3. **The bank comes from self-trained models of high-quality genomes,
+   sampled over clades** (one or a few per GTDB genus, archaea included),
+   not over MAGs, which would over-represent a few common lineages.
+4. **Cluster within each translation table**, so that a table-4 model never
+   wins on a table-11 contig (as CheckM2's density rule does on some MAGs).
+   Candidate distances: smoothed KL or Jensen–Shannon divergence between
+   coding chains (blind to the start, context and length models), or a
+   cross-application matrix (model *i* run on genome *j*, scored against
+   *j*'s self-trained calls), which measures what the benchmark scores. Pick
+   *k* representatives by k-medoids or greedy facility location, then
+   retrain each from its cluster's pooled counts. A k-means centroid of log
+   ratios is not a model.
+5. **Choose the model by likelihood, not by raw score.** Each coding model is
+   a ratio against its own genome's background, so best-path scores cannot be
+   compared across models: Prodigal's rule favours sharper models and models
+   that call more genes. Use `log P_bg,k(seq)` plus the parse score or,
+   better, the forward sum over parses, `P(seq | k)`, which also gives a
+   posterior over models per contig (to average when two are close). A cheap
+   pre-filter (GC, or the background chain's likelihood) keeps full decoding
+   to a few models.
+6. **Short-fragment rules**, as in Prodigal, measured apart from the choice of
+   model (the benchmark's oracle-model condition).
+7. ***k*** is chosen on held-out fragment accuracy against running time.
+
+Stretch goal: an option to restrict the bank to a few habitats (gut, soil,
+marine…), kept only if the benchmark shows it helps.
+
 ## Complexity to handle, and when
 
 | Issue | Phase | Notes |
@@ -830,7 +900,7 @@ Output requirements this adds:
 | Non-canonical start codons | 5 | |
 | Leaderless / non-SD initiation | 3, 5 | "no RBS" state in α |
 | rRNA/tRNA regions producing false ORFs | 5 | measure first; masking is optional |
-| Metagenomic mode (no per-genome training) | 5 | |
+| Metagenomic mode (no per-genome training) | 5 | long contigs self-trained, a clustered model bank for short ones ("Metagenomic mode") |
 | Posteriors / confidence output | 6 | |
 | Protein FASTA with Prodigal-compatible headers | `--fast` | needed by CheckM2/GUNC/RGI/eggNOG-mapper |
 | Prodigal-compatible CLI (drop-in on `PATH`) | `--fast` | lets tools run unmodified; with subcommands, select it when invoked as `prodigal` (busybox-style) |
