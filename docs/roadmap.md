@@ -386,7 +386,22 @@ Ideas not tried yet:
   now mostly too short (`-mix`, verified: 74 too long, 138 too short;
   silver: 318 and 608);
 - per-gene scores in GFF column 6. The minimum length (90 bp) and the
-  score threshold (> 0) are untuned.
+  score threshold (> 0) are untuned;
+- amino-acid entropy as a coding feature: the entropy density profile of
+  an ORF's translation (each amino acid's share of the Shannon entropy of
+  the composition, 20 values), as in GOODORFS (McNair et al. 2021,
+  *Microorganisms* 9:129, <https://www.mdpi.com/2076-2607/9/1/129>), which
+  separates coding from non-coding ORFs in phages without training
+  (k-means on that profile plus the stop-codon frequencies and length). For
+  startle, a feature of the gene, beside the codon model; it might help on
+  the atypical genes and the short false positives;
+- pretrained embeddings as features of a learned model: a DNA language
+  model on the sequence upstream of a candidate start and a protein
+  language model on its first X amino acids (X to be chosen), scored as
+  the start (and perhaps the gene). It runs against startle's
+  no-training, no-dependency design, so first as an oracle-style
+  experiment to see how much there is to gain, and only then a question of
+  how to ship it (a small distilled model, an optional mode).
 
 ### Phase 4: first-order chain with soft β (the key experiment)
 
