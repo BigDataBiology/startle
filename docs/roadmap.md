@@ -394,7 +394,9 @@ Ideas not tried yet:
   separates coding from non-coding ORFs in phages without training
   (k-means on that profile plus the stop-codon frequencies and length). For
   startle, a feature of the gene, beside the codon model; it might help on
-  the atypical genes and the short false positives;
+  the atypical genes and the short false positives (startle's fast mode as
+  input to GOODORFS itself is a separate idea, in startle-benchmarks'
+  `PLAN.md`, "Gene callers compared");
 - pretrained embeddings as features of a learned model: a DNA language
   model on the sequence upstream of a candidate start and a protein
   language model on its first X amino acids (X to be chosen), scored as
