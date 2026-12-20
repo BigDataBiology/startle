@@ -830,12 +830,43 @@ the reference genes' ORFs in every round, scores ≤ 0 included):
 So the gap to Prodigal in misses is genes whose composition gives little
 evidence, and Prodigal does not pay for them in false positives: it misses
 463 fewer genes than `-overlap` with 91 more false positives (2,812 against
-2,721), so at the margin it ranks better. The evidence it uses there is
-the RBS: its motif score finds a real-gene-like RBS on these genes, while
-startle's start context, a per-position base model, scores them below the
-typical gene. Next: what in the context window penalizes them (AT-rich
-flanks swamping the motif? the downstream part?), and a context or RBS
-model that keeps the motif's evidence on atypical genes.
+2,721), so at the margin it ranks better. Not through the RBS: on the genes
+only Prodigal finds (at its starts) against its own false positives, its
+RBS score barely differs (median 2.5 against 2.2), and startle's context
+term separates them as well (−1.5 against −3.2); the upstream GC of the
+missed genes is that of the called ones (0.43). Through its coding score:
+6.8 on those genes against −0.4 on its false positives, where startle's is
+−3.1 against −0.5. Prodigal's includes a length factor, and a floor of half
+of it for long ORFs (design notes, "Prodigal's length and short-gene
+terms"): an ORF that runs long without a stop counts as coding whatever its
+composition. startle's coding score has that stop-free evidence too (its
+coding chain emits no stops, the background chain does), but composition
+can swamp it.
+
+**A stop-free coding class (being tried, December 2026).** A second coding
+model with the background's composition that emits no stops: its log ratio
+against the background is the stop-free evidence alone, `−ln(1 − P(stop |
+previous codon))` per codon under the background chain (about +0.05 nats
+per codon at 50% GC). A gene's coding score is the mixture
+`ln(π·e^typical + (1 − π)·e^stop-free)`: a typical gene keeps its score, an
+atypical one falls back to its stop-free evidence. Unlike the oracle
+second class above, it has no composition of its own to learn. First test
+(hack, π fixed by hand, quickscore, 23 genomes, pooled):
+
+| π | missed | false pos. | starts verified / silver |
+|---|---|---|---|
+| none (`-overlap`) | 1,841 | 2,721 | 95.04 / 95.57 |
+| 0.9999 | 1,623 | 2,747 | 95.20 / 95.65 |
+| 0.999 | 1,556 | 2,800 | 95.12 / 95.65 |
+| 0.99 | 1,434 | 3,524 | 95.07 / 95.13 |
+| Prodigal | 1,378 | 2,812 | 94.87 / 93.73 |
+
+At 0.99 *T. bispora* (72% GC) goes from 105 to 565 false positives, mostly
+same-strand overlaps: in GC-rich genes the other frames of the same strand
+rarely have stops, and the hack counts shared bases once only
+approximately for the mixture. Next: learn π (watch self-support: genes
+called through the class would count for it), count shared bases once
+properly under the mixture, then benchmark.
 
 ### Phase 5: broaden
 
