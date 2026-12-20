@@ -873,12 +873,18 @@ in Hyatt et al. 2012, *Bioinformatics*, not in the 2010 paper):
    compared across models: Prodigal's rule favours sharper models and models
    that call more genes. Use `log P_bg,k(seq)` plus the parse score or,
    better, the forward sum over parses, `P(seq | k)`, which also gives a
-   posterior over models per contig (to average when two are close). A cheap
-   pre-filter (GC, or the background chain's likelihood) keeps full decoding
-   to a few models.
-6. **Short-fragment rules**, as in Prodigal, measured apart from the choice of
+   posterior over models per contig (to average when two are close).
+6. **A GC pre-filter**, as in Prodigal: decode a contig only with the bank
+   models trained on genomes whose GC is within a threshold of the contig's.
+   The expectation is that a model more than that far off is never chosen
+   anyway; the benchmark checks it, and finds the threshold, as a function of
+   fragment length (a short fragment's GC is noisier, so its window may need
+   to be wider). Keep it if it cuts the cost with almost no change in the
+   calls. A cheaper likelihood (the background chain alone) is the
+   alternative if GC is not selective enough.
+7. **Short-fragment rules**, as in Prodigal, measured apart from the choice of
    model (the benchmark's oracle-model condition).
-7. ***k*** is chosen on held-out fragment accuracy against running time.
+8. ***k*** is chosen on held-out fragment accuracy against running time.
 
 Stretch goal: an option to restrict the bank to a few habitats (gut, soil,
 marine…), kept only if the benchmark shows it helps.
