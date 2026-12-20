@@ -793,8 +793,10 @@ the reference genes' ORFs in every round, scores ≤ 0 included):
   called genes). Prodigal's own scores show how it finds them: of those
   under 400 bp, coding score median 0.9 (its real genes 26.1, its false
   positives 2.8), carried by the start score (5.8; real 8.1, false 5.0).
-  They look to Prodigal like its false positives, and its uncentred start
-  score lets in both. Named products: transposases, integrases, HNH
+  Within the start score, the RBS part sets them apart from Prodigal's
+  false positives: median 3.1 (real 3.0, false 1.9), where startle's
+  context term gives them −1.9 (those Prodigal or deeprok finds; −2.5 all
+  misses). Named products: transposases, integrases, HNH
   endonucleases, restriction-modification and toxin–antitoxin genes,
   O-antigen glycosyltransferases: horizontally transferred genes.
 - **A second coding class would not find them**, even an oracle one.
@@ -808,11 +810,15 @@ the reference genes' ORFs in every round, scores ≤ 0 included):
   not set them apart. (An earlier try, a free gene-level second class in
   self-training, likewise filled up with non-coding and shadow ORFs.)
 
-So, of the gap to Prodigal in misses, most is genes whose composition
-gives no evidence, which Prodigal calls through a lenient start score at
-the cost of as many false positives. Evidence beyond composition would be
-needed: conservation (outside startle's scope), or operon structure, which
-β already scores for consecutive genes.
+So the gap to Prodigal in misses is genes whose composition gives little
+evidence, and Prodigal does not pay for them in false positives: it misses
+463 fewer genes than `-overlap` with 91 more false positives (2,812 against
+2,721), so at the margin it ranks better. The evidence it uses there is
+the RBS: its motif score finds a real-gene-like RBS on these genes, while
+startle's start context, a per-position base model, scores them below the
+typical gene. Next: what in the context window penalizes them (AT-rich
+flanks swamping the motif? the downstream part?), and a context or RBS
+model that keeps the motif's evidence on atypical genes.
 
 ### Phase 5: broaden
 
