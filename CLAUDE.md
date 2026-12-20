@@ -17,10 +17,10 @@ coding-start-context-mix`), and that with a learned gene-length prior
 that with learned interactions between consecutive genes (β; `--model
 coding-start-context-mix-length-beta`), and that with the coding chain
 also trained on the seed in every round (`--model
-coding-start-context-mix-length-beta-seed`, the best benchmarked so far),
-and that with overlaps of any length after the first round, scored by a
-learned overlap-length distribution (`--model
-coding-start-context-mix-length-beta-seed-overlap`).
+coding-start-context-mix-length-beta-seed`), and that with overlaps of
+any length after the first round, scored by a learned overlap-length
+distribution (`--model coding-start-context-mix-length-beta-seed-overlap`,
+the best so far).
 
 `docs/roadmap.md` has the phased plan (the current phase is Phase 3: the α-only
 model, one feature at a time), the results so far, what was tried and the ideas
