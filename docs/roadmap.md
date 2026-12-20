@@ -750,6 +750,26 @@ Also open: the spacing part of β still has fixed bins (10 bp up to 300 bp,
 one far weight); per-distance counts shrunk towards a smooth shape could
 replace them as they did the overlap bins.
 
+**The fraction of a gene that an overlap covers: looked at, not worth a term
+(December 2026).** In the reference, real long overlaps cover a median 15%
+of the shorter gene (90% cover < 40%), and their length does not depend on
+the gene's (Spearman −0.04); the shadows in `-overlap`'s call cover more.
+Of the shorter genes in its pairs overlapping by > 60 bp: ≤ 25% covered,
+119 real / 20 false; 25–50%, 22 / 32; 50–80%, 6 / 22; > 80%, 3 / 12. So a
+fraction term could at best remove about 66 false positives (2.4% of 2,721)
+and would risk most of the 31 real genes beside them. Overlaps are no longer
+where startle trails Prodigal: errors with a gene over them are 420 false
+positives (Prodigal 422) and 299 misses (Prodigal 346), but misses with
+nothing over them are 1,542 (Prodigal 1,032). The score parts of those
+covered genes (a debug build that wrote them out, not committed): the false
+ones score low (median 3–7 nats against 9–15 for the real ones at the same
+coverage), mostly from weak coding evidence on the bases they do not share,
+not from a start, context or length term. Counting shared bases once
+(`decode_counting_once`) keeps the better frame's score, so it also forgives
+the weaker frame's negative evidence on those bases; but that evidence is as
+negative for the real covered genes (median −3 to −5 nats) as for the false
+ones, so counting it would not separate them either.
+
 ### Phase 5: broaden
 
 - Bring in the full verified-start set, the rest of the diversity panel and
