@@ -1,0 +1,340 @@
+//! The distribution of overlap lengths between consecutive genes, learned per
+//! genome, with no limit on the length and no bins.
+//!
+//! Overlaps have sharp structure at short lengths (on the benchmark genomes'
+//! reference annotations, half of all tandem overlaps are the 4 bp `ATGA`
+//! overlap of translational coupling and a sixth the 1 bp `TAATG` one; tandem
+//! overlaps of a multiple of 3 are nearly impossible, as the upstream gene's
+//! stop would be in the downstream gene's frame) and a long, sparse tail
+//! (overlaps of 60–450 bp are about 1% of tandem and 4% of tail-to-tail
+//! overlaps). So the distribution is two parts:
+//!
+//! - the counts of each length, which capture the structure where there are
+//!   data;
+//! - a smooth shape `G`, a mixture of two geometric distributions (short
+//!   coupling overlaps and longer ones), which spreads probability to the
+//!   lengths with few or no counts, the tail beyond the longest one seen
+//!   included.
+//!
+//! Combined as `P(o) = (n_o − 1 + c·G(o)) / (V − 1 + c)` (V the overlaps
+//! counted; `n_o − 1` not below 0): the counts shrunk towards `G`, by an
+//! amount `c` chosen to maximize the leave-one-out likelihood of the
+//! counts, so the data decide how much to trust each length's own count.
+//!
+//! Leave-one-out in the probability itself too, not only in choosing `c`:
+//! the counts come from the previous round of self-training, and the next
+//! round re-scores mostly the same pairs, so with `n_o` a pair would count
+//! as evidence for itself. Any overlap called once, however long, would get
+//! about `1 / V`, the call would keep it, and long junk overlaps (a gene's
+//! shadow ORF on the other strand, sticking out of it by a few bases) would
+//! sustain themselves round after round. With `n_o − 1`, a length seen once
+//! is scored by the shape alone, while the sharp structure, seen many
+//! times, is barely changed. (So the probabilities sum to a little less
+//! than 1: short by about the number of distinct lengths seen, over V.)
+//!
+//! The counts may come from a call made under a hard limit `L` on overlaps
+//! (self-training's first round, the training wheels): then no overlap
+//! longer than `L` could be seen. `G` is then fitted as truncated at `L`,
+//! the counts describe only the lengths up to `L`, and the lengths beyond
+//! take `G`'s own probability.
+
+/// A mixture of geometric distributions on lengths ≥ 1: component `k` has
+/// weight `pi[k]` and `P(o) = (1 − s) s^(o − 1)`, with mean `1 / (1 − s)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Geometrics {
+    pub pi: [f64; 2],
+    pub s: [f64; 2],
+}
+
+impl Geometrics {
+    /// `ln P(o)`, for `o ≥ 1`.
+    pub fn ln_p(&self, o: usize) -> f64 {
+        assert!(o >= 1);
+        let terms = [0, 1].map(|k| self.pi[k].ln() + (1.0 - self.s[k]).ln() + (o - 1) as f64 * self.s[k].ln());
+        log_sum_exp(terms)
+    }
+
+    /// `P(o ≤ limit)`, or 1 without a limit.
+    pub fn mass_up_to(&self, limit: Option<usize>) -> f64 {
+        limit.map_or(1.0, |l| (0..2).map(|k| self.pi[k] * (1.0 - self.s[k].powi(l as i32))).sum())
+    }
+
+    /// Maximum-likelihood fit to a weighted histogram (`hist[o - 1]` the
+    /// weight of length `o`), by EM, the lengths seen only up to `limit` if
+    /// one is given (the expected unseen lengths of each component are
+    /// filled in by the E step). At least one positive weight is needed.
+    pub fn fit(hist: &[f64], limit: Option<usize>) -> Self {
+        let total: f64 = hist.iter().sum();
+        assert!(total > 0.0, "no overlaps to fit");
+        let mean = hist.iter().enumerate().map(|(i, w)| (i + 1) as f64 * w).sum::<f64>() / total;
+        // Start from one short and one long component around the mean.
+        let s_of = |m: f64| 1.0 - 1.0 / m.max(1.0 + 1e-6);
+        let mut g = Geometrics { pi: [0.5, 0.5], s: [s_of(0.5 * mean), s_of(2.0 * mean)] };
+        for _ in 0..1000 {
+            let z = [0, 1].map(|k| limit.map_or(1.0, |l| 1.0 - g.s[k].powi(l as i32)));
+            // Responsibilities of each component for the seen lengths.
+            let mut w = [0.0; 2];
+            let mut wo = [0.0; 2];
+            for (i, &h) in hist.iter().enumerate().filter(|(_, h)| **h > 0.0) {
+                let o = i + 1;
+                let t = [0, 1].map(|k| g.pi[k] * (1.0 - g.s[k]) * g.s[k].powi(o as i32 - 1));
+                let sum = t[0] + t[1];
+                if sum <= 0.0 {
+                    continue;
+                }
+                for k in 0..2 {
+                    w[k] += h * t[k] / sum;
+                    wo[k] += h * t[k] / sum * o as f64;
+                }
+            }
+            // The unseen lengths (> limit): per seen one, component k has
+            // pi_k (1 − z_k) / Σ pi_j z_j of them, of mean limit + 1 / (1 − s_k)
+            // (geometric: no memory).
+            if let Some(l) = limit {
+                let seen: f64 = (0..2).map(|k| g.pi[k] * z[k]).sum();
+                for k in 0..2 {
+                    let n = total * g.pi[k] * (1.0 - z[k]) / seen;
+                    w[k] += n;
+                    wo[k] += n * (l as f64 + 1.0 / (1.0 - g.s[k]));
+                }
+            }
+            let all = w[0] + w[1];
+            let next = Geometrics {
+                pi: [0, 1].map(|k| (w[k] / all).max(1e-12)),
+                s: [0, 1].map(|k| if w[k] > 0.0 { s_of(wo[k] / w[k]) } else { g.s[k] }),
+            };
+            let change = (0..2).map(|k| (next.pi[k] - g.pi[k]).abs() + (next.s[k] - g.s[k]).abs()).fold(0.0, f64::max);
+            g = next;
+            if change < 1e-12 {
+                break;
+            }
+        }
+        // Short component first, so the fit does not depend on the start.
+        if g.s[0] > g.s[1] {
+            g.pi.swap(0, 1);
+            g.s.swap(0, 1);
+        }
+        g
+    }
+}
+
+fn log_sum_exp<const N: usize>(x: [f64; N]) -> f64 {
+    let m = x.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if m == f64::NEG_INFINITY {
+        return m;
+    }
+    m + x.iter().map(|v| (v - m).exp()).sum::<f64>().ln()
+}
+
+/// A learned overlap-length distribution ([module docs](self)).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverlapDist {
+    /// Counts per length (`counts[o - 1]`).
+    counts: Vec<f64>,
+    /// Their sum, V.
+    total: f64,
+    /// The smooth shape.
+    pub shape: Geometrics,
+    /// The shrinkage towards it.
+    pub concentration: f64,
+    /// The hard limit the counts were made under, if any.
+    limit: Option<usize>,
+    /// `P(o ≤ limit)` under `shape` (1 without a limit).
+    seen_mass: f64,
+}
+
+impl OverlapDist {
+    /// Fit to `counts` (`counts[o - 1]`: how many overlaps of length `o`),
+    /// with the smooth `shape` given (it may be fitted to more data than the
+    /// counts, e.g. to the overlaps of all arrangements, so that a few
+    /// counts, or none, still give a sound tail). `limit`: the hard limit
+    /// on overlaps under which the counts were made, if any.
+    pub fn fit(counts: &[f64], shape: Geometrics, limit: Option<usize>) -> Self {
+        let total: f64 = counts.iter().sum();
+        let seen_mass = shape.mass_up_to(limit);
+        let concentration = best_concentration(counts, total, &shape, seen_mass);
+        OverlapDist { counts: counts.to_vec(), total, shape, concentration, limit, seen_mass }
+    }
+
+    /// `ln P(o)`, for `o ≥ 1`, leaving one count out ([module docs](self)).
+    pub fn ln_p(&self, o: usize) -> f64 {
+        let g = self.shape.ln_p(o);
+        if self.limit.is_some_and(|l| o > l) {
+            return g;
+        }
+        let n = (self.counts.get(o - 1).copied().unwrap_or(0.0) - 1.0).max(0.0);
+        let c = self.concentration;
+        // Within the seen range, the counts describe P(o | o ≤ limit).
+        self.seen_mass.ln() + (n + c * (g.exp() / self.seen_mass)).ln() - ((self.total - 1.0).max(0.0) + c).ln()
+    }
+
+    /// `P(o ≤ limit)` under the shape: the share of overlaps the counts
+    /// could see (1 without a limit).
+    pub fn seen_mass(&self) -> f64 {
+        self.seen_mass
+    }
+
+    /// The longest length with a count.
+    pub fn longest_counted(&self) -> usize {
+        self.counts.iter().rposition(|&n| n > 0.0).map_or(0, |i| i + 1)
+    }
+}
+
+/// The concentration `c` that maximizes the leave-one-out log-likelihood of
+/// the counts under `(n_o + c·g(o)) / (V + c)`, `g` the shape conditioned on
+/// the seen range: `Σ_o n_o ln((n_o − 1 + c·g(o)) / (V − 1 + c))`. Searched
+/// on a fine grid in `ln c`; with fewer than two counts, the largest value
+/// (the shape alone).
+fn best_concentration(counts: &[f64], total: f64, shape: &Geometrics, seen_mass: f64) -> f64 {
+    let grid = (-40..=200).map(|i| (i as f64 * 0.1).exp());
+    if total < 2.0 {
+        return (200.0f64 * 0.1).exp();
+    }
+    let g: Vec<(f64, f64)> =
+        counts.iter().enumerate().filter(|(_, n)| **n > 0.0).map(|(i, &n)| (n, shape.ln_p(i + 1).exp() / seen_mass)).collect();
+    let loo = |c: f64| g.iter().map(|&(n, g)| n * ((n - 1.0 + c * g).ln() - (total - 1.0 + c).ln())).sum::<f64>();
+    let mut best = (f64::NEG_INFINITY, 0.0);
+    for c in grid {
+        let v = loo(c);
+        if v > best.0 {
+            best = (v, c);
+        }
+    }
+    best.1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn uniform(&mut self) -> f64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+        }
+        /// Geometric on lengths ≥ 1 with mean `m`.
+        fn geometric(&mut self, m: f64) -> usize {
+            let s = 1.0 - 1.0 / m;
+            1 + (self.uniform().ln() / s.ln()).floor() as usize
+        }
+    }
+
+    fn histogram(xs: &[usize]) -> Vec<f64> {
+        let mut h = vec![0.0; xs.iter().copied().max().unwrap_or(0)];
+        for &x in xs {
+            h[x - 1] += 1.0;
+        }
+        h
+    }
+
+    fn sample(rng: &mut Rng, n: usize) -> Vec<usize> {
+        (0..n).map(|_| if rng.uniform() < 0.7 { rng.geometric(3.0) } else { rng.geometric(40.0) }).collect()
+    }
+
+    #[test]
+    fn fits_a_two_geometric_mixture() {
+        let mut rng = Rng(3);
+        let g = Geometrics::fit(&histogram(&sample(&mut rng, 50_000)), None);
+        let mean = |k: usize| 1.0 / (1.0 - g.s[k]);
+        assert!((g.pi[0] - 0.7).abs() < 0.03, "{g:?}");
+        assert!((mean(0) - 3.0).abs() < 0.3 && (mean(1) - 40.0).abs() < 3.0, "{g:?}");
+        let total: f64 = (1..5000).map(|o| g.ln_p(o).exp()).sum();
+        assert!((total - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn truncated_fit_recovers_the_tail() {
+        // Only lengths ≤ 60 seen: the plain fit underestimates the long
+        // component, the truncated one does not.
+        let mut rng = Rng(5);
+        let seen: Vec<usize> = sample(&mut rng, 100_000).into_iter().filter(|&o| o <= 60).collect();
+        let h = histogram(&seen);
+        let plain = Geometrics::fit(&h, None);
+        let fixed = Geometrics::fit(&h, Some(60));
+        let long = |g: &Geometrics| 1.0 / (1.0 - g.s[1]);
+        assert!((long(&fixed) - 40.0).abs() < 4.0, "{fixed:?}");
+        assert!(long(&plain) < 30.0, "{plain:?}");
+        // So it gives the right mass beyond the limit (true: 0.3 · (39/40)^60).
+        let beyond = 1.0 - fixed.mass_up_to(Some(60));
+        let truth = 0.3 * (39.0f64 / 40.0).powi(60);
+        assert!((beyond - truth).abs() < 0.2 * truth, "{beyond} vs {truth}");
+    }
+
+    #[test]
+    fn counts_keep_their_structure_and_the_tail_is_smooth() {
+        // Mostly 4 and 1 (coupling), the rest geometric: the spikes keep
+        // their counts' probability, an unseen long length gets the shape's.
+        let mut rng = Rng(7);
+        let xs: Vec<usize> = (0..5000)
+            .map(|_| match rng.uniform() {
+                u if u < 0.5 => 4,
+                u if u < 0.65 => 1,
+                _ => 1 + rng.geometric(20.0),
+            })
+            .collect();
+        let h = histogram(&xs);
+        let d = OverlapDist::fit(&h, Geometrics::fit(&h, None), None);
+        let p4 = xs.iter().filter(|&&o| o == 4).count() as f64 / xs.len() as f64;
+        assert!((d.ln_p(4).exp() - p4).abs() < 0.03, "{} vs {p4}", d.ln_p(4).exp());
+        assert!(d.ln_p(4) > d.ln_p(5) + 2.0);
+        let far = d.longest_counted() + 50;
+        assert!(d.ln_p(far).is_finite() && d.ln_p(far) < d.ln_p(far - 50));
+        // Short of 1 by about the distinct lengths seen, over V.
+        let total: f64 = (1..20_000).map(|o| d.ln_p(o).exp()).sum();
+        let distinct = h.iter().filter(|&&n| n > 0.0).count() as f64 / xs.len() as f64;
+        assert!(total <= 1.0 + 1e-9 && total > 1.0 - 1.5 * distinct, "{total} {distinct}");
+    }
+
+    #[test]
+    fn limited_counts_sum_to_one_with_the_tail() {
+        let mut rng = Rng(11);
+        let seen: Vec<usize> = sample(&mut rng, 3000).into_iter().filter(|&o| o <= 60).collect();
+        let h = histogram(&seen);
+        let d = OverlapDist::fit(&h, Geometrics::fit(&h, Some(60)), Some(60));
+        let total: f64 = (1..20_000).map(|o| d.ln_p(o).exp()).sum();
+        assert!(total <= 1.0 + 1e-9 && total > 0.98, "{total}");
+        assert!(d.ln_p(61).exp() > 0.0);
+    }
+
+    #[test]
+    fn no_counts_give_the_prior_shape() {
+        let mut rng = Rng(13);
+        let prior = histogram(&sample(&mut rng, 5000));
+        let g = Geometrics::fit(&prior, None);
+        let d = OverlapDist::fit(&[], g.clone(), None);
+        for o in [1, 4, 30, 200] {
+            assert!((d.ln_p(o) - g.ln_p(o)).abs() < 1e-6, "{o}");
+        }
+    }
+
+    #[test]
+    fn a_length_seen_once_does_not_support_itself() {
+        // Coupling overlaps, short and longer ones, and one very long one:
+        // the long one scores as if unseen, i.e. by the shape alone.
+        let mut rng = Rng(19);
+        let mut xs: Vec<usize> = (0..3000).map(|_| if rng.uniform() < 0.5 { 4 } else { sample(&mut rng, 1)[0] }).collect();
+        xs.retain(|&o| o < 300);
+        let unseen = OverlapDist::fit(&histogram(&xs), Geometrics::fit(&histogram(&xs), None), None);
+        xs.push(800);
+        let h = histogram(&xs);
+        let seen = OverlapDist::fit(&h, Geometrics::fit(&h, None), None);
+        assert!((seen.ln_p(800) - unseen.ln_p(800)).abs() < 1.0, "{} {}", seen.ln_p(800), unseen.ln_p(800));
+        assert!(seen.ln_p(800) < seen.ln_p(100) - 10.0);
+        // A spike is still its counts' share.
+        assert!((seen.ln_p(4).exp() - 0.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn the_data_choose_the_shrinkage() {
+        // Counts from the shape itself: nothing to gain from them, so the
+        // shape dominates. Spiky counts: the counts dominate.
+        let mut rng = Rng(17);
+        let fit = |h: Vec<f64>| OverlapDist::fit(&h, Geometrics::fit(&h, None), None);
+        let smooth = fit(histogram(&sample(&mut rng, 5000)));
+        assert!(smooth.concentration > 5000.0, "{}", smooth.concentration);
+        let spiky: Vec<usize> = (0..5000).map(|_| if rng.uniform() < 0.5 { 4 } else { rng.geometric(20.0) }).collect();
+        let spiky = fit(histogram(&spiky));
+        assert!(spiky.concentration < 5000.0, "{}", spiky.concentration);
+    }
+}

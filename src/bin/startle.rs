@@ -40,6 +40,10 @@ enum Model {
     /// trained in every round on the seed's long ORFs as well as on the
     /// call, so that atypical genes are not trained away.
     CodingStartContextMixLengthBetaSeed,
+    /// As `coding-start-context-mix-length-beta-seed`, but overlaps between
+    /// genes are not limited to 60 bp after the first round: β scores each
+    /// by a learned distribution of overlap lengths.
+    CodingStartContextMixLengthBetaSeedOverlap,
 }
 
 /// The `-g` argument.
@@ -190,10 +194,12 @@ fn call_genes(args: &Args, code: &GeneticCode, seqs: &[&[u8]], given: Option<&[V
         | Model::CodingStartContextMix
         | Model::CodingStartContextMixLength
         | Model::CodingStartContextMixLengthBeta
-        | Model::CodingStartContextMixLengthBetaSeed => {
+        | Model::CodingStartContextMixLengthBetaSeed
+        | Model::CodingStartContextMixLengthBetaSeedOverlap => {
             use Model::*;
             let m = args.model;
-            let seed = matches!(m, CodingStartContextMixLengthBetaSeed);
+            let any_overlap = matches!(m, CodingStartContextMixLengthBetaSeedOverlap);
+            let seed = any_overlap || matches!(m, CodingStartContextMixLengthBetaSeed);
             let beta = seed || matches!(m, CodingStartContextMixLengthBeta);
             let length = beta || matches!(m, CodingStartContextMixLength);
             let mix = length || matches!(m, CodingStartContextMix);
@@ -204,6 +210,7 @@ fn call_genes(args: &Args, code: &GeneticCode, seqs: &[&[u8]], given: Option<&[V
                 length,
                 adjacency: beta,
                 seed_coding: seed,
+                any_overlap,
             };
             let max_rounds = args.max_rounds as usize;
             let (prediction, missing) = match given {
@@ -266,7 +273,20 @@ fn describe_beta(b: &startle::adjacency::Adjacency) -> String {
         b.at(Divergent, 10),
         b.at(Divergent, 100),
         b.far(Divergent),
-    )
+    ) + &if b.limit().is_none() {
+        let mean = |a| b.overlap_weights(a).and_then(|w| w.dist()).map_or(f64::NAN, |d| 1.0 / (1.0 - d.shape.s[1]));
+        format!(
+            "; overlaps -100: tandem {:+.2} convergent {:+.2} divergent {:+.2}; long-overlap mean (bp) {:.0} / {:.0} / {:.0}",
+            b.at(Tandem, -100),
+            b.at(Convergent, -100),
+            b.at(Divergent, -100),
+            mean(Tandem),
+            mean(Convergent),
+            mean(Divergent)
+        )
+    } else {
+        String::new()
+    }
 }
 
 fn unscored(genes: Vec<predict::Scored>) -> Vec<Gene> {

@@ -23,10 +23,17 @@
 //! table so holds the three kinds of term: overlaps (negative distances),
 //! intergenic spacing (positive ones) and strand persistence (the
 //! arrangements' levels).
+//!
+//! Overlaps are either limited to [`MAX_OVERLAP`] bp, with binned weights
+//! ([`AdjacencyCounts::model`]), or of any length, with weights from a
+//! learned distribution of overlap lengths ([`crate::overlap`];
+//! [`AdjacencyCounts::model_any_overlap`]). The decoder handles both: with
+//! no limit, the only hard rule is that no gene lies within another.
 
 
 use crate::baseline::{Gene, MAX_OVERLAP};
 use crate::orfs::Strand;
+use crate::overlap::{Geometrics, OverlapDist};
 use crate::predict::Scored;
 
 /// Distances (bp) below this have their own weights; larger ones share one.
@@ -75,34 +82,94 @@ pub fn distance(left: &Gene, right: &Gene) -> isize {
     right.left as isize - left.right as isize
 }
 
-/// The β weights: per [`Arrangement`], one weight for each distance in
-/// `-MAX_OVERLAP..NEAR` and one for all distances ≥ [`NEAR`].
+/// The β weights: per [`Arrangement`], one weight for each distance below
+/// [`NEAR`] and one for all distances ≥ [`NEAR`]. Either overlaps are
+/// limited to [`MAX_OVERLAP`] bp and `near` holds the distances
+/// `-MAX_OVERLAP..NEAR`, or they are not and `near` holds `0..NEAR`, the
+/// overlaps' weights in `overlap`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Adjacency {
     near: [Vec<f64>; 3],
     far: [f64; 3],
+    /// The longest overlap allowed, if any.
+    limit: Option<usize>,
+    /// Without a limit: the weight of each overlap length, per arrangement.
+    overlap: Option<[OverlapWeights; 3]>,
+}
+
+/// The weights of overlaps of any length, for one arrangement: `table[o − 1]`
+/// for an overlap of `o` bp, and beyond the table, `ln P(o)` under `tail`'s
+/// distribution plus its offset (or the table's last weight without one).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverlapWeights {
+    table: Vec<f64>,
+    tail: Option<(OverlapDist, f64)>,
+}
+
+impl OverlapWeights {
+    fn weight(&self, o: usize) -> f64 {
+        match (self.table.get(o - 1), &self.tail) {
+            (Some(&w), _) => w,
+            (None, Some((dist, offset))) => dist.ln_p(o) + offset,
+            (None, None) => *self.table.last().expect("empty overlap table"),
+        }
+    }
+
+    /// The learned distribution, if any.
+    pub fn dist(&self) -> Option<&OverlapDist> {
+        self.tail.as_ref().map(|(d, _)| d)
+    }
 }
 
 impl Adjacency {
-    /// All zero: the chain decoder then gives the same total score as the
-    /// α-only decoder.
+    /// All zero, overlaps limited to [`MAX_OVERLAP`]: the chain decoder then
+    /// gives the same total score as the α-only decoder.
     pub fn zero() -> Self {
-        Adjacency { near: std::array::from_fn(|_| vec![0.0; N_NEAR]), far: [0.0; 3] }
+        Adjacency { near: std::array::from_fn(|_| vec![0.0; N_NEAR]), far: [0.0; 3], limit: Some(MAX_OVERLAP), overlap: None }
     }
 
     /// Weights from a function of arrangement and distance (called for every
-    /// distance in `-MAX_OVERLAP..NEAR`, and with `None` for the far weight).
+    /// distance in `-MAX_OVERLAP..NEAR`, and with `None` for the far weight),
+    /// overlaps limited to [`MAX_OVERLAP`].
     pub fn from_fn(mut f: impl FnMut(Arrangement, Option<isize>) -> f64) -> Self {
         let near = Arrangement::ALL.map(|a| (0..N_NEAR).map(|i| f(a, Some(i as isize - MAX_OVERLAP as isize))).collect());
         let far = Arrangement::ALL.map(|a| f(a, None));
-        Adjacency { near, far }
+        Adjacency { near, far, limit: Some(MAX_OVERLAP), overlap: None }
     }
 
-    /// β for arrangement `a` at distance `d` (≥ −[`MAX_OVERLAP`]).
+    /// Weights from a function of arrangement and distance, overlaps of any
+    /// length allowed: `f` is called for every distance in `-longest..NEAR`
+    /// and with `None` for the far weight; longer overlaps take the weight of
+    /// `longest`.
+    pub fn from_fn_any_overlap(longest: usize, mut f: impl FnMut(Arrangement, Option<isize>) -> f64) -> Self {
+        assert!(longest >= 1);
+        let near = Arrangement::ALL.map(|a| (0..NEAR).map(|d| f(a, Some(d as isize))).collect());
+        let overlap = Arrangement::ALL.map(|a| OverlapWeights { table: (1..=longest).map(|o| f(a, Some(-(o as isize)))).collect(), tail: None });
+        let far = Arrangement::ALL.map(|a| f(a, None));
+        Adjacency { near, far, limit: None, overlap: Some(overlap) }
+    }
+
+    /// The longest overlap allowed, if any.
+    pub fn limit(&self) -> Option<usize> {
+        self.limit
+    }
+
+    /// Without a limit, the overlap weights of arrangement `a`.
+    pub fn overlap_weights(&self, a: Arrangement) -> Option<&OverlapWeights> {
+        self.overlap.as_ref().map(|o| &o[a.index()])
+    }
+
+    /// β for arrangement `a` at distance `d` (≥ −limit, if there is one).
     pub fn at(&self, a: Arrangement, d: isize) -> f64 {
-        assert!(d >= -(MAX_OVERLAP as isize), "genes overlap by more than MAX_OVERLAP");
-        let i = (d + MAX_OVERLAP as isize) as usize;
-        if i < N_NEAR { self.near[a.index()][i] } else { self.far[a.index()] }
+        let i = match (self.limit, &self.overlap) {
+            (None, Some(overlap)) if d < 0 => return overlap[a.index()].weight(d.unsigned_abs()),
+            (None, _) => d as usize,
+            (Some(l), _) => {
+                assert!(d >= -(l as isize), "genes overlap by more than the limit");
+                (d + l as isize) as usize
+            }
+        };
+        if i < self.near[a.index()].len() { self.near[a.index()][i] } else { self.far[a.index()] }
     }
 
     /// β for `right` directly following `left` on the contig.
@@ -118,32 +185,111 @@ impl Adjacency {
 }
 
 /// The call with the largest total score, α (each gene's score) plus β
-/// between consecutive genes, such that no two genes overlap by more than
-/// [`MAX_OVERLAP`] bp. Returned sorted by contig position. Every gene must be
-/// longer than `MAX_OVERLAP`.
+/// between consecutive genes, such that no gene lies within another (shares
+/// an end with it, or is contained in it) and, if β has a limit, no two
+/// genes overlap by more than it. Returned sorted by contig position. With
+/// a limit, every gene must be longer than it.
 ///
-/// Exact. As in [`crate::predict::decode`], the genes of a legal call have
-/// disjoint intervals once shrunk by `MAX_OVERLAP / 2` at each end, so they
-/// are ordered, and "consecutive" means consecutive in that order. With
-/// candidates sorted by shrunk end, the best call ending in candidate g is
+/// Exact. The genes of a legal call are ordered (both ends increase), and
+/// "consecutive" means consecutive in that order. With candidates sorted by
+/// end, the best call ending in candidate g is
 ///
 /// ```text
 /// F(g) = α_g + max(0, max over legal predecessors h of F(h) + β(h, g))
 /// ```
+///
+/// where h is a legal predecessor if it starts and ends before g (and, with
+/// a limit L, ends at most L bp after g starts). With a limit, any two genes
+/// of such a chain are legal, not only consecutive ones: as in
+/// [`crate::predict::decode`], their intervals shrunk by L / 2 at each end
+/// are disjoint. Without one, genes that are not consecutive may overlap
+/// too, if the gene between them is covered by both; β, which penalizes
+/// long overlaps, makes that rare.
 ///
 /// Predecessors at least [`NEAR`] bp away all take their arrangement's far
 /// weight, so they are covered by a running maximum of F per strand; only
 /// the ones nearer than that are visited one by one. Ties go to the call
 /// found first in a deterministic order, so the result does not depend on the
 /// input order.
-pub fn decode(mut cands: Vec<Scored>, beta: &Adjacency) -> Vec<Scored> {
-    const HALF: usize = MAX_OVERLAP / 2;
-    for c in &cands {
-        assert!(c.gene.len() > MAX_OVERLAP, "gene shorter than MAX_OVERLAP");
+pub fn decode(cands: Vec<Scored>, beta: &Adjacency) -> Vec<Scored> {
+    decode_impl(cands, None, beta)
+}
+
+/// Where a candidate's coding evidence is: its ORF's suffix scores (an
+/// index into [`SharedBases::scores`]; see
+/// [`crate::coding::CodingModel::suffix_scores`]), the gene's first codon
+/// in them, and whether it ends in a stop codon.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Evidence {
+    pub orf: usize,
+    pub first: usize,
+    pub stop: bool,
+}
+
+/// The coding evidence of the candidates, so that two overlapping genes
+/// count the bases they share once ([`decode_counting_once`]).
+pub struct SharedBases<'a> {
+    /// Suffix scores, per ORF.
+    pub scores: &'a [Vec<f64>],
+    /// Per candidate, in the candidates' order.
+    pub evidence: Vec<Evidence>,
+}
+
+impl SharedBases<'_> {
+    /// The coding score of the `o` bp at one end of a gene (its 3′ end if
+    /// `three_prime`, else its 5′ end): what the gene's own coding score
+    /// gets from them, in whole codons (a partly covered codon counts; the
+    /// stop codon has none). The gene's coding score is this plus that of
+    /// the rest.
+    fn end_score(&self, e: &Evidence, o: usize, three_prime: bool) -> f64 {
+        let s = &self.scores[e.orf];
+        let n = s.len() - 1;
+        if three_prime {
+            let m = o.saturating_sub(if e.stop { 3 } else { 0 }).div_ceil(3).min(n - e.first);
+            s[n - m]
+        } else {
+            let m = o.div_ceil(3).min(n - e.first);
+            s[e.first] - s[e.first + m]
+        }
     }
-    let key = |c: &Scored| (c.gene.right - HALF, c.gene.left, c.gene.strand == Strand::Reverse);
-    cands.sort_by_key(key);
-    let ends: Vec<usize> = cands.iter().map(|c| c.gene.right - HALF).collect();
+
+    /// What to take off the score of `left` (with evidence `el`) and
+    /// `right` (`er`), consecutive, for the `o` bp they share: the smaller
+    /// of the two genes' coding scores of those bases, so that the call
+    /// counts them once, as the better of the two explains them.
+    fn shared(&self, left: &Gene, el: &Evidence, right: &Gene, er: &Evidence, o: usize) -> f64 {
+        let l = self.end_score(el, o, left.strand == Strand::Forward);
+        let r = self.end_score(er, o, right.strand == Strand::Reverse);
+        l.min(r)
+    }
+}
+
+/// As [`decode`], but two consecutive genes that overlap count the coding
+/// evidence of the bases they share once ([`SharedBases`]): α sums each
+/// gene's evidence over its whole length, so without this an overlap would
+/// count twice, and a gene on another frame or strand of a real gene (a
+/// shadow ORF, whose coding score can be positive) would get the real
+/// gene's evidence for free. A hard limit on overlaps was a crude guard
+/// against this. Only for β without a limit.
+pub fn decode_counting_once(cands: Vec<Scored>, shared: &SharedBases, beta: &Adjacency) -> Vec<Scored> {
+    assert_eq!(cands.len(), shared.evidence.len());
+    assert!(beta.limit().is_none(), "counting shared bases once is for β without an overlap limit");
+    decode_impl(cands, Some(shared), beta)
+}
+
+fn decode_impl(cands: Vec<Scored>, shared: Option<&SharedBases>, beta: &Adjacency) -> Vec<Scored> {
+    let limit = beta.limit();
+    if let Some(l) = limit {
+        for c in &cands {
+            assert!(c.gene.len() > l, "gene shorter than the overlap limit");
+        }
+    }
+    let key = |c: &Scored| (c.gene.right, c.gene.left, c.gene.strand == Strand::Reverse);
+    let mut order: Vec<usize> = (0..cands.len()).collect();
+    order.sort_by_key(|&i| key(&cands[i]));
+    let evidence: Option<Vec<Evidence>> = shared.map(|sh| order.iter().map(|&i| sh.evidence[i]).collect());
+    let cands: Vec<Scored> = order.iter().map(|&i| cands[i].clone()).collect();
+    let ends: Vec<usize> = cands.iter().map(|c| c.gene.right).collect();
     let strand_ix = |s: Strand| usize::from(s == Strand::Reverse);
     let n = cands.len();
     let mut f = vec![0.0f64; n];
@@ -153,12 +299,12 @@ pub fn decode(mut cands: Vec<Scored>, beta: &Adjacency) -> Vec<Scored> {
     let mut run: [Vec<Option<(f64, usize)>>; 2] = [vec![None; n + 1], vec![None; n + 1]];
     for (i, c) in cands.iter().enumerate() {
         let g = &c.gene;
-        // Legal predecessors: shrunk end ≤ this one's shrunk start, i.e.
-        // distance ≥ −MAX_OVERLAP. All come before i, since g is longer than
-        // MAX_OVERLAP.
-        let legal = ends.partition_point(|&e| e <= g.left + HALF);
-        // Of those, the first `far` are at distance ≥ NEAR.
-        let far = if g.left >= NEAR + HALF { ends.partition_point(|&e| e <= g.left - NEAR - HALF) } else { 0 };
+        // Possible predecessors: the candidates that end before g (and, with
+        // a limit, at distance ≥ −limit); those of them that do not start
+        // before g are skipped below.
+        let legal = ends.partition_point(|&e| e < g.right && limit.is_none_or(|l| e <= g.left + l));
+        // Of those, the first `far` are at distance ≥ NEAR (and start before g).
+        let far = if g.left >= NEAR { ends.partition_point(|&e| e <= g.left - NEAR) } else { 0 };
         let mut best = 0.0;
         let mut arg = None;
         for s in [Strand::Forward, Strand::Reverse] {
@@ -171,7 +317,17 @@ pub fn decode(mut cands: Vec<Scored>, beta: &Adjacency) -> Vec<Scored> {
             }
         }
         for j in far..legal {
-            let v = f[j] + beta.weight(&cands[j].gene, g);
+            if cands[j].gene.left >= g.left {
+                continue;
+            }
+            let h = &cands[j].gene;
+            let mut v = f[j] + beta.weight(h, g);
+            if let (Some(sh), Some(ev)) = (shared, &evidence) {
+                let d = distance(h, g);
+                if d < 0 {
+                    v -= sh.shared(h, &ev[j], g, &ev[i], d.unsigned_abs());
+                }
+            }
             if v > best {
                 best = v;
                 arg = Some(j);
@@ -263,6 +419,14 @@ pub struct AdjacencyCounts {
     strands: [usize; 2],
     /// [`bin_table`].
     bins: Vec<usize>,
+    /// For [`Self::model_any_overlap`], over all pairs whatever their
+    /// overlap (but none within the other): how many,
+    all_pairs: usize,
+    /// per arrangement, their overlaps by length (`[o − 1]`),
+    overlaps: [Vec<f64>; 3],
+    /// and the number and summed distance of those that do not overlap.
+    apart: usize,
+    apart_sum: f64,
 }
 
 impl Default for AdjacencyCounts {
@@ -273,22 +437,47 @@ impl Default for AdjacencyCounts {
 
 impl AdjacencyCounts {
     pub fn new() -> Self {
-        AdjacencyCounts { n: std::array::from_fn(|_| vec![0.0; N_BINS + 1]), pairs: 0, sum_x: 0.0, strands: [0; 2], bins: bin_table() }
+        AdjacencyCounts {
+            n: std::array::from_fn(|_| vec![0.0; N_BINS + 1]),
+            pairs: 0,
+            sum_x: 0.0,
+            strands: [0; 2],
+            bins: bin_table(),
+            all_pairs: 0,
+            overlaps: std::array::from_fn(|_| Vec::new()),
+            apart: 0,
+            apart_sum: 0.0,
+        }
     }
 
     /// Count the genes of one contig, sorted by position, and their
-    /// consecutive pairs. Pairs overlapping by more than [`MAX_OVERLAP`] (not
-    /// a legal call) are skipped.
+    /// consecutive pairs. For [`Self::model`], pairs overlapping by more than
+    /// [`MAX_OVERLAP`] are skipped; for [`Self::model_any_overlap`], pairs
+    /// where one gene lies within the other (not a legal call).
     pub fn add_contig(&mut self, genes: &[Gene]) {
         for g in genes {
             self.strands[usize::from(g.strand == Strand::Reverse)] += 1;
         }
         for w in genes.windows(2) {
             let d = distance(&w[0], &w[1]);
+            let a = Arrangement::of(w[0].strand, w[1].strand);
+            if w[0].left < w[1].left && w[0].right < w[1].right {
+                self.all_pairs += 1;
+                if d < 0 {
+                    let o = d.unsigned_abs();
+                    let counts = &mut self.overlaps[a.index()];
+                    if counts.len() < o {
+                        counts.resize(o, 0.0);
+                    }
+                    counts[o - 1] += 1.0;
+                } else {
+                    self.apart += 1;
+                    self.apart_sum += d as f64;
+                }
+            }
             if d < -(MAX_OVERLAP as isize) {
                 continue;
             }
-            let a = Arrangement::of(w[0].strand, w[1].strand);
             let b = self.bins.get((d + MAX_OVERLAP as isize) as usize).copied().unwrap_or(N_BINS);
             self.n[a.index()][b] += 1.0;
             self.pairs += 1;
@@ -321,13 +510,6 @@ impl AdjacencyCounts {
         if self.pairs < MIN_PAIRS {
             return Adjacency::zero();
         }
-        let genes = (self.strands[0] + self.strands[1]) as f64;
-        let fwd = (self.strands[0] as f64 + 1.0) / (genes + 2.0);
-        let rev = 1.0 - fwd;
-        let arrangement_p = |a: Arrangement| match a {
-            Arrangement::Tandem => fwd * fwd + rev * rev,
-            Arrangement::Convergent | Arrangement::Divergent => fwd * rev,
-        };
         // Geometric on x = d + MAX_OVERLAP ≥ 0 with mean m: P(x) = (1 − s) s^x,
         // s = m / (1 + m), so a bin [lo, hi) has mass s^lo − s^hi.
         let mean = (self.sum_x / self.pairs as f64).max(1.0);
@@ -342,13 +524,97 @@ impl AdjacencyCounts {
         let w: [Vec<f64>; 3] = Arrangement::ALL.map(|a| {
             (0..=N_BINS)
                 .map(|b| {
-                    let expected = n * arrangement_p(a) * bin_p(b);
+                    let expected = n * self.arrangement_p(a) * bin_p(b);
                     ((self.n[a.index()][b] + PSEUDO_COUNT) / (expected + PSEUDO_COUNT)).ln()
                 })
                 .collect()
         });
         let mean_w = Arrangement::ALL.iter().map(|a| (0..=N_BINS).map(|b| self.n[a.index()][b] * w[a.index()][b]).sum::<f64>()).sum::<f64>() / n;
         Adjacency::from_fn(|a, d| w[a.index()][d.map_or(N_BINS, |d| self.bins[(d + MAX_OVERLAP as isize) as usize])] - mean_w)
+    }
+
+    /// β with overlaps of any length, learned from pairs counted whatever
+    /// their overlap; `limit`: the hard limit on overlaps under which the
+    /// counted call was made, if any (so no longer overlap could be seen).
+    ///
+    /// As [`Self::model`] for the distances ≥ 0: per bin, `ln((n + c) / (E + c))`
+    /// against a null with independent strands and geometric distances (on
+    /// ≥ 0, with the mean distance of the pairs that do not overlap). For an
+    /// overlap of `o` bp, no bins: the log ratio of the pairs' share
+    /// expected at that arrangement and length, `(V_a + c) · P_a(o)` (V_a the
+    /// arrangement's overlaps, corrected for the unseen ones beyond `limit`,
+    /// P_a a learned [`OverlapDist`]: the arrangement's counts shrunk towards
+    /// one smooth shape fitted to all arrangements' overlaps), to the null's count at distance 0, which it
+    /// extends to overlaps flat (so β's slope over overlaps is P_a's: it
+    /// penalizes long overlaps as much as they are rare). Centred on the
+    /// pairs. With fewer than [`MIN_PAIRS`] pairs, flat (and limited); with no
+    /// overlaps counted at all, [`Self::model`] (and limited: nothing says
+    /// genes overlap).
+    pub fn model_any_overlap(&self, limit: Option<usize>) -> Adjacency {
+        if self.all_pairs < MIN_PAIRS {
+            return Adjacency::zero();
+        }
+        let len = self.overlaps.iter().map(Vec::len).max().unwrap_or(0);
+        let pooled: Vec<f64> = (0..len).map(|i| self.overlaps.iter().map(|o| o.get(i).copied().unwrap_or(0.0)).sum()).collect();
+        if pooled.iter().sum::<f64>() == 0.0 {
+            return self.model();
+        }
+        let n = self.all_pairs as f64;
+        let mean = (self.apart_sum / self.apart.max(1) as f64).max(1.0);
+        let s = mean / (1.0 + mean);
+        let ln_s = s.ln();
+        let edges = bin_edges();
+        // The bins of distances ≥ 0 (the last, N_BINS, is the far one).
+        let first = edges.iter().position(|&e| e == 0).expect("a bin starts at 0");
+        let spacing: [Vec<f64>; 3] = Arrangement::ALL.map(|a| {
+            (first..=N_BINS)
+                .map(|b| {
+                    // Bin b covers [lo, hi) (the far bin [NEAR, ∞)), with mass s^lo − s^hi.
+                    let lo = edges.get(b).map_or(NEAR as isize, |&e| e) as f64;
+                    let upper = (lo * ln_s).exp();
+                    let mass = if b < N_BINS { upper - (edges.get(b + 1).map_or(NEAR as isize, |&e| e) as f64 * ln_s).exp() } else { upper };
+                    let expected = n * self.arrangement_p(a) * mass.max(f64::MIN_POSITIVE);
+                    ((self.n[a.index()][b] + PSEUDO_COUNT) / (expected + PSEUDO_COUNT)).ln()
+                })
+                .collect()
+        });
+        // One smooth shape, from all overlaps (some arrangements have few).
+        let shape = Geometrics::fit(&pooled, limit);
+        let dists = Arrangement::ALL.map(|a| OverlapDist::fit(&self.overlaps[a.index()], shape.clone(), limit));
+        let levels = Arrangement::ALL.map(|a| {
+            let d = &dists[a.index()];
+            let v = self.overlaps[a.index()].iter().sum::<f64>() / d.seen_mass();
+            (v + PSEUDO_COUNT).ln() - (n * self.arrangement_p(a) * (1.0 - s)).ln()
+        });
+        let overlap_w = |a: Arrangement, o: usize| levels[a.index()] + dists[a.index()].ln_p(o);
+        let sum_w = Arrangement::ALL
+            .iter()
+            .map(|&a| {
+                let o: f64 = self.overlaps[a.index()].iter().enumerate().filter(|(_, c)| **c > 0.0).map(|(i, c)| c * overlap_w(a, i + 1)).sum();
+                o + (first..=N_BINS).map(|b| self.n[a.index()][b] * spacing[a.index()][b - first]).sum::<f64>()
+            })
+            .sum::<f64>();
+        let mean_w = sum_w / n;
+        let longest = len.max(limit.unwrap_or(0)).max(1);
+        let near = Arrangement::ALL.map(|a| (0..NEAR).map(|d| spacing[a.index()][self.bins[d + MAX_OVERLAP] - first] - mean_w).collect());
+        let far = Arrangement::ALL.map(|a| spacing[a.index()][N_BINS - first] - mean_w);
+        let overlap = Arrangement::ALL.map(|a| OverlapWeights {
+            table: (1..=longest).map(|o| overlap_w(a, o) - mean_w).collect(),
+            tail: Some((dists[a.index()].clone(), levels[a.index()] - mean_w)),
+        });
+        Adjacency { near, far, limit: None, overlap: Some(overlap) }
+    }
+
+    /// The null's probability of arrangement `a`: strands independent, with
+    /// the counted shares (plus one of each).
+    fn arrangement_p(&self, a: Arrangement) -> f64 {
+        let genes = (self.strands[0] + self.strands[1]) as f64;
+        let fwd = (self.strands[0] as f64 + 1.0) / (genes + 2.0);
+        let rev = 1.0 - fwd;
+        match a {
+            Arrangement::Tandem => fwd * fwd + rev * rev,
+            Arrangement::Convergent | Arrangement::Divergent => fwd * rev,
+        }
     }
 }
 
@@ -569,6 +835,149 @@ mod tests {
         let mut few = AdjacencyCounts::new();
         few.add_contig(&genes[..MIN_PAIRS]);
         assert_eq!(few.model(), Adjacency::zero());
+    }
+
+    /// Whether no gene of `set` lies within another (shares an end with it
+    /// or is contained in it): a legal call without an overlap limit.
+    fn ordered(set: &[Scored]) -> bool {
+        set.iter().enumerate().all(|(i, a)| {
+            set[i + 1..].iter().all(|b| (a.gene.left < b.gene.left && a.gene.right < b.gene.right) || (b.gene.left < a.gene.left && b.gene.right < a.gene.right))
+        })
+    }
+
+    fn brute_force_any_overlap(cands: &[Scored], beta: &Adjacency) -> f64 {
+        let n = cands.len();
+        let mut best = 0.0f64;
+        for mask in 0u32..(1 << n) {
+            let mut set: Vec<Scored> = (0..n).filter(|i| mask >> i & 1 == 1).map(|i| cands[i].clone()).collect();
+            if ordered(&set) {
+                set.sort_by_key(|c| (c.gene.left, c.gene.right));
+                best = best.max(total(&set, beta));
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn any_overlap_matches_brute_force() {
+        let mut rng = Rng(29);
+        for round in 0..400 {
+            let span = if round % 2 == 0 { 600 } else { 3000 };
+            // Any length, shorter than 60 bp included; shared ends too.
+            let n = 1 + rng.next(11) as usize;
+            let mut cands: Vec<Scored> = (0..n)
+                .map(|_| {
+                    let left = rng.next(span) as usize;
+                    let len = 1 + rng.next(460) as usize;
+                    scored(random_strand(&mut rng), left, left + len, 1.0 + rng.next(100) as f64)
+                })
+                .collect();
+            if round % 3 == 0 {
+                let c = cands[0].clone();
+                cands.push(scored(c.gene.strand, c.gene.left + 3, c.gene.right + 3 * (round % 2), 50.0));
+            }
+            let beta = Adjacency::from_fn_any_overlap(500, |_, _| rng.next(81) as f64 - 40.0);
+            let got = decode(cands.clone(), &beta);
+            assert!(ordered(&got));
+            assert_eq!(total(&got, &beta), brute_force_any_overlap(&cands, &beta), "{cands:?}");
+        }
+    }
+
+    #[test]
+    fn any_overlap_allows_long_overlaps() {
+        use Strand::*;
+        let a = scored(Forward, 0, 600, 10.0);
+        let b = scored(Reverse, 400, 1000, 10.0);
+        // Limited: only one of them.
+        assert_eq!(decode(vec![a.clone(), b.clone()], &Adjacency::zero()).len(), 1);
+        // No limit and no penalty: both.
+        let free = Adjacency::from_fn_any_overlap(1, |_, _| 0.0);
+        assert_eq!(decode(vec![a.clone(), b.clone()], &free), vec![a.clone(), b.clone()]);
+        // A penalty larger than a gene's score: one again.
+        let costly = Adjacency::from_fn_any_overlap(300, |_, d| if d.is_some_and(|d| d < -100) { -20.0 } else { 0.0 });
+        assert_eq!(decode(vec![a.clone(), b], &costly).len(), 1);
+        // Never one gene within another, even for free.
+        let inner = scored(Reverse, 100, 400, 10.0);
+        assert_eq!(decode(vec![a, inner], &free).len(), 1);
+    }
+
+    /// Geometric on lengths ≥ 1 with mean `mean`.
+    fn geometric_from_1(rng: &mut Rng, mean: f64) -> isize {
+        let u = (rng.next(1 << 30) as f64 + 0.5) / (1u64 << 30) as f64;
+        let s = 1.0 - 1.0 / mean;
+        1 + (u.ln() / s.ln()).floor() as isize
+    }
+
+    /// Mostly tandem, a third of tandem pairs coupled at −4 and a tenth
+    /// overlapping by a geometric length of mean 40 bp; tail-to-tail pairs
+    /// overlap as often by up to 30 bp; divergent pairs never overlap.
+    fn planted_overlaps(rng: &mut Rng, pairs: usize) -> Vec<Gene> {
+        layout(rng, pairs, |rng, prev| {
+            if rng.next(10) < 7 {
+                let d = match rng.next(30) {
+                    0..10 => -4,
+                    10..13 => -geometric_from_1(rng, 40.0),
+                    _ => 1 + rng.next(80) as isize,
+                };
+                (prev, d)
+            } else {
+                let strand = if prev == Strand::Forward { Strand::Reverse } else { Strand::Forward };
+                let d = if prev == Strand::Reverse { 150 + rng.next(200) as isize } else { -30 + rng.next(200) as isize };
+                (strand, d)
+            }
+        })
+    }
+
+    #[test]
+    fn any_overlap_learns_planted_structure() {
+        let mut rng = Rng(31);
+        let genes = planted_overlaps(&mut rng, 5000);
+        let mut counts = AdjacencyCounts::new();
+        counts.add_contig(&genes);
+        let beta = counts.model_any_overlap(None);
+        assert_eq!(beta.limit(), None);
+        let t = |d| beta.at(Arrangement::Tandem, d);
+        let div = |d| beta.at(Arrangement::Divergent, d);
+        assert!(t(-4) > 2.0 && t(-4) > t(-5) + 2.0, "{} {}", t(-4), t(-5));
+        // Long tandem overlaps are rare but real; divergent ones never seen.
+        assert!(t(-100) > div(-100) + 2.0, "{} {}", t(-100), div(-100));
+        assert!(t(-100) > t(-200) + 1.0 && t(-200).is_finite());
+        let longest = counts.overlaps[0].len() as isize;
+        assert!(t(-longest - 100) < t(-longest) && t(-longest - 100).is_finite());
+        assert!(t(20) > t(200), "tandem genes are close");
+        let mean: f64 = genes.windows(2).map(|w| beta.weight(&w[0], &w[1])).sum::<f64>() / 5000.0;
+        assert!(mean.abs() < 1e-9, "{mean}");
+    }
+
+    #[test]
+    fn any_overlap_corrects_for_the_limit() {
+        // Learned from a call limited to 60 bp, the tail beyond the limit is
+        // heavier than if the same counts were taken as all there is.
+        let mut rng = Rng(37);
+        let genes: Vec<Gene> = planted_overlaps(&mut rng, 20000);
+        // Drop the second gene of every pair overlapping by more than 60 bp.
+        let mut kept: Vec<Gene> = Vec::new();
+        for g in genes {
+            if kept.last().is_none_or(|p| distance(p, &g) >= -(MAX_OVERLAP as isize)) {
+                kept.push(g);
+            }
+        }
+        let mut counts = AdjacencyCounts::new();
+        counts.add_contig(&kept);
+        let limited = counts.model_any_overlap(Some(MAX_OVERLAP));
+        let naive = counts.model_any_overlap(None);
+        let tail = |b: &Adjacency| b.at(Arrangement::Tandem, -150) - b.at(Arrangement::Tandem, -61);
+        assert!(tail(&limited) > tail(&naive) + 0.5, "{} {}", tail(&limited), tail(&naive));
+    }
+
+    #[test]
+    fn any_overlap_without_overlaps_keeps_the_limit() {
+        let mut rng = Rng(41);
+        let genes = layout(&mut rng, 1000, |rng, _| (random_strand(rng), 10 + rng.next(200) as isize));
+        let mut counts = AdjacencyCounts::new();
+        counts.add_contig(&genes);
+        assert_eq!(counts.model_any_overlap(None), counts.model());
+        assert_eq!(AdjacencyCounts::new().model_any_overlap(None), Adjacency::zero());
     }
 
     #[test]

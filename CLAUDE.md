@@ -17,7 +17,10 @@ coding-start-context-mix`), and that with a learned gene-length prior
 that with learned interactions between consecutive genes (β; `--model
 coding-start-context-mix-length-beta`), and that with the coding chain
 also trained on the seed in every round (`--model
-coding-start-context-mix-length-beta-seed`, the best so far).
+coding-start-context-mix-length-beta-seed`, the best benchmarked so far),
+and that with overlaps of any length after the first round, scored by a
+learned overlap-length distribution (`--model
+coding-start-context-mix-length-beta-seed-overlap`).
 
 `docs/roadmap.md` has the phased plan (the current phase is Phase 3: the α-only
 model, one feature at a time), the results so far, what was tried and the ideas
@@ -152,6 +155,13 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   `adjacency::decode` and β is learned like the length prior (flat in the
   first round, then from all consecutive pairs of the previous round's
   call); oracle mode ignores it.
+  With `Features::any_overlap` (`-overlap`, with `adjacency`), full mode
+  keeps the 60 bp limit in the first round only; β is then learned by
+  `AdjacencyCounts::model_any_overlap` (no limit; the counts of the first
+  round's call treated as truncated at 60 bp) and the decoder is
+  `adjacency::decode_counting_once`, which needs each candidate's ORF
+  suffix scores (`predict_contig` keeps those of the ORFs with
+  candidates).
   With `Features::seed_coding` (`-seed`), full mode trains the coding
   chain in every round on the seed's genes as well as on the call (a gene
   in both counts twice): on the call alone, self-training narrows the
@@ -179,6 +189,21 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   null puts every bin, the far one included, on the same footing whatever
   its width; the pseudo-count makes an empty bin a large penalty only where
   the null expects many pairs.
+  Without an overlap limit (`Adjacency::limit()` None; `-overlap`), `near`
+  holds distances 0..300 and each arrangement has `OverlapWeights` for any
+  overlap length, from `crate::overlap`; the decoder's only hard rule is
+  then that no gene lies within another (shares an end or is contained),
+  and `decode_counting_once` takes off, for each consecutive overlapping
+  pair, the smaller of the two genes' coding scores over the shared bases
+  (α counts them in both). Not checked: non-consecutive genes overlapping
+  (the gene between them covered by both).
+- `src/overlap.rs`: the overlap-length distribution of `-overlap`: per
+  arrangement, per-length counts shrunk towards a smooth shape (a mixture
+  of two geometrics, EM, fitted to all arrangements' overlaps, as truncated
+  at the limit the counts were made under, if any), the shrinkage chosen
+  by leave-one-out likelihood; probabilities leave one count out too
+  (`n_o − 1`), or a pair called once would support itself in the next EM
+  round.
 - Tests: unit tests per module, including invariants checked on random
   sequences in `orfs.rs`; CLI tests in `tests/cli.rs` run the built binary.
   A synthetic test genome must use all sense codons: one built from a few

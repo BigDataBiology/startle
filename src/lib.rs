@@ -14,6 +14,7 @@ pub mod coding;
 pub mod context;
 pub mod length;
 pub mod orfs;
+pub mod overlap;
 pub mod predict;
 pub mod starts;
 

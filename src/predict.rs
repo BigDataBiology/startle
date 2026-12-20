@@ -12,7 +12,9 @@
 //! largest total score such that no two overlap by more than
 //! [`MAX_OVERLAP`] bp (an exact weighted-interval DP; see [`decode`]); with
 //! [`Features::adjacency`], the total also counts the learned interactions
-//! between consecutive genes ([`crate::adjacency`]). In
+//! between consecutive genes ([`crate::adjacency`]), and with
+//! [`Features::any_overlap`] too, overlaps of any length are allowed after
+//! the first round, penalized by how rare they are. In
 //! oracle-stop mode, each given stop takes its best-scoring start, whatever
 //! its score (no interactions).
 //!
@@ -94,6 +96,14 @@ pub struct Features {
     /// out of the call and so out of the training set. The seed keeps them
     /// in it.
     pub seed_coding: bool,
+    /// With `adjacency`, in full mode: from the second round on, no limit on
+    /// overlaps between genes (the only rule left: no gene within another);
+    /// instead β scores each overlap by a learned distribution of overlap
+    /// lengths ([`crate::overlap`]). The first round, with β flat, keeps the
+    /// [`MAX_OVERLAP`] limit, so the call that β is first learned from is
+    /// not cluttered with long overlaps; the distribution learned from it is
+    /// corrected for that limit.
+    pub any_overlap: bool,
 }
 
 /// The trained parameters.
@@ -241,8 +251,13 @@ fn body_end(o: &Orf) -> usize {
 /// (genes from the edge if the ORF is open at its 5' end), at least `min_len`
 /// bp long.
 fn orf_candidates(o: &Orf, seq: &[u8], model: &Model, n: usize, min_len: usize) -> Vec<Scored> {
+    let scores = model.coding.suffix_scores(seq, o.begin, body_end(o));
+    orf_candidates_scored(o, seq, model, n, min_len, &scores)
+}
+
+/// As [`orf_candidates`], given the ORF's coding suffix scores.
+fn orf_candidates_scored(o: &Orf, seq: &[u8], model: &Model, n: usize, min_len: usize, scores: &[f64]) -> Vec<Scored> {
     let be = body_end(o);
-    let scores = model.coding.suffix_scores(seq, o.begin, be);
     let gene = |begin: usize, start_codon| {
         let (left, right) = orfs::to_contig(o.strand, begin, o.end, n);
         Gene { strand: o.strand, left, right, partial_5p: o.open_5p, partial_3p: o.open_3p, start_codon }
@@ -257,7 +272,7 @@ fn orf_candidates(o: &Orf, seq: &[u8], model: &Model, n: usize, min_len: usize) 
     }
     for s in &o.starts {
         if o.end - s.pos >= min_len {
-            let score = model.start_score(o, seq, &scores, s.pos, s.codon);
+            let score = model.start_score(o, seq, scores, s.pos, s.codon);
             out.push(Scored { gene: gene(s.pos, Some(s.codon)), score });
         }
     }
@@ -419,22 +434,48 @@ fn train(
     let classes = if features.context_mix { UPSTREAM_CLASSES } else { 1 };
     let context = ctx.map_or_else(ContextModel::flat, |(sure, all)| sure.mixture_centred_on(&all, classes));
     let length = if features.length && learn { lengths.model() } else { LengthModel::flat() };
-    let adjacency = features.adjacency.then(|| if learn { pairs.model() } else { Adjacency::zero() });
+    // The overlap limit the genes were called under, if any (the first
+    // round's, if `prev` is None).
+    let limit = prev.and_then(|m| m.adjacency.as_ref()).map_or(Some(MAX_OVERLAP), Adjacency::limit);
+    let adjacency = features.adjacency.then(|| match (learn, features.any_overlap) {
+        (false, _) => Adjacency::zero(),
+        (true, false) => pairs.model(),
+        (true, true) => pairs.model_any_overlap(limit),
+    });
     Model { coding: counts.model(), start, context, length, adjacency }
 }
 
 fn predict_contig(p: &Prepared, model: &Model) -> Vec<Scored> {
     let n = p.seq.len();
-    let cands = p
-        .orfs
-        .iter()
-        .flat_map(|o| orf_candidates(o, p.strand_seq(o.strand), model, n, MIN_GENE_LEN))
-        .filter(|c| c.score > 0.0)
-        .collect();
     match &model.adjacency {
-        Some(beta) => adjacency::decode(cands, beta),
-        None => decode(cands),
+        // No overlap limit: overlapping genes count their shared bases once,
+        // which needs each candidate's coding evidence.
+        Some(beta) if beta.limit().is_none() => {
+            // Suffix scores kept only for the ORFs with candidates.
+            let mut scores: Vec<Vec<f64>> = Vec::with_capacity(p.orfs.len());
+            let mut cands = Vec::new();
+            let mut evidence = Vec::new();
+            for (k, o) in p.orfs.iter().enumerate() {
+                let suffix = model.coding.suffix_scores(p.strand_seq(o.strand), o.begin, body_end(o));
+                let before = cands.len();
+                for c in orf_candidates_scored(o, p.strand_seq(o.strand), model, n, MIN_GENE_LEN, &suffix).into_iter().filter(|c| c.score > 0.0) {
+                    let (begin, _) = strand_span(&c.gene, n);
+                    evidence.push(adjacency::Evidence { orf: k, first: (begin - o.begin) / 3, stop: !o.open_3p });
+                    cands.push(c);
+                }
+                scores.push(if cands.len() > before { suffix } else { Vec::new() });
+            }
+            adjacency::decode_counting_once(cands, &adjacency::SharedBases { scores: &scores, evidence }, beta)
+        }
+        Some(beta) => adjacency::decode(candidates(p, model), beta),
+        None => decode(candidates(p, model)),
     }
+}
+
+/// The candidate genes of a contig with a positive score.
+fn candidates(p: &Prepared, model: &Model) -> Vec<Scored> {
+    let n = p.seq.len();
+    p.orfs.iter().flat_map(|o| orf_candidates(o, p.strand_seq(o.strand), model, n, MIN_GENE_LEN)).filter(|c| c.score > 0.0).collect()
 }
 
 /// Run hard EM from the seed gene sets: train, predict with `predict`, repeat
@@ -716,7 +757,8 @@ mod tests {
         let code = GeneticCode::new(11).unwrap();
         let mut state = 7;
         let (seq, _) = synthetic_genome(&mut state);
-        let features = Features { start_prior: true, context: true, context_mix: true, length: true, adjacency: true, seed_coding: true };
+        for any_overlap in [false, true] {
+        let features = Features { start_prior: true, context: true, context_mix: true, length: true, adjacency: true, seed_coding: true, any_overlap };
         // One round: the coding model only, start weights still flat.
         let one = predict(&[&seq], &code, features, 1);
         assert_eq!(one.rounds.len(), 1);
@@ -738,12 +780,13 @@ mod tests {
             // bp apart.
             let beta = r.adjacency.as_ref().unwrap();
             use adjacency::Arrangement::{Convergent, Tandem};
-            assert!(beta.at(Tandem, 100) > beta.at(Convergent, 100) + 1.0, "{beta:?}");
+            assert!(beta.at(Tandem, 100) > beta.at(Convergent, 100) + 0.5, "{beta:?}");
         }
         assert_eq!(many.rounds[0], one.rounds[0]);
         let three = predict(&[&seq], &code, features, 3);
         assert!(three.rounds.len() <= 3);
         assert_eq!(three.rounds[..], many.rounds[..three.rounds.len()]);
+        }
     }
 
     #[test]

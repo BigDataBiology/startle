@@ -644,10 +644,108 @@ Pooled, against Prodigal (benchmark at `3bccbd0` for Prodigal): misses
 *T. bispora*, *M. paludicola*) also lose some precision: the seed's long
 ORFs include some shadow and non-coding ones.
 
+#### Overlaps of any length, learned (`-overlap`)
+
+*Added 2026-12-20.* `--model coding-start-context-mix-length-beta-seed-overlap`
+(`Features::any_overlap`; `src/overlap.rs`) drops the hard 60 bp limit on
+overlaps after the first round. The first round, with β flat, keeps it (the
+training wheels), so the call β is first learned from is not cluttered with
+long overlaps. After that the only hard rule is the chain's own: no gene
+within another (no shared end, no containment).
+
+What it is for: on the reference annotations of the 23 genomes, 236 of
+~66,000 consecutive gene pairs overlap by more than 60 bp (137 tandem, 76
+tail to tail, 23 head to head; up to 446 bp), so 467 reference genes are in
+such a pair. `-beta-seed` misses 121 of them, Prodigal (200 bp limit at
+opposite-strand 3′ ends) 50.
+
+The model, three parts, no bins or thresholds:
+
+- **A learned distribution of overlap lengths**, per arrangement: the
+  per-length counts of the previous round's call, shrunk towards one smooth
+  shape `G`, a mixture of two geometric distributions (coupling overlaps and
+  longer ones) fitted to the overlaps of all arrangements (head-to-head ones
+  are a handful per genome, too few for a tail of their own). The shrinkage
+  `c` maximizes the leave-one-out likelihood of the counts. `G` gives the
+  tail beyond the longest overlap seen; the counts keep the sharp
+  structure (the 4 bp `ATGA` spike; no tandem overlaps of a multiple of 3).
+  Learned from the first round's limited call, `G` is fitted as truncated
+  at 60 bp (EM, with the unseen overlaps filled in), and the lengths beyond
+  take `G`'s own probability. β for an overlap of `o` bp is the log ratio of
+  the pairs' expected share at that arrangement and length to the null's
+  count at distance 0, extended flat to overlaps, so β's slope over overlaps
+  is the distribution's. The spacing part of β is as before, with the null
+  on distances ≥ 0.
+- **Count shared bases once.** α sums each gene's coding evidence over its
+  whole length, so two overlapping genes both claim the shared bases. For
+  consecutive genes overlapping by `o` bp, the decoder takes off the smaller
+  of the two genes' coding scores over those bases (in whole codons, from
+  the ORFs' suffix scores), so the better of the two explains them. Still an
+  exact first-order chain.
+- **Leave one out in the probability itself.** β uses
+  `(n_o − 1 + c·G(o)) / (V − 1 + c)`, not `n_o`: the next round re-scores
+  mostly the same pairs, so with `n_o` each pair counts as evidence for
+  itself.
+
+The last two were not in the first version, and each was needed. With the
+learned distribution alone, false positives went from 2,734 to 17,875
+(*P. fluorescens* 272 → 5,397): antisense shadow ORFs nearly wholly inside
+a real gene (median 94% of the shorter gene), which in high-GC genomes score
+positive, entered once the limit was gone, and the learned tail grew round
+after round to match (long-component mean 200–500 bp). The 60 bp limit had
+been a crude guard against that double counting. Counting the shared bases
+once brought them to 2,972 (misses 1,820). The rest was self-support: a
+shadow called in one round was counted at its own length, so the next round
+gave it about 1/V whatever the length (a 1,140 bp tail-to-tail overlap on
+*H. salinarum* cost −2.45 nats). With leave-one-out: 2,721. The learned
+long-overlap means are then 15 (*E. coli*) to 64 bp (*T. bispora*), and a
+100 bp overlap costs −5.6 (Mtb, tail to tail) to −16 nats.
+
+Against `-beta-seed` (startle binaries run outside Jug on the 23 genomes,
+full mode, pooled): misses 1,894 → 1,841, false positives 2,734 → 2,721, 3′
+sensitivity 97.16 → 97.24%, precision 95.95 → 95.97%; starts 3,813 / 4,008 →
+3,813 / 4,012 verified (95.13 → 95.04%: the 4 genes found have wrong
+starts), 17,726 / 18,551 → 17,747 / 18,570 silver (95.55 → 95.57%). Genes
+gained through overlaps > 60 bp: 72 real, 59 false. The other models'
+output is unchanged (checked on all 23 genomes). Time +0–35% (*E. coli* 1.5
+→ 1.9 s, Mtb 3.1 → 3.2 s, *P. fluorescens* 2.3 → 3.1 s), peak memory
++35–40% (suffix scores kept for the ORFs with candidates; *E. coli* 41 → 55
+MB). Not yet benchmarked or timed through Jug. Per genome (as above):
+
+| Genome | sens. | prec. | FP | missed | starts |
+|---|---|---|---|---|---|
+| *E. coli* K-12 | 95.9 → 95.9 | 95.3 → 95.5 | 196 → 188 | 169 → 170 | 97.0 → 97.0 |
+| *M. tuberculosis* | 96.8 → 97.3 | 89.6 → 89.3 | 439 → 457 | 126 → 105 | 91.1 → 90.7 |
+| *R. denitrificans* | 97.1 → 97.2 | 97.6 → 97.6 | 95 → 94 | 116 → 113 | 97.5 → 97.1 |
+| *H. salinarum* | 96.8 → 96.7 | 93.9 → 94.1 | 174 → 167 | 89 → 91 | 96.2 → 96.4 |
+| *N. pharaonis* | 98.9 → 98.9 | 98.0 → 98.0 | 57 → 57 | 31 → 30 | 98.1 → 98.1 |
+| *Synechocystis* | 97.3 → 97.5 | 94.6 → 94.7 | 201 → 199 | 98 → 91 | 94.0 → 94.0 |
+| *B. subtilis* | 97.8 → 97.8 | 98.9 → 99.0 | 43 → 40 | 87 → 87 | – |
+| *C. crescentus* | 93.8 → 93.9 | 94.4 → 94.4 | 207 → 207 | 230 → 228 | – |
+| *M. genitalium* | 99.2 → 99.2 | 89.2 → 89.1 | 57 → 58 | 4 → 4 | – |
+| *P. fluorescens* | 96.8 → 96.8 | 94.9 → 94.6 | 272 → 285 | 168 → 168 | – |
+| *S. aureus* | 98.5 → 98.4 | 96.7 → 96.8 | 84 → 82 | 37 → 39 | – |
+| *C. jejuni* | 97.1 → 97.3 | 94.5 → 94.4 | 91 → 93 | 46 → 44 | – |
+| *B. fragilis* | 96.8 → 96.8 | 98.1 → 98.1 | 78 → 80 | 136 → 137 | 97.2 → 97.2 |
+| *P. gingivalis* | 90.2 → 90.3 | 95.8 → 95.8 | 77 → 76 | 188 → 187 | 96.3 → 96.2 |
+| *G. forsetii* | 99.0 → 99.0 | 98.1 → 98.4 | 67 → 56 | 34 → 34 | 96.9 → 96.7 |
+| *F. psychrophilum* | 98.8 → 98.8 | 98.1 → 98.1 | 44 → 44 | 28 → 28 | 98.2 → 98.1 |
+| *C. glutamicum* | 96.8 → 96.9 | 98.0 → 98.1 | 59 → 58 | 97 → 94 | 95.1 → 95.1 |
+| *T. bispora* | 99.0 → 99.1 | 97.2 → 97.1 | 101 → 105 | 36 → 31 | 91.7 → 91.9 |
+| *B. aphidicola* | 99.6 → 99.6 | 93.8 → 94.3 | 37 → 34 | 2 → 2 | 95.6 → 96.2 |
+| *S. acidocaldarius* | 99.1 → 99.4 | 92.7 → 93.4 | 179 → 160 | 21 → 14 | 96.1 → 96.3 |
+| *A. camini* | 98.6 → 98.7 | 98.5 → 98.6 | 24 → 23 | 22 → 21 | 94.8 → 94.9 |
+| *P. abyssi* | 98.1 → 98.3 | 98.7 → 98.7 | 25 → 25 | 37 → 32 | 95.4 → 95.3 |
+| *M. paludicola* | 97.0 → 97.0 | 95.9 → 95.7 | 127 → 133 | 92 → 91 | 91.8 → 91.9 |
+
 Next for Phase 4: the false positives `-seed` adds on *H. salinarum*,
 *T. bispora* and *M. paludicola* (a cleaner seed, e.g. without ORFs that
-are another seed ORF's shadow?); second-order terms later; the overlap
-limit per arrangement is low priority.
+are another seed ORF's shadow?); second-order terms later. Not checked by
+the first-order chain with `-overlap`: genes that are not consecutive but
+overlap (the gene between them covered by both; design notes, "f r r").
+Also open: the spacing part of β still has fixed bins (10 bp up to 300 bp,
+one far weight); per-distance counts shrunk towards a smooth shape could
+replace them as they did the overlap bins.
 
 ### Phase 5: broaden
 
