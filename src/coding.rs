@@ -15,7 +15,7 @@
 //! score came out about twice as confident as it should: next to the
 //! [start-codon weights](crate::starts) it then pulled starts downstream.
 
-use crate::code::{GeneticCode, base_code, codon_index};
+use crate::code::{Encoded, GeneticCode, NO_BASE, codon_index};
 
 /// Number of hexamers: two codons, 64 × 64.
 pub const N_HEXAMERS: usize = 4096;
@@ -60,14 +60,19 @@ impl HexamerCounts {
     /// Count every hexamer of `seq` (all frames) as background. Call it on
     /// both strands.
     pub fn add_background(&mut self, seq: &[u8]) {
+        self.add_background_encoded(&Encoded::new(seq));
+    }
+
+    /// As [`Self::add_background`], on an encoded sequence.
+    pub fn add_background_encoded(&mut self, seq: &Encoded) {
         for i in 0..seq.len().saturating_sub(5) {
-            if let Some(h) = hexamer_index(seq, i) {
+            if let Some(h) = seq.hexamer(i) {
                 self.background[h] += 1;
             }
         }
         let mut prev: Option<usize> = None;
-        for &b in seq {
-            if let Some(bc) = base_code(b) {
+        for &bc in &seq.bases {
+            if bc != NO_BASE {
                 let u = bc as usize;
                 self.bg_bases[u] += 1;
                 if let Some(p) = prev {
@@ -83,9 +88,14 @@ impl HexamerCounts {
     /// Count the codon-aligned hexamers of a gene body `seq[begin..body_end]`
     /// (strand coordinates, without the stop codon) as coding.
     pub fn add_coding(&mut self, seq: &[u8], begin: usize, body_end: usize) {
+        self.add_coding_encoded(&Encoded::new(&seq[begin..body_end]), 0, body_end - begin);
+    }
+
+    /// As [`Self::add_coding`], on an encoded sequence.
+    pub fn add_coding_encoded(&mut self, seq: &Encoded, begin: usize, body_end: usize) {
         let mut i = begin;
         while i + 6 <= body_end {
-            if let Some(h) = hexamer_index(seq, i) {
+            if let Some(h) = seq.hexamer(i) {
                 self.coding[h] += 1;
             }
             i += 3;
@@ -148,7 +158,7 @@ impl HexamerCounts {
             first_b[h >> 6] += self.background[h] as f64 + 1.0;
         }
         let codon_llr: Vec<f64> = (0..64).map(|c| (first_c[c] / tc).ln() - (first_b[c] / tb).ln()).collect();
-        let transition_llr = hexamer_llr.iter().enumerate().map(|(h, &l)| l - codon_llr[h >> 6]).collect();
+        let transition_llr: Vec<f64> = hexamer_llr.iter().enumerate().map(|(h, &l)| l - codon_llr[h >> 6]).collect();
         let bt = self.bg_bases.iter().sum::<u64>() as f64 + 4.0;
         let bg_bases = std::array::from_fn(|b| (self.bg_bases[b] as f64 + 1.0) / bt);
         let bg_dinucs = std::array::from_fn(|a| {
@@ -156,8 +166,8 @@ impl HexamerCounts {
             std::array::from_fn(|b| (self.bg_dinucs[a][b] as f64 + 1.0) / t)
         });
         CodingModel {
-            codon_llr,
-            transition_llr,
+            codon_llr: codon_llr.try_into().expect("64 codons"),
+            transition_llr: transition_llr.try_into().expect("4096 hexamers"),
             bg_bases,
             bg_dinucs,
             stops: [false; 64],
@@ -248,9 +258,9 @@ impl OrfSuffixScores {
 #[derive(Clone, Debug)]
 pub struct CodingModel {
     /// Per codon (0..64): `ln P(c)`.
-    codon_llr: Vec<f64>,
+    codon_llr: Box<[f64; 64]>,
     /// Per hexamer (see [`hexamer_index`]), codons `c c'`: `ln P(c' | c)`.
-    transition_llr: Vec<f64>,
+    transition_llr: Box<[f64; N_HEXAMERS]>,
     /// Genome background base and dinucleotide probabilities, for smoothing
     /// the local stop-free model.
     bg_bases: [f64; 4],
@@ -268,8 +278,8 @@ impl CodingModel {
         assert_eq!(codon_llr.len(), 64);
         assert_eq!(transition_llr.len(), N_HEXAMERS);
         CodingModel {
-            codon_llr,
-            transition_llr,
+            codon_llr: codon_llr.try_into().expect("64 codons"),
+            transition_llr: transition_llr.try_into().expect("4096 hexamers"),
             bg_bases: [0.25; 4],
             bg_dinucs: [[0.25; 4]; 4],
             stops: [false; 64],
@@ -309,16 +319,21 @@ impl CodingModel {
     /// under its own base and dinucleotide composition (smoothed towards the
     /// genome background by [`LOCAL_PRIOR`]).
     pub fn local_stopfree_rate(&self, seq: &[u8], begin: usize, body_end: usize, code: &GeneticCode) -> f64 {
+        self.local_stopfree_rate_encoded(&Encoded::new(&seq[begin..body_end]), 0, body_end - begin, code)
+    }
+
+    /// As [`Self::local_stopfree_rate`], on an encoded sequence.
+    pub fn local_stopfree_rate_encoded(&self, seq: &Encoded, begin: usize, body_end: usize, code: &GeneticCode) -> f64 {
         let stops = std::array::from_fn(|c| code.is_stop(c));
         self.local_stopfree_rate_with_stops(seq, begin, body_end, &stops)
     }
 
-    fn local_stopfree_rate_with_stops(&self, seq: &[u8], begin: usize, body_end: usize, stops: &[bool; 64]) -> f64 {
+    fn local_stopfree_rate_with_stops(&self, seq: &Encoded, begin: usize, body_end: usize, stops: &[bool; 64]) -> f64 {
         let mut cnt = [0.0f64; 4];
         let mut di = [[0.0f64; 4]; 4];
         let mut prev: Option<usize> = None;
-        for &b in &seq[begin..body_end] {
-            if let Some(bc) = base_code(b) {
+        for &bc in &seq.bases[begin..body_end] {
+            if bc != NO_BASE {
                 let u = bc as usize;
                 cnt[u] += 1.0;
                 if let Some(p) = prev {
@@ -348,7 +363,12 @@ impl CodingModel {
     /// Per-ORF suffix scores: typical chain plus (when enabled) local
     /// dinucleotide stop-free rate.
     pub fn orf_suffix_scores(&self, seq: &[u8], begin: usize, body_end: usize) -> OrfSuffixScores {
-        let typical = self.suffix_scores(seq, begin, body_end);
+        self.orf_suffix_scores_encoded(&Encoded::new(&seq[begin..body_end]), 0, body_end - begin)
+    }
+
+    /// As [`Self::orf_suffix_scores`], on an encoded sequence.
+    pub fn orf_suffix_scores_encoded(&self, seq: &Encoded, begin: usize, body_end: usize) -> OrfSuffixScores {
+        let typical = self.suffix_scores_encoded(seq, begin, body_end);
         if !self.ln_1m_pi.is_finite() {
             return OrfSuffixScores::plain(typical);
         }
@@ -364,17 +384,32 @@ impl CodingModel {
     /// `(body_end - begin) / 3 + 1` elements, the last (an empty gene) zero.
     /// `body_end - begin` must be a multiple of 3.
     pub fn suffix_scores(&self, seq: &[u8], begin: usize, body_end: usize) -> Vec<f64> {
+        self.suffix_scores_encoded(&Encoded::new(&seq[begin..body_end]), 0, body_end - begin)
+    }
+
+    /// As [`Self::suffix_scores`], on an encoded sequence.
+    pub fn suffix_scores_encoded(&self, seq: &Encoded, begin: usize, body_end: usize) -> Vec<f64> {
         debug_assert_eq!((body_end - begin) % 3, 0);
         let n = (body_end - begin) / 3;
         let mut out = vec![0.0; n + 1];
+        if n == 0 {
+            return out;
+        }
+        // The codons of the body, `codons[3k]` the k-th.
+        let codons = &seq.codons[begin..body_end - 2];
+        let (codon_llr, transition_llr) = (&*self.codon_llr, &*self.transition_llr);
         // Sum of the transitions from codon k on.
         let mut transitions = 0.0;
-        for k in (0..n).rev() {
-            let i = begin + 3 * k;
-            if i + 6 <= body_end {
-                transitions += hexamer_index(seq, i).map_or(0.0, |h| self.transition_llr[h]);
+        let last = codons[3 * (n - 1)];
+        out[n - 1] = transitions + if last == crate::code::NO_CODON { 0.0 } else { codon_llr[last as usize & 63] };
+        for k in (0..n - 1).rev() {
+            let (a, b) = (codons[3 * k], codons[3 * k + 3]);
+            if (a | b) & crate::code::NO_CODON == 0 {
+                transitions += transition_llr[((a as usize & 63) << 6) | (b as usize & 63)];
+            } else {
+                transitions += 0.0;
             }
-            out[k] = transitions + codon_index(seq, i).map_or(0.0, |c| self.codon_llr[c]);
+            out[k] = transitions + if a == crate::code::NO_CODON { 0.0 } else { codon_llr[a as usize & 63] };
         }
         out
     }

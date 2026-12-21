@@ -70,8 +70,9 @@ const MIXTURE_ITERATIONS: usize = 30;
 /// A start's window as base indices, [`NONE`] where there is no base.
 type Window = [u8; LEN];
 
-/// No base at a window slot: off the sequence, or not A/C/G/T.
-const NONE: u8 = 4;
+/// No base at a window slot: off the sequence, or not A/C/G/T (the same
+/// code as in an encoded sequence).
+const NONE: u8 = crate::code::NO_BASE;
 
 /// The position of window slot `k` for a start codon at `pos` (strand
 /// coordinates), if it is on the sequence (of length `n`).
@@ -102,6 +103,19 @@ fn window_array(seq: &[u8], pos: usize) -> Window {
         w[k] = b as u8;
     }
     w
+}
+
+/// The window around a start at `pos`, from an encoded sequence's bases
+/// ([`crate::code::Encoded::bases`]): as [`window_array`] on the sequence.
+fn window_encoded(bases: &[u8], pos: usize) -> Window {
+    if pos >= UP && pos + 3 + DOWN <= bases.len() {
+        let mut w = [NONE; LEN];
+        w[..UP].copy_from_slice(&bases[pos - UP..pos]);
+        w[UP..].copy_from_slice(&bases[pos + 3..pos + 3 + DOWN]);
+        w
+    } else {
+        std::array::from_fn(|k| slot(pos, k, bases.len()).map_or(NONE, |p| bases[p]))
+    }
 }
 
 /// The sum of per-slot log probabilities `lp` over `slots` of window `x`.
@@ -165,17 +179,23 @@ impl ContextCounts {
     /// (the candidates it was chosen over). A gene without a start codon (`None`,
     /// 5' partial) is not counted.
     pub fn add(&mut self, seq: &[u8], orf: &Orf, chosen: Option<usize>, min_len: usize) {
+        self.add_encoded(&crate::code::Encoded::new(seq).bases, orf, chosen, min_len);
+    }
+
+    /// As [`Self::add`], given the bases of the encoded sequence
+    /// ([`crate::code::Encoded::bases`]).
+    pub fn add_encoded(&mut self, bases: &[u8], orf: &Orf, chosen: Option<usize>, min_len: usize) {
         let Some(chosen) = chosen else { return };
         self.n_chosen += 1;
-        let w = window_array(seq, chosen);
+        let w = window_encoded(bases, chosen);
         for (k, &b) in w.iter().enumerate().filter(|(_, b)| **b != NONE) {
             self.chosen[k][b as usize] += 1;
         }
         self.windows.push(w);
         for s in orf.starts.iter().filter(|s| s.pos != chosen && orf.end - s.pos >= min_len) {
             let other = if s.pos < chosen { &mut self.upstream } else { &mut self.downstream };
-            for (k, b) in window(seq, s.pos) {
-                other[k][b] += 1;
+            for (k, &b) in window_encoded(bases, s.pos).iter().enumerate().filter(|(_, b)| **b != NONE) {
+                other[k][b as usize] += 1;
             }
         }
     }
@@ -238,29 +258,37 @@ impl ContextCounts {
         for (rank, &i) in order.iter().enumerate() {
             resp[i][rank * classes / n] = 1.0;
         }
-        let mut comps = Vec::new();
+        let mut comps: Vec<(f64, Vec<[f64; 4]>)> = Vec::new();
+        let mut counts = vec![vec![[0.0f64; 4]; UP]; classes];
+        let mut shares = vec![0.0f64; classes];
+        let mut l = vec![0.0f64; classes];
         for iteration in 0..=MIXTURE_ITERATIONS {
             // M step: each class's share and upstream base distributions,
-            // with a pseudocount of one.
-            comps = (0..classes)
-                .map(|c| {
-                    let mut counts = vec![[1.0f64; 4]; UP];
-                    let mut share = 0.0;
-                    for (x, r) in self.windows.iter().zip(&resp) {
-                        share += r[c];
-                        for k in (0..UP).filter(|&k| x[k] != NONE) {
-                            counts[k][x[k] as usize] += r[c];
-                        }
+            // with a pseudocount of one. All classes in one pass over the
+            // windows (each sum still in window order).
+            for (cs, sh) in counts.iter_mut().zip(&mut shares) {
+                cs.iter_mut().for_each(|c| *c = [1.0; 4]);
+                *sh = 0.0;
+            }
+            for (x, r) in self.windows.iter().zip(&resp) {
+                for c in 0..classes {
+                    let rc = r[c];
+                    shares[c] += rc;
+                    let cs = &mut counts[c];
+                    for k in (0..UP).filter(|&k| x[k] != NONE) {
+                        cs[k][x[k] as usize & 3] += rc;
                     }
-                    (((share + 1.0) / (n + classes) as f64).ln(), log_probs(&counts))
-                })
-                .collect::<Vec<_>>();
+                }
+            }
+            comps = counts.iter().zip(&shares).map(|(cs, &share)| (((share + 1.0) / (n + classes) as f64).ln(), log_probs(cs))).collect();
             if iteration == MIXTURE_ITERATIONS {
                 break;
             }
             // E step: each start's posterior over the classes.
             for (x, r) in self.windows.iter().zip(resp.iter_mut()) {
-                let l: Vec<f64> = comps.iter().map(|(lw, lp)| lw + log_lik(lp, x, 0..UP)).collect();
+                for (l, (lw, lp)) in l.iter_mut().zip(&comps) {
+                    *l = lw + log_lik(lp, x, 0..UP);
+                }
                 let z = log_sum_exp(l.iter().copied());
                 for (r, l) in r.iter_mut().zip(&l) {
                     *r = (l - z).exp();
@@ -328,6 +356,32 @@ impl ContextModel {
         if self.w.is_empty() {
             return 0.0;
         }
+        self.weight_of(&window_array(seq, pos))
+    }
+
+    /// As [`Self::weight`], given the bases of the encoded sequence
+    /// ([`crate::code::Encoded::bases`]).
+    #[inline]
+    pub fn weight_encoded(&self, bases: &[u8], pos: usize) -> f64 {
+        if self.w.is_empty() {
+            return 0.0;
+        }
+        self.weight_of(&window_encoded(bases, pos))
+    }
+
+    /// The (centred) weight of a window.
+    fn weight_of(&self, x: &Window) -> f64 {
+        if self.mixture.is_some() {
+            return self.window_weight(x) - self.offset;
+        }
+        log_lik(&self.w, x, 0..LEN) - self.offset
+    }
+
+    #[cfg(test)]
+    fn weight_direct(&self, seq: &[u8], pos: usize) -> f64 {
+        if self.w.is_empty() {
+            return 0.0;
+        }
         if self.mixture.is_some() {
             return self.window_weight(&window_array(seq, pos)) - self.offset;
         }
@@ -343,7 +397,25 @@ impl ContextModel {
     /// The uncentred weight of a window, for a mixture model.
     fn window_weight(&self, x: &Window) -> f64 {
         let m = self.mixture.as_ref().expect("a mixture model");
-        let up = log_sum_exp(m.classes.iter().map(|(lw, lp)| lw + log_lik(lp, x, 0..UP))) - log_lik(&m.other, x, 0..UP);
+        if let [(lw0, lp0), (lw1, lp1)] = &m.classes[..] {
+            // Two classes: the three upstream sums in one pass (each in slot
+            // order, as `log_lik`'s).
+            let (lp0, lp1, other) = (&lp0[..UP], &lp1[..UP], &m.other[..UP]);
+            let (mut s0, mut s1, mut so) = (-0.0f64, -0.0f64, -0.0f64);
+            for k in 0..UP {
+                let b = x[k];
+                if b != NONE {
+                    let b = b as usize & 3;
+                    s0 += lp0[k][b];
+                    s1 += lp1[k][b];
+                    so += other[k][b];
+                }
+            }
+            let up = log_sum_exp([lw0 + s0, lw1 + s1].into_iter()) - so;
+            return up + log_lik(&self.w, x, UP..LEN);
+        }
+        let l: Vec<f64> = m.classes.iter().map(|(lw, lp)| lw + log_lik(lp, x, 0..UP)).collect();
+        let up = log_sum_exp(l.iter().copied()) - log_lik(&m.other, x, 0..UP);
         up + log_lik(&self.w, x, UP..LEN)
     }
 }
@@ -510,5 +582,46 @@ mod tests {
         // Centred: the training starts average zero.
         let mean = counts.windows.iter().map(|x| mix.window_weight(x)).sum::<f64>() / counts.windows.len() as f64;
         assert!((mean - mix.offset).abs() < 1e-9);
+    }
+
+    /// The encoded-sequence paths (counting and weights) give exactly what
+    /// the direct ones do, also at the sequence edges and around ambiguous
+    /// bases, and the two-class fast path exactly the general formula.
+    #[test]
+    fn encoded_paths_match_direct_ones() {
+        let mut state = 11u64;
+        let mut seq: Vec<u8> = (0..3000)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                b"ACGTACGTACGTACGTN"[((state >> 33) % 17) as usize]
+            })
+            .collect();
+        seq[1500..1510].fill(b'N');
+        let code = crate::code::GeneticCode::new(11).unwrap();
+        let enc = crate::code::Encoded::new(&seq);
+        let (mut direct, mut encoded) = (ContextCounts::new(), ContextCounts::new());
+        for o in crate::orfs::orfs_on_strand(&seq, crate::orfs::Strand::Forward, &code, 0) {
+            for s in o.starts.iter().step_by(3) {
+                direct.add(&seq, &o, Some(s.pos), 0);
+                encoded.add_encoded(&enc.bases, &o, Some(s.pos), 0);
+            }
+        }
+        assert!(direct.n_chosen > 50);
+        assert_eq!((&direct.chosen, &direct.upstream, &direct.downstream), (&encoded.chosen, &encoded.upstream, &encoded.downstream));
+        assert_eq!(direct.windows, encoded.windows);
+        for model in [direct.model(), direct.mixture_centred_on(&direct, 2), direct.mixture_centred_on(&direct, 3)] {
+            for pos in 0..seq.len() - 2 {
+                let w = model.weight_direct(&seq, pos);
+                assert_eq!(model.weight(&seq, pos).to_bits(), w.to_bits(), "{pos}");
+                assert_eq!(model.weight_encoded(&enc.bases, pos).to_bits(), w.to_bits(), "{pos}");
+                if let Some(m) = &model.mixture {
+                    let x = window_array(&seq, pos);
+                    let general = log_sum_exp(m.classes.iter().map(|(lw, lp)| lw + log_lik(lp, &x, 0..UP)))
+                        - log_lik(&m.other, &x, 0..UP)
+                        + log_lik(&model.w, &x, UP..LEN);
+                    assert_eq!(model.window_weight(&x).to_bits(), general.to_bits(), "{pos}");
+                }
+            }
+        }
     }
 }
