@@ -21,7 +21,7 @@ Prodigal's on some benchmark genomes and still worse on others. See
 Released versions have prebuilt binaries for Linux (x86-64 and ARM64; the
 `x86_64-unknown-linux-musl` one is static and runs on any Linux, but is about
 10–20% slower) and macOS (Apple silicon and Intel) on the
-[releases page](https://github.com/luispedro/startle/releases).
+[releases page](https://github.com/BigDataBiology/startle/releases).
 
 To build from source:
 
@@ -73,7 +73,7 @@ for.
 ## Benchmark
 
 startle is evaluated in a separate repository,
-[startle-benchmarks](https://github.com/luispedro/startle-benchmarks), which
+[startle-benchmarks](https://github.com/BigDataBiology/startle-benchmarks), which
 includes this one as a git submodule and compares it with Prodigal, pyrodigal,
 Balrog and deeprok on genomes with experimentally verified start sites, and
 tests its choice of translation table on metagenome-assembled genomes.

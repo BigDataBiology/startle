@@ -4,7 +4,7 @@
 and `docs/design-notes.md` for the modelling background.*
 
 Every step is scored with the benchmark in
-[startle-benchmarks](https://github.com/luispedro/startle-benchmarks), which
+[startle-benchmarks](https://github.com/BigDataBiology/startle-benchmarks), which
 has the datasets, metrics and the plan for the benchmark itself. Phase 0
 (scaffolding) and Phase 1 (benchmark MVP) are described there.
 
