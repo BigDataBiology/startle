@@ -38,7 +38,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::baseline::{self, Gene, MAX_OVERLAP, MIN_GENE_LEN, StartRule};
 use crate::code::{GeneticCode, codon_index};
-use crate::coding::{CodingModel, HexamerCounts};
+use crate::coding::{CodingModel, HexamerCounts, OrfSuffixScores, log_sum_exp2};
 use crate::orfs::{self, Orf, StopSite, Strand, reverse_complement};
 use crate::starts::{self, StartCounts, StartPrior};
 use crate::context::{ContextCounts, ContextModel, UPSTREAM_CLASSES};
@@ -112,6 +112,11 @@ pub struct Features {
     /// the genome's own mean non-overlapping intergenic distance, subtracted
     /// once on overlaps), and clamps shared coding subtraction to ≥ 0.
     pub generative: bool,
+    /// Mix the typical coding chain with a local-dinucleotide stop-free
+    /// atypical coding class (`ln(pi * e^typical + (1 - pi) * e^stopfree)`),
+    /// with `pi` learned per genome via 1D EM on complete genes at or above
+    /// the median length.
+    pub stopfree: bool,
 }
 
 /// The trained parameters.
@@ -141,7 +146,7 @@ struct Model {
 impl Model {
     /// The score of the gene of ORF `o` (on `seq`, its strand) starting at
     /// `pos` with `codon`, given the ORF's coding `scores`.
-    fn start_score(&self, o: &Orf, seq: &[u8], scores: &[f64], pos: usize, codon: crate::code::StartCodon) -> f64 {
+    fn start_score(&self, o: &Orf, seq: &[u8], scores: &OrfSuffixScores, pos: usize, codon: crate::code::StartCodon) -> f64 {
         let k = (pos - o.begin) / 3;
         let codons = (body_end(o) - pos) / 3;
         if self.generative_active {
@@ -153,14 +158,14 @@ impl Model {
             let bp = o.end - pos;
             self.gene_prior
                 + self.saved_ig_per_bp * bp as f64
-                + scores[k]
+                + scores.score_at(k)
                 + self.start.uncentred_weight(Some(codon))
                 + self.start_presence
                 + stop_w
                 + self.context.weight(seq, pos)
                 + self.length.uncentred_weight(codons, o.open_3p)
         } else {
-            scores[k] + self.start.weight(Some(codon)) + self.context.weight(seq, pos) + self.length.weight(codons, o.open_3p)
+            scores.score_at(k) + self.start.weight(Some(codon)) + self.context.weight(seq, pos) + self.length.weight(codons, o.open_3p)
         }
     }
 }
@@ -212,6 +217,9 @@ pub struct Round {
     /// The interactions between consecutive genes the round predicted with
     /// (None without them; all zero while flat).
     pub adjacency: Option<Adjacency>,
+    /// The typical-coding mixture share `pi` when the stop-free atypical class
+    /// is active (None otherwise).
+    pub typical_share: Option<f64>,
 }
 
 impl Round {
@@ -236,6 +244,7 @@ fn round_stats(prepared: &[Prepared], genes: &[Vec<Scored>], prev: &[Vec<Scored>
         context_classes: model.context.class_shares(),
         length: model.length.params().map(|(mu, sigma)| (mu.exp(), sigma)),
         adjacency: model.adjacency.clone(),
+        typical_share: model.coding.typical_share(),
     };
     for (i, (p, gs)) in prepared.iter().zip(genes).enumerate() {
         let n = p.seq.len();
@@ -289,12 +298,12 @@ fn body_end(o: &Orf) -> usize {
 /// (genes from the edge if the ORF is open at its 5' end), at least `min_len`
 /// bp long.
 fn orf_candidates(o: &Orf, seq: &[u8], model: &Model, n: usize, min_len: usize) -> Vec<Scored> {
-    let scores = model.coding.suffix_scores(seq, o.begin, body_end(o));
+    let scores = model.coding.orf_suffix_scores(seq, o.begin, body_end(o));
     orf_candidates_scored(o, seq, model, n, min_len, &scores)
 }
 
 /// As [`orf_candidates`], given the ORF's coding suffix scores.
-fn orf_candidates_scored(o: &Orf, seq: &[u8], model: &Model, n: usize, min_len: usize, scores: &[f64]) -> Vec<Scored> {
+fn orf_candidates_scored(o: &Orf, seq: &[u8], model: &Model, n: usize, min_len: usize, scores: &OrfSuffixScores) -> Vec<Scored> {
     let be = body_end(o);
     let gene = |begin: usize, start_codon| {
         let (left, right) = orfs::to_contig(o.strand, begin, o.end, n);
@@ -312,11 +321,11 @@ fn orf_candidates_scored(o: &Orf, seq: &[u8], model: &Model, n: usize, min_len: 
                 };
                 model.gene_prior
                     + model.saved_ig_per_bp * (o.end - o.begin) as f64
-                    + scores[0]
+                    + scores.score_at(0)
                     + stop_w
                     + model.length.uncentred_weight(codons, true)
             } else {
-                scores[0] + model.length.weight(codons, true)
+                scores.score_at(0) + model.length.weight(codons, true)
             };
             out.push(Scored { gene: gene(o.begin, None), score });
         }
@@ -403,7 +412,7 @@ fn background(prepared: &[Prepared]) -> HexamerCounts {
 /// least [`CONFIDENT_MARGIN`] above every other start of `o` that gives a gene
 /// at least `min_len` bp long, under `model`. Always true if it has no rival.
 fn confident(o: &Orf, seq: &[u8], model: &Model, chosen: usize, min_len: usize) -> bool {
-    let scores = model.coding.suffix_scores(seq, o.begin, body_end(o));
+    let scores = model.coding.orf_suffix_scores(seq, o.begin, body_end(o));
     let score = |pos: usize, codon| model.start_score(o, seq, &scores, pos, codon);
     let mut own = None;
     let mut rival = f64::NEG_INFINITY;
@@ -415,6 +424,57 @@ fn confident(o: &Orf, seq: &[u8], model: &Model, chosen: usize, min_len: usize) 
         }
     }
     own.is_some_and(|own| own - rival >= CONFIDENT_MARGIN)
+}
+
+/// Estimate the typical-coding mixture share `pi` by 1D EM (with a Jeffreys
+/// +0.5 pseudocount per class) on the complete genes of `genes` at or above
+/// their median length. Using a uniform length cutoff avoids both short false
+/// positives (self-support) and GC selection bias.
+fn estimate_typical_share(coding: &CodingModel, code: &GeneticCode, prepared: &[Prepared], genes: &[Vec<Scored>]) -> f64 {
+    let mut lens: Vec<usize> = genes
+        .iter()
+        .flat_map(|gs| gs.iter().map(|s| &s.gene))
+        .filter(|g| !g.partial_5p && !g.partial_3p)
+        .map(|g| g.len().saturating_sub(3) / 3)
+        .collect();
+    if lens.len() < crate::length::MIN_GENES {
+        return 0.999;
+    }
+    lens.sort_unstable();
+    let median_codons = lens[lens.len() / 2];
+    let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(lens.len() / 2 + 1);
+    for (p, gs) in prepared.iter().zip(genes) {
+        let n = p.seq.len();
+        for g in gs.iter().map(|s| &s.gene).filter(|g| !g.partial_5p && !g.partial_3p) {
+            let (a, b) = strand_span(g, n);
+            let codons = (b - 3 - a) / 3;
+            if codons < median_codons {
+                continue;
+            }
+            let seq = p.strand_seq(g.strand);
+            let typ = coding.suffix_scores(seq, a, b - 3)[0];
+            let sf = codons as f64 * coding.local_stopfree_rate(seq, a, b - 3, code);
+            pairs.push((typ, sf));
+        }
+    }
+    if pairs.len() < 10 {
+        return 0.999;
+    }
+    let m = pairs.len() as f64;
+    let mut pi = 0.98f64;
+    for _ in 0..50 {
+        let lp = pi.ln();
+        let l1p = (1.0 - pi).ln();
+        let mut sum_typ = 0.0;
+        for &(typ, sf) in &pairs {
+            let a = lp + typ;
+            let b = l1p + sf;
+            let z = log_sum_exp2(a, b);
+            sum_typ += (a - z).exp();
+        }
+        pi = ((sum_typ + 0.5) / (m + 1.0)).clamp(0.5, 1.0 - 1e-6);
+    }
+    pi
 }
 
 /// Train on `genes` (per contig): counts their bodies as coding, on top of
@@ -525,8 +585,13 @@ fn train(
         (true, false) => pairs.model(),
         (true, true) => pairs.model_any_overlap(limit),
     });
+    let mut coding = counts.model();
+    if features.stopfree {
+        let pi = estimate_typical_share(&coding, code, prepared, genes);
+        coding.set_stopfree(code, pi);
+    }
     Model {
-        coding: counts.model(),
+        coding,
         start,
         stop_w,
         generative_active,
@@ -547,18 +612,18 @@ fn predict_contig(p: &Prepared, model: &Model) -> Vec<Scored> {
         // which needs each candidate's coding evidence.
         Some(beta) if beta.limit().is_none() => {
             // Suffix scores kept only for the ORFs with candidates.
-            let mut scores: Vec<Vec<f64>> = Vec::with_capacity(p.orfs.len());
+            let mut scores: Vec<OrfSuffixScores> = Vec::with_capacity(p.orfs.len());
             let mut cands = Vec::new();
             let mut evidence = Vec::new();
             for (k, o) in p.orfs.iter().enumerate() {
-                let suffix = model.coding.suffix_scores(p.strand_seq(o.strand), o.begin, body_end(o));
+                let suffix = model.coding.orf_suffix_scores(p.strand_seq(o.strand), o.begin, body_end(o));
                 let before = cands.len();
                 for c in orf_candidates_scored(o, p.strand_seq(o.strand), model, n, MIN_GENE_LEN, &suffix).into_iter().filter(|c| c.score > 0.0) {
                     let (begin, _) = strand_span(&c.gene, n);
                     evidence.push(adjacency::Evidence { orf: k, first: (begin - o.begin) / 3, stop: !o.open_3p });
                     cands.push(c);
                 }
-                scores.push(if cands.len() > before { suffix } else { Vec::new() });
+                scores.push(if cands.len() > before { suffix } else { OrfSuffixScores::default() });
             }
             adjacency::decode_counting_once(
                 cands,
@@ -861,7 +926,7 @@ mod tests {
         let code = GeneticCode::new(11).unwrap();
         let mut state = 7;
         let (seq, _) = synthetic_genome(&mut state);
-        for (any_overlap, generative) in [(false, false), (true, false), (true, true)] {
+        for (any_overlap, generative, stopfree) in [(false, false, false), (true, false, false), (true, true, false), (true, true, true)] {
         let features = Features {
             start_prior: true,
             context: true,
@@ -871,6 +936,7 @@ mod tests {
             seed_coding: true,
             any_overlap,
             generative,
+            stopfree,
         };
         // One round: the coding model only, start weights still flat.
         let one = predict(&[&seq], &code, features, 1);
@@ -991,6 +1057,7 @@ mod tests {
                 context_classes: vec![],
                 length: None,
                 adjacency: None,
+                typical_share: None,
             }
         );
         let r = round_stats(&p, &[vec![gene(9, Gtg)]], &[vec![gene(9, Gtg)]], &model([0.0; 3]));

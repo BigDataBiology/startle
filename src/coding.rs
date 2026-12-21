@@ -15,10 +15,15 @@
 //! score came out about twice as confident as it should: next to the
 //! [start-codon weights](crate::starts) it then pulled starts downstream.
 
-use crate::code::{GeneticCode, codon_index};
+use crate::code::{GeneticCode, base_code, codon_index};
 
 /// Number of hexamers: two codons, 64 × 64.
 pub const N_HEXAMERS: usize = 4096;
+
+/// Prior weight (equivalent to one pseudocount per base) when smoothing an
+/// ORF's local base and dinucleotide distributions towards the genome's
+/// background for the stop-free atypical coding class.
+const LOCAL_PRIOR: f64 = 4.0;
 
 /// Index (0..4096) of the hexamer at `seq[i..i + 6]`, or None if it contains a
 /// base other than A/C/G/T. Panics if fewer than six bases remain.
@@ -32,6 +37,8 @@ pub fn hexamer_index(seq: &[u8], i: usize) -> Option<usize> {
 pub struct HexamerCounts {
     coding: Vec<u64>,
     background: Vec<u64>,
+    bg_bases: [u64; 4],
+    bg_dinucs: [[u64; 4]; 4],
 }
 
 impl Default for HexamerCounts {
@@ -42,7 +49,12 @@ impl Default for HexamerCounts {
 
 impl HexamerCounts {
     pub fn new() -> Self {
-        HexamerCounts { coding: vec![0; N_HEXAMERS], background: vec![0; N_HEXAMERS] }
+        HexamerCounts {
+            coding: vec![0; N_HEXAMERS],
+            background: vec![0; N_HEXAMERS],
+            bg_bases: [0; 4],
+            bg_dinucs: [[0; 4]; 4],
+        }
     }
 
     /// Count every hexamer of `seq` (all frames) as background. Call it on
@@ -51,6 +63,19 @@ impl HexamerCounts {
         for i in 0..seq.len().saturating_sub(5) {
             if let Some(h) = hexamer_index(seq, i) {
                 self.background[h] += 1;
+            }
+        }
+        let mut prev: Option<usize> = None;
+        for &b in seq {
+            if let Some(bc) = base_code(b) {
+                let u = bc as usize;
+                self.bg_bases[u] += 1;
+                if let Some(p) = prev {
+                    self.bg_dinucs[p][u] += 1;
+                }
+                prev = Some(u);
+            } else {
+                prev = None;
             }
         }
     }
@@ -124,18 +149,116 @@ impl HexamerCounts {
         }
         let codon_llr: Vec<f64> = (0..64).map(|c| (first_c[c] / tc).ln() - (first_b[c] / tb).ln()).collect();
         let transition_llr = hexamer_llr.iter().enumerate().map(|(h, &l)| l - codon_llr[h >> 6]).collect();
-        CodingModel { codon_llr, transition_llr }
+        let bt = self.bg_bases.iter().sum::<u64>() as f64 + 4.0;
+        let bg_bases = std::array::from_fn(|b| (self.bg_bases[b] as f64 + 1.0) / bt);
+        let bg_dinucs = std::array::from_fn(|a| {
+            let t = self.bg_dinucs[a].iter().sum::<u64>() as f64 + 4.0;
+            std::array::from_fn(|b| (self.bg_dinucs[a][b] as f64 + 1.0) / t)
+        });
+        CodingModel {
+            codon_llr,
+            transition_llr,
+            bg_bases,
+            bg_dinucs,
+            stops: [false; 64],
+            ln_pi: 0.0,
+            ln_1m_pi: f64::NEG_INFINITY,
+        }
+    }
+}
+
+/// `ln(e^a + e^b)`, handling `-∞`.
+#[inline]
+pub fn log_sum_exp2(a: f64, b: f64) -> f64 {
+    if b == f64::NEG_INFINITY {
+        return a;
+    }
+    if a == f64::NEG_INFINITY {
+        return b;
+    }
+    let m = a.max(b);
+    m + ((a - m).exp() + (b - m).exp()).ln()
+}
+
+/// Per-ORF suffix scores for the typical coding chain and, when a stop-free
+/// atypical class is enabled, the ORF's local-dinucleotide stop-free rate
+/// (`-ln(1 - P_dinuc(stop))` per codon).
+#[derive(Clone, Debug, Default)]
+pub struct OrfSuffixScores {
+    /// Typical-chain suffix scores: `(body_end - begin) / 3 + 1` elements.
+    pub typical: Vec<f64>,
+    /// Per-codon local-dinucleotide stop-free LLR (`0.0` when disabled).
+    pub sf_rate: f64,
+    /// `ln(pi)` for the typical class (`0.0` when disabled).
+    pub ln_pi: f64,
+    /// `ln(1 - pi)` for the stop-free class (`-∞` when disabled).
+    pub ln_1m_pi: f64,
+}
+
+impl OrfSuffixScores {
+    /// Wrap plain typical-chain suffix scores without a stop-free class.
+    pub fn plain(typical: Vec<f64>) -> Self {
+        OrfSuffixScores { typical, sf_rate: 0.0, ln_pi: 0.0, ln_1m_pi: f64::NEG_INFINITY }
+    }
+
+    #[inline]
+    pub fn has_stopfree(&self) -> bool {
+        self.ln_1m_pi.is_finite()
+    }
+
+    /// Coding score of the suffix starting at codon `k`.
+    #[inline]
+    pub fn score_at(&self, k: usize) -> f64 {
+        if !self.has_stopfree() {
+            return self.typical[k];
+        }
+        let n = self.typical.len() - 1;
+        let sf = (n - k) as f64 * self.sf_rate;
+        log_sum_exp2(self.ln_pi + self.typical[k], self.ln_1m_pi + sf)
+    }
+
+    /// Coding evidence drawn from `m` codons at the 3′ or 5′ end of the
+    /// candidate starting at `first`: exact `S_mix(whole) - S_mix(unshared)`
+    /// under the coding mixture, or the typical-chain score of those `m`
+    /// codons without one.
+    #[inline]
+    pub fn shared_drop(&self, first: usize, m: usize, three_prime: bool) -> f64 {
+        let n = self.typical.len() - 1;
+        let m = m.min(n - first);
+        let typ_sh = if three_prime {
+            self.typical[n - m]
+        } else {
+            self.typical[first] - self.typical[first + m]
+        };
+        if !self.has_stopfree() {
+            return typ_sh;
+        }
+        let typ_all = self.typical[first];
+        let sf_all = (n - first) as f64 * self.sf_rate;
+        let sf_sh = m as f64 * self.sf_rate;
+        let mix_all = log_sum_exp2(self.ln_pi + typ_all, self.ln_1m_pi + sf_all);
+        let mix_un = log_sum_exp2(self.ln_pi + (typ_all - typ_sh), self.ln_1m_pi + (sf_all - sf_sh));
+        mix_all - mix_un
     }
 }
 
 /// Log-likelihood ratios, coding against background, of a first-order
-/// Markov chain on codons.
+/// Markov chain on codons, optionally mixed with a local-dinucleotide
+/// stop-free atypical class.
 #[derive(Clone, Debug)]
 pub struct CodingModel {
     /// Per codon (0..64): `ln P(c)`.
     codon_llr: Vec<f64>,
     /// Per hexamer (see [`hexamer_index`]), codons `c c'`: `ln P(c' | c)`.
     transition_llr: Vec<f64>,
+    /// Genome background base and dinucleotide probabilities, for smoothing
+    /// the local stop-free model.
+    bg_bases: [f64; 4],
+    bg_dinucs: [[f64; 4]; 4],
+    /// Stop codons of the active genetic code (populated when stop-free is on).
+    stops: [bool; 64],
+    ln_pi: f64,
+    ln_1m_pi: f64,
 }
 
 impl CodingModel {
@@ -144,7 +267,32 @@ impl CodingModel {
     pub fn from_llr(codon_llr: Vec<f64>, transition_llr: Vec<f64>) -> Self {
         assert_eq!(codon_llr.len(), 64);
         assert_eq!(transition_llr.len(), N_HEXAMERS);
-        CodingModel { codon_llr, transition_llr }
+        CodingModel {
+            codon_llr,
+            transition_llr,
+            bg_bases: [0.25; 4],
+            bg_dinucs: [[0.25; 4]; 4],
+            stops: [false; 64],
+            ln_pi: 0.0,
+            ln_1m_pi: f64::NEG_INFINITY,
+        }
+    }
+
+    /// Enable the local-dinucleotide stop-free atypical coding class with
+    /// typical-class mixture weight `pi` under `code`.
+    pub fn set_stopfree(&mut self, code: &GeneticCode, pi: f64) {
+        let pi = pi.clamp(1e-9, 1.0 - 1e-12);
+        for (c, s) in self.stops.iter_mut().enumerate() {
+            *s = code.is_stop(c);
+        }
+        self.ln_pi = pi.ln();
+        self.ln_1m_pi = (1.0 - pi).ln();
+    }
+
+    /// The typical-class mixture weight `pi`, or `None` without a stop-free
+    /// class.
+    pub fn typical_share(&self) -> Option<f64> {
+        self.ln_1m_pi.is_finite().then(|| self.ln_pi.exp())
     }
 
     /// The ratio of codon `c` as the first of a stretch.
@@ -155,6 +303,57 @@ impl CodingModel {
     /// The ratio of the transition between the codons of hexamer `h`.
     pub fn transition_llr(&self, h: usize) -> f64 {
         self.transition_llr[h]
+    }
+
+    /// Per-codon stop-free LLR `-ln(1 - P_dinuc(stop))` of `seq[begin..body_end]`
+    /// under its own base and dinucleotide composition (smoothed towards the
+    /// genome background by [`LOCAL_PRIOR`]).
+    pub fn local_stopfree_rate(&self, seq: &[u8], begin: usize, body_end: usize, code: &GeneticCode) -> f64 {
+        let stops = std::array::from_fn(|c| code.is_stop(c));
+        self.local_stopfree_rate_with_stops(seq, begin, body_end, &stops)
+    }
+
+    fn local_stopfree_rate_with_stops(&self, seq: &[u8], begin: usize, body_end: usize, stops: &[bool; 64]) -> f64 {
+        let mut cnt = [0.0f64; 4];
+        let mut di = [[0.0f64; 4]; 4];
+        let mut prev: Option<usize> = None;
+        for &b in &seq[begin..body_end] {
+            if let Some(bc) = base_code(b) {
+                let u = bc as usize;
+                cnt[u] += 1.0;
+                if let Some(p) = prev {
+                    di[p][u] += 1.0;
+                }
+                prev = Some(u);
+            } else {
+                prev = None;
+            }
+        }
+        let tot = cnt.iter().sum::<f64>() + LOCAL_PRIOR;
+        let p: [f64; 4] = std::array::from_fn(|b| (cnt[b] + LOCAL_PRIOR * self.bg_bases[b]) / tot);
+        let trans: [[f64; 4]; 4] = std::array::from_fn(|a| {
+            let row_t = di[a].iter().sum::<f64>() + LOCAL_PRIOR;
+            std::array::from_fn(|b| (di[a][b] + LOCAL_PRIOR * self.bg_dinucs[a][b]) / row_t)
+        });
+        let mut p_stop = 0.0;
+        for (c, &is_stop) in stops.iter().enumerate() {
+            if is_stop {
+                let (b0, b1, b2) = (c >> 4, (c >> 2) & 3, c & 3);
+                p_stop += p[b0] * trans[b0][b1] * trans[b1][b2];
+            }
+        }
+        -((1.0 - p_stop).max(1e-12)).ln()
+    }
+
+    /// Per-ORF suffix scores: typical chain plus (when enabled) local
+    /// dinucleotide stop-free rate.
+    pub fn orf_suffix_scores(&self, seq: &[u8], begin: usize, body_end: usize) -> OrfSuffixScores {
+        let typical = self.suffix_scores(seq, begin, body_end);
+        if !self.ln_1m_pi.is_finite() {
+            return OrfSuffixScores::plain(typical);
+        }
+        let sf_rate = self.local_stopfree_rate_with_stops(seq, begin, body_end, &self.stops);
+        OrfSuffixScores { typical, sf_rate, ln_pi: self.ln_pi, ln_1m_pi: self.ln_1m_pi }
     }
 
     /// Coding scores of the genes ending at `body_end` and starting at each
@@ -265,5 +464,45 @@ mod tests {
             let expect = chain(&c.coding, &codons[k..]) - chain(&c.background, &codons[k..]);
             assert!((s[k] - expect).abs() < 1e-9, "{k}: {} vs {expect}", s[k]);
         }
+    }
+
+    #[test]
+    fn stopfree_rate_and_mixture_shared_drop() {
+        let mut c = HexamerCounts::new();
+        c.add_background(b"ACGTACGTACGTACGTACGTACGT");
+        let mut m = c.model();
+        let t11 = GeneticCode::new(11).unwrap();
+        let t4 = GeneticCode::new(4).unwrap();
+        let at_rich = b"ATATAATATTATATAAATATATAA".repeat(5);
+        let gc_rich = b"GCGCCGCGGCGCGCGCGCGCCGCG".repeat(5);
+        // AT-rich sequence has a much higher expected stop rate than GC-rich,
+        // and table 11 (3 stops) higher than table 4 (2 stops).
+        let r_at_11 = m.local_stopfree_rate(&at_rich, 0, at_rich.len(), &t11);
+        let r_gc_11 = m.local_stopfree_rate(&gc_rich, 0, gc_rich.len(), &t11);
+        let r_at_4 = m.local_stopfree_rate(&at_rich, 0, at_rich.len(), &t4);
+        assert!(r_at_11 > r_gc_11 * 3.0, "{r_at_11} vs {r_gc_11}");
+        assert!(r_at_11 > r_at_4, "{r_at_11} vs {r_at_4}");
+
+        // Exact shared_drop: S_mix(all) - S_mix(unshared).
+        m.set_stopfree(&t11, 0.95);
+        let oss = OrfSuffixScores {
+            typical: vec![-20.0, -15.0, -10.0, -5.0, 0.0],
+            sf_rate: 0.1,
+            ln_pi: 0.95f64.ln(),
+            ln_1m_pi: 0.05f64.ln(),
+        };
+        // Full gene of 4 codons (first=0): stopfree dominates (-20 vs +0.4).
+        let full = oss.score_at(0);
+        assert!((full - (0.05f64.ln() + 0.4)).abs() < 1e-6, "{full}");
+        // Dropping 2 codons at 3' end leaves 2 codons (typ -10, sf +0.2).
+        let drop_3p = oss.shared_drop(0, 2, true);
+        let expect_un = log_sum_exp2(0.95f64.ln() - 10.0, 0.05f64.ln() + 0.2);
+        assert!((drop_3p - (full - expect_un)).abs() < 1e-9);
+        // Dropping all 4 codons leaves empty (score 0.0).
+        assert!((oss.shared_drop(0, 4, false) - full).abs() < 1e-9);
+        // Plain (no stopfree) reproduces exact typical differences.
+        let plain = OrfSuffixScores::plain(vec![10.0, 7.0, 3.0, 1.0, 0.0]);
+        assert!((plain.shared_drop(1, 2, true) - 3.0).abs() < 1e-12);
+        assert!((plain.shared_drop(1, 2, false) - 6.0).abs() < 1e-12);
     }
 }

@@ -32,6 +32,7 @@
 
 
 use crate::baseline::{Gene, MAX_OVERLAP};
+use crate::coding::OrfSuffixScores;
 use crate::orfs::Strand;
 use crate::overlap::{Geometrics, OverlapDist};
 use crate::predict::Scored;
@@ -230,7 +231,7 @@ pub struct Evidence {
 /// count the bases they share once ([`decode_counting_once`]).
 pub struct SharedBases<'a> {
     /// Suffix scores, per ORF.
-    pub scores: &'a [Vec<f64>],
+    pub scores: &'a [OrfSuffixScores],
     /// Per candidate, in the candidates' order.
     pub evidence: Vec<Evidence>,
     /// Never forgive negative shared coding evidence (clamp shared coding
@@ -249,14 +250,12 @@ impl SharedBases<'_> {
     /// the rest.
     fn end_score(&self, e: &Evidence, o: usize, three_prime: bool) -> f64 {
         let s = &self.scores[e.orf];
-        let n = s.len() - 1;
-        if three_prime {
-            let m = o.saturating_sub(if e.stop { 3 } else { 0 }).div_ceil(3).min(n - e.first);
-            s[n - m]
+        let m = if three_prime {
+            o.saturating_sub(if e.stop { 3 } else { 0 }).div_ceil(3)
         } else {
-            let m = o.div_ceil(3).min(n - e.first);
-            s[e.first] - s[e.first + m]
-        }
+            o.div_ceil(3)
+        };
+        s.shared_drop(e.first, m, three_prime)
     }
 
     /// What to take off the score of `left` (with evidence `el`) and

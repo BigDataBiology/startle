@@ -48,6 +48,10 @@ enum Model {
     /// semi-Markov generative accounting (uncentred start, stop, context and
     /// length LLRs plus a learned intergenic initiation prior).
     CodingStartContextMixLengthBetaSeedOverlapGen,
+    /// As `coding-start-context-mix-length-beta-seed-overlap-gen`, plus a
+    /// local-dinucleotide stop-free atypical coding class with self-trained
+    /// mixture share.
+    CodingStartContextMixLengthBetaSeedOverlapGenStopfree,
 }
 
 /// The `-g` argument.
@@ -200,10 +204,12 @@ fn call_genes(args: &Args, code: &GeneticCode, seqs: &[&[u8]], given: Option<&[V
         | Model::CodingStartContextMixLengthBeta
         | Model::CodingStartContextMixLengthBetaSeed
         | Model::CodingStartContextMixLengthBetaSeedOverlap
-        | Model::CodingStartContextMixLengthBetaSeedOverlapGen => {
+        | Model::CodingStartContextMixLengthBetaSeedOverlapGen
+        | Model::CodingStartContextMixLengthBetaSeedOverlapGenStopfree => {
             use Model::*;
             let m = args.model;
-            let generative = matches!(m, CodingStartContextMixLengthBetaSeedOverlapGen);
+            let stopfree = matches!(m, CodingStartContextMixLengthBetaSeedOverlapGenStopfree);
+            let generative = stopfree || matches!(m, CodingStartContextMixLengthBetaSeedOverlapGen);
             let any_overlap = generative || matches!(m, CodingStartContextMixLengthBetaSeedOverlap);
             let seed = any_overlap || matches!(m, CodingStartContextMixLengthBetaSeed);
             let beta = seed || matches!(m, CodingStartContextMixLengthBeta);
@@ -218,6 +224,7 @@ fn call_genes(args: &Args, code: &GeneticCode, seqs: &[&[u8]], given: Option<&[V
                 seed_coding: seed,
                 any_overlap,
                 generative,
+                stopfree,
             };
             let max_rounds = args.max_rounds as usize;
             let (prediction, missing) = match given {
@@ -257,6 +264,7 @@ fn describe_round(i: usize, r: &predict::Round) -> String {
         let shares: Vec<String> = r.context_classes.iter().map(|s| format!("{s:.2}")).collect();
         format!("; upstream classes {}", shares.join(" / "))
     } + &r.length.map_or_else(String::new, |(median, sigma)| format!("; length median {median:.0} codons, sd(ln) {sigma:.2}"))
+        + &r.typical_share.map_or_else(String::new, |pi| format!("; typical share {pi:.4}"))
         + &r.adjacency.as_ref().map_or_else(String::new, describe_beta)
 }
 

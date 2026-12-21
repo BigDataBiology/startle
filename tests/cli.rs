@@ -162,6 +162,7 @@ fn coding_models_run() {
         "coding-start-context-mix-length-beta-seed",
         "coding-start-context-mix-length-beta-seed-overlap",
         "coding-start-context-mix-length-beta-seed-overlap-gen",
+        "coding-start-context-mix-length-beta-seed-overlap-gen-stopfree",
     ] {
         let (ok, text) = run(model, &fasta, &["--model", model]);
         assert!(ok);
