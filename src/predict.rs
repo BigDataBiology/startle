@@ -654,7 +654,9 @@ fn train(
         }
     }
     let start = if learn_starts { starts.prior_centred_on(&all_starts) } else { StartPrior::flat() };
-    let length = if features.length && learn { lengths.model() } else { LengthModel::flat() };
+    let mut length = if features.length && learn { lengths.model() } else { LengthModel::flat() };
+    // Candidates are no longer than the longest ORF.
+    length.tabulate(prepared.iter().flat_map(|p| p.orfs.iter().map(|o| (o.end - o.begin) / 3)).max().unwrap_or(0));
     let generative_active = features.generative && learn && length.params().is_some() && pairs.apart_pairs() >= adjacency::MIN_PAIRS;
     let classes = if features.context_mix { UPSTREAM_CLASSES } else { 1 };
     let context = ctx.map_or_else(ContextModel::flat, |(sure, all)| {

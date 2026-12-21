@@ -80,17 +80,30 @@ impl LengthCounts {
 pub struct LengthModel {
     /// Mean and standard deviation of `ln L` (L in codons); None if flat.
     params: Option<(f64, f64)>,
+    /// The weights of complete genes, by length in codons, computed ahead
+    /// ([`Self::tabulate`]): [`Self::weight`]'s and
+    /// [`Self::uncentred_weight`]'s.
+    table: Vec<(f64, f64)>,
 }
 
 impl LengthModel {
     pub fn flat() -> Self {
-        LengthModel { params: None }
+        LengthModel { params: None, table: Vec::new() }
     }
 
     /// The model with `ln L ~ N(mu, sigma²)`.
     pub fn log_normal(mu: f64, sigma: f64) -> Self {
         assert!(sigma > 0.0, "sigma must be positive");
-        LengthModel { params: Some((mu, sigma)) }
+        LengthModel { params: Some((mu, sigma)), table: Vec::new() }
+    }
+
+    /// Compute ahead the weights of complete genes of up to `codons` codons
+    /// (the same values, faster to look up).
+    pub fn tabulate(&mut self, codons: usize) {
+        self.table = Vec::new();
+        if self.params.is_some() {
+            self.table = (0..=codons).map(|c| (self.compute_weight(c, false), self.compute_uncentred(c, false))).collect();
+        }
     }
 
     /// Mean and standard deviation of `ln L`, or None if flat.
@@ -101,7 +114,15 @@ impl LengthModel {
     /// The uncentred `ln P(L | gene)` for a gene of `codons` codons (stop
     /// codon excluded), or for a `partial` gene that of its visible length.
     /// Zero if flat.
+    #[inline]
     pub fn uncentred_weight(&self, codons: usize, partial: bool) -> f64 {
+        match self.table.get(codons) {
+            Some(&(_, w)) if !partial => w,
+            _ => self.compute_uncentred(codons, partial),
+        }
+    }
+
+    fn compute_uncentred(&self, codons: usize, partial: bool) -> f64 {
         let Some((mu, sigma)) = self.params else { return 0.0 };
         let x = (codons.max(1) as f64).ln();
         let z = (x - mu) / sigma;
@@ -117,11 +138,19 @@ impl LengthModel {
     /// The weight of a gene of `codons` codons (stop codon excluded): the
     /// centred `ln P(L | gene)`, or for a `partial` gene that of its visible
     /// length. Zero if flat.
+    #[inline]
     pub fn weight(&self, codons: usize, partial: bool) -> f64 {
+        match self.table.get(codons) {
+            Some(&(w, _)) if !partial => w,
+            _ => self.compute_weight(codons, partial),
+        }
+    }
+
+    fn compute_weight(&self, codons: usize, partial: bool) -> f64 {
         let Some((mu, sigma)) = self.params else { return 0.0 };
         // Mean of ln P(L | gene) over the genes it was fitted to.
         let centre = -mu - (sigma * (2.0 * std::f64::consts::PI).sqrt()).ln() - 0.5;
-        self.uncentred_weight(codons, partial) - centre
+        self.compute_uncentred(codons, partial) - centre
     }
 }
 
@@ -152,6 +181,22 @@ mod tests {
         }
         // No underflow far in the tail: ln erfc(30) ≈ −900 − ln(30 √π).
         assert!((ln_erfc(30.0) - (-903.974)).abs() < 1e-3, "{}", ln_erfc(30.0));
+    }
+
+    #[test]
+    fn tabulated_weights_are_the_same() {
+        let m = LengthModel::log_normal(5.5, 0.7);
+        let mut t = m.clone();
+        t.tabulate(3000);
+        for c in (0..4000).step_by(7) {
+            for partial in [false, true] {
+                assert_eq!(t.weight(c, partial).to_bits(), m.weight(c, partial).to_bits(), "{c} {partial}");
+                assert_eq!(t.uncentred_weight(c, partial).to_bits(), m.uncentred_weight(c, partial).to_bits(), "{c} {partial}");
+            }
+        }
+        let mut flat = LengthModel::flat();
+        flat.tabulate(100);
+        assert_eq!(flat.weight(50, false), 0.0);
     }
 
     #[test]

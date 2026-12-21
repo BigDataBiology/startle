@@ -116,6 +116,7 @@ impl OverlapWeights {
         }
     }
 
+
     /// The learned distribution, if any.
     pub fn dist(&self) -> Option<&OverlapDist> {
         self.tail.as_ref().map(|(d, _)| d)
@@ -145,7 +146,10 @@ impl Adjacency {
     pub fn from_fn_any_overlap(longest: usize, mut f: impl FnMut(Arrangement, Option<isize>) -> f64) -> Self {
         assert!(longest >= 1);
         let near = Arrangement::ALL.map(|a| (0..NEAR).map(|d| f(a, Some(d as isize))).collect());
-        let overlap = Arrangement::ALL.map(|a| OverlapWeights { table: (1..=longest).map(|o| f(a, Some(-(o as isize)))).collect(), tail: None });
+        let overlap = Arrangement::ALL.map(|a| OverlapWeights {
+            table: (1..=longest).map(|o| f(a, Some(-(o as isize)))).collect(),
+            tail: None,
+        });
         let far = Arrangement::ALL.map(|a| f(a, None));
         Adjacency { near, far, limit: None, overlap: Some(overlap) }
     }
@@ -296,6 +300,21 @@ fn decode_impl(cands: Vec<Scored>, shared: Option<&SharedBases>, beta: &Adjacenc
     let evidence: Option<Vec<Evidence>> = shared.map(|sh| order.iter().map(|&i| sh.evidence[i]).collect());
     let cands: Vec<Scored> = order.iter().map(|&i| cands[i].clone()).collect();
     let ends: Vec<usize> = cands.iter().map(|c| c.gene.right).collect();
+    let lefts: Vec<usize> = cands.iter().map(|c| c.gene.left).collect();
+    // β by arrangement and distance, from `lo` up to NEAR (the distances of
+    // the predecessors scanned one by one: an overlap is shorter than the
+    // genes, and no longer than the limit if there is one), each computed
+    // the first time it is needed (NaN until then).
+    let lo = -(limit.unwrap_or_else(|| cands.iter().map(|c| c.gene.len()).max().unwrap_or(0)) as isize);
+    let mut table: [Vec<f64>; 3] = std::array::from_fn(|_| vec![f64::NAN; (NEAR as isize - lo) as usize]);
+    let mut weight = |a: Arrangement, d: isize| match table[a.index()].get_mut(d.wrapping_sub(lo) as usize) {
+        Some(w) if !w.is_nan() => *w,
+        Some(w) => {
+            *w = beta.at(a, d);
+            *w
+        }
+        None => beta.at(a, d),
+    };
     let strand_ix = |s: Strand| usize::from(s == Strand::Reverse);
     let n = cands.len();
     let mut f = vec![0.0f64; n];
@@ -322,14 +341,16 @@ fn decode_impl(cands: Vec<Scored>, shared: Option<&SharedBases>, beta: &Adjacenc
                 }
             }
         }
+        // The arrangement with g of a predecessor on each strand.
+        let arrangement = [Arrangement::of(Strand::Forward, g.strand), Arrangement::of(Strand::Reverse, g.strand)];
         for j in far..legal {
-            if cands[j].gene.left >= g.left {
+            if lefts[j] >= g.left {
                 continue;
             }
             let h = &cands[j].gene;
-            let mut v = f[j] + beta.weight(h, g);
+            let d = g.left as isize - ends[j] as isize;
+            let mut v = f[j] + weight(arrangement[strand_ix(h.strand)], d);
             if let (Some(sh), Some(ev)) = (shared, &evidence) {
-                let d = distance(h, g);
                 if d < 0 {
                     v -= sh.shared(h, &ev[j], g, &ev[i], d.unsigned_abs());
                 }
