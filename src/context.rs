@@ -281,12 +281,7 @@ impl ContextCounts {
     /// gene at least `min_len` bp long (in order) and the index among them of
     /// the chosen one.
     pub fn add_windows(&mut self, windows: &[Window], chosen: usize) {
-        self.n_chosen += 1;
-        let w = windows[chosen];
-        for (k, &b) in w.iter().enumerate().filter(|(_, b)| **b != NONE) {
-            self.chosen[k][b as usize] += 1;
-        }
-        self.windows.push(w);
+        self.add_chosen(windows[chosen]);
         for (others, side) in [(&windows[..chosen], &mut self.upstream), (&windows[chosen + 1..], &mut self.downstream)] {
             for x in others {
                 for (c, &b) in side.iter_mut().zip(x) {
@@ -296,6 +291,18 @@ impl ContextCounts {
                 }
             }
         }
+    }
+
+    /// Count only the chosen start, given its window: enough for counts
+    /// used only to centre a model on (the `centre` of
+    /// [`Self::model_centred_on`] and [`Self::mixture_centred_on`], which
+    /// reads nothing else).
+    pub fn add_chosen(&mut self, w: Window) {
+        self.n_chosen += 1;
+        for (k, &b) in w.iter().enumerate().filter(|(_, b)| **b != NONE) {
+            self.chosen[k][b as usize] += 1;
+        }
+        self.windows.push(w);
     }
 
     /// The model, with a pseudocount of one per base in both distributions,

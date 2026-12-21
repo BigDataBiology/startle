@@ -631,7 +631,8 @@ fn train(
                     let windows = p.orf_start_windows(k);
                     match chosen.and_then(|c| o.starts[..windows.len()].iter().position(|s| s.pos == c)) {
                         Some(j) => {
-                            all_ctx.add_windows(windows, j);
+                            // Only centred on: its chosen starts are enough.
+                            all_ctx.add_chosen(windows[j]);
                             if sure {
                                 sure_ctx.add_windows(windows, j);
                             }
