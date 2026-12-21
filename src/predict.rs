@@ -41,7 +41,7 @@ use crate::code::{Encoded, GeneticCode};
 use crate::coding::{CodingModel, HexamerCounts, OrfSuffixScores, log_sum_exp2};
 use crate::orfs::{self, Orf, StopSite, Strand, reverse_complement};
 use crate::starts::{self, StartCounts, StartPrior};
-use crate::context::{ContextCounts, ContextModel, UPSTREAM_CLASSES};
+use crate::context::{self, ContextCounts, ContextModel, UPSTREAM_CLASSES, Window};
 use crate::length::{LengthCounts, LengthModel};
 use crate::adjacency::{self, Adjacency, AdjacencyCounts};
 
@@ -145,8 +145,9 @@ struct Model {
 
 impl Model {
     /// The score of the gene of ORF `o` (on `seq`, its strand) starting at
-    /// `pos` with `codon`, given the ORF's coding `scores`.
-    fn start_score(&self, o: &Orf, seq: &Encoded, scores: &OrfSuffixScores, pos: usize, codon: crate::code::StartCodon) -> f64 {
+    /// `pos` with `codon`, given the ORF's coding `scores` and the start's
+    /// context weight `context` (from [`ContextModel::window_weights`]).
+    fn start_score(&self, o: &Orf, seq: &Encoded, scores: &OrfSuffixScores, pos: usize, codon: crate::code::StartCodon, context: f64) -> f64 {
         let k = (pos - o.begin) / 3;
         let codons = (body_end(o) - pos) / 3;
         if self.generative_active {
@@ -162,10 +163,10 @@ impl Model {
                 + self.start.uncentred_weight(Some(codon))
                 + self.start_presence
                 + stop_w
-                + self.context.weight_encoded(&seq.bases, pos)
+                + context
                 + self.length.uncentred_weight(codons, o.open_3p)
         } else {
-            scores.score_at(k) + self.start.weight(Some(codon)) + self.context.weight_encoded(&seq.bases, pos) + self.length.weight(codons, o.open_3p)
+            scores.score_at(k) + self.start.weight(Some(codon)) + context + self.length.weight(codons, o.open_3p)
         }
     }
 }
@@ -248,7 +249,6 @@ fn round_stats(prepared: &[Prepared], genes: &[Vec<Scored>], prev: &[Vec<Scored>
     };
     for (i, (p, gs)) in prepared.iter().zip(genes).enumerate() {
         let n = p.seq.len();
-        let by_end: HashMap<(Strand, usize), &Orf> = p.orfs.iter().map(|o| ((o.strand, o.end), o)).collect();
         for g in gs.iter().map(|s| &s.gene) {
             r.genes += 1;
             r.new += usize::from(!before.contains(&key(i, g)));
@@ -258,7 +258,7 @@ fn round_stats(prepared: &[Prepared], genes: &[Vec<Scored>], prev: &[Vec<Scored>
                 Strand::Forward => (g.left, g.right),
                 Strand::Reverse => (n - g.right, n - g.left),
             };
-            let o = by_end[&(g.strand, end)];
+            let o = &p.orfs[p.orf_at_end[&(g.strand, end)]];
             r.upstream_starts += o.starts.iter().take_while(|s| s.pos < begin).count();
             r.trimmed_bp += begin - o.starts[0].pos;
         }
@@ -274,9 +274,63 @@ struct Prepared<'a> {
     orfs: Vec<Orf>,
     /// Shortest candidate gene, in bp.
     min_len: usize,
+    /// Index in `orfs` of the ORF with each strand and end (strand
+    /// coordinates), to find a gene's ORF.
+    orf_at_end: HashMap<(Strand, usize), usize>,
+    /// Where each ORF's start scores go in a [`StartScores`] buffer: ORF `k`'s
+    /// at `start_offsets[k]..start_offsets[k + 1]`, one per start giving a
+    /// candidate (none if the ORF is open at its 5' end).
+    start_offsets: Vec<usize>,
+    /// The start context windows of those starts, laid out the same way.
+    start_windows: Vec<Window>,
 }
 
+/// The scores of the candidate starts of a contig's ORFs (laid out by
+/// [`Prepared::start_offsets`]) under the model that predicted with them, so
+/// that the next round's training need not score them again.
+type StartScores = Vec<f64>;
+
 impl Prepared<'_> {
+    /// Fill `orf_at_end` and `start_offsets` for the current `orfs`.
+    fn index(&mut self) {
+        self.orf_at_end = self.orfs.iter().enumerate().map(|(k, o)| ((o.strand, o.end), k)).collect();
+        self.start_offsets = std::iter::once(0)
+            .chain(self.orfs.iter().scan(0, |total, o| {
+                if !o.open_5p {
+                    *total += o.starts.iter().filter(|s| o.end - s.pos >= self.min_len).count();
+                }
+                Some(*total)
+            }))
+            .collect();
+        self.start_windows = self
+            .orfs
+            .iter()
+            .filter(|o| !o.open_5p)
+            .flat_map(|o| {
+                let bases = &self.strand_seq(o.strand).bases;
+                o.starts.iter().filter(|s| o.end - s.pos >= self.min_len).map(|s| context::window_encoded(bases, s.pos))
+            })
+            .collect();
+    }
+
+    /// The context weights of every candidate start under `model`, laid out
+    /// by `start_offsets`.
+    fn context_weights(&self, model: &Model) -> Vec<f64> {
+        let mut out = Vec::with_capacity(self.start_windows.len());
+        model.context.window_weights(&self.start_windows, &mut out);
+        out
+    }
+
+    /// The windows of ORF `k`'s candidate starts.
+    fn orf_start_windows(&self, k: usize) -> &[Window] {
+        &self.start_windows[self.start_offsets[k]..self.start_offsets[k + 1]]
+    }
+
+    /// The start scores of ORF `k` in `scores`.
+    fn orf_start_scores<'s>(&self, scores: &'s [f64], k: usize) -> &'s [f64] {
+        &scores[self.start_offsets[k]..self.start_offsets[k + 1]]
+    }
+
     fn strand_seq(&self, s: Strand) -> &Encoded {
         match s {
             Strand::Forward => &self.enc[0],
@@ -288,11 +342,18 @@ impl Prepared<'_> {
 fn prepare<'a>(contigs: &[&'a [u8]], code: &GeneticCode, min_len: usize) -> Vec<Prepared<'a>> {
     contigs
         .iter()
-        .map(|&seq| Prepared {
-            seq,
-            enc: [Encoded::new(seq), Encoded::new(&reverse_complement(seq))],
-            orfs: orfs::orfs(seq, code, min_len),
-            min_len,
+        .map(|&seq| {
+            let mut p = Prepared {
+                seq,
+                enc: [Encoded::new(seq), Encoded::new(&reverse_complement(seq))],
+                orfs: orfs::orfs(seq, code, min_len),
+                min_len,
+                orf_at_end: HashMap::new(),
+                start_offsets: Vec::new(),
+                start_windows: Vec::new(),
+            };
+            p.index();
+            p
         })
         .collect()
 }
@@ -305,14 +366,26 @@ fn body_end(o: &Orf) -> usize {
 
 /// The candidate genes of one ORF, each with its score: one per start codon
 /// (genes from the edge if the ORF is open at its 5' end), at least `min_len`
-/// bp long.
-fn orf_candidates(o: &Orf, seq: &Encoded, model: &Model, n: usize, min_len: usize) -> Vec<Scored> {
+/// bp long, given the context weights of those starts (in order). The scores
+/// of the candidates with a start codon are also appended to `start_scores`.
+#[allow(clippy::too_many_arguments)]
+fn orf_candidates(o: &Orf, seq: &Encoded, model: &Model, n: usize, min_len: usize, context: &[f64], start_scores: &mut StartScores) -> Vec<Scored> {
     let scores = model.coding.orf_suffix_scores_encoded(seq, o.begin, body_end(o));
-    orf_candidates_scored(o, seq, model, n, min_len, &scores)
+    orf_candidates_scored(o, seq, model, n, min_len, &scores, context, start_scores)
 }
 
 /// As [`orf_candidates`], given the ORF's coding suffix scores.
-fn orf_candidates_scored(o: &Orf, seq: &Encoded, model: &Model, n: usize, min_len: usize, scores: &OrfSuffixScores) -> Vec<Scored> {
+#[allow(clippy::too_many_arguments)]
+fn orf_candidates_scored(
+    o: &Orf,
+    seq: &Encoded,
+    model: &Model,
+    n: usize,
+    min_len: usize,
+    scores: &OrfSuffixScores,
+    context: &[f64],
+    start_scores: &mut StartScores,
+) -> Vec<Scored> {
     let be = body_end(o);
     let gene = |begin: usize, start_codon| {
         let (left, right) = orfs::to_contig(o.strand, begin, o.end, n);
@@ -340,11 +413,11 @@ fn orf_candidates_scored(o: &Orf, seq: &Encoded, model: &Model, n: usize, min_le
         }
         return out;
     }
-    for s in &o.starts {
-        if o.end - s.pos >= min_len {
-            let score = model.start_score(o, seq, scores, s.pos, s.codon);
-            out.push(Scored { gene: gene(s.pos, Some(s.codon)), score });
-        }
+    // The starts giving a candidate come first (5' to 3').
+    for (s, &context) in o.starts.iter().take_while(|s| o.end - s.pos >= min_len).zip(context) {
+        let score = model.start_score(o, seq, scores, s.pos, s.codon, context);
+        start_scores.push(score);
+        out.push(Scored { gene: gene(s.pos, Some(s.codon)), score });
     }
     out
 }
@@ -418,21 +491,29 @@ fn background(prepared: &[Prepared]) -> HexamerCounts {
 }
 
 /// Whether the start at `chosen` (strand coordinates) of ORF `o` scores at
-/// least [`CONFIDENT_MARGIN`] above every other start of `o` that gives a gene
-/// at least `min_len` bp long, under `model`. Always true if it has no rival.
-fn confident(o: &Orf, seq: &Encoded, model: &Model, chosen: usize, min_len: usize) -> bool {
-    let scores = model.coding.orf_suffix_scores_encoded(seq, o.begin, body_end(o));
-    let score = |pos: usize, codon| model.start_score(o, seq, &scores, pos, codon);
+/// least [`CONFIDENT_MARGIN`] above every other start of `o` that gives a
+/// candidate, given `scores`, those starts' scores under the model that
+/// predicted the gene (in order: the starts giving a candidate come first in
+/// `o.starts`). Always true if it has no rival.
+fn confident(o: &Orf, scores: &[f64], chosen: usize) -> bool {
     let mut own = None;
     let mut rival = f64::NEG_INFINITY;
-    for s in o.starts.iter().filter(|s| o.end - s.pos >= min_len) {
+    for (s, &score) in o.starts.iter().zip(scores) {
         if s.pos == chosen {
-            own = Some(score(s.pos, s.codon));
+            own = Some(score);
         } else {
-            rival = rival.max(score(s.pos, s.codon));
+            rival = rival.max(score);
         }
     }
     own.is_some_and(|own| own - rival >= CONFIDENT_MARGIN)
+}
+
+/// The model of the previous round, and the start scores it predicted with
+/// (per contig).
+#[derive(Clone, Copy)]
+struct Previous<'a> {
+    model: &'a Model,
+    start_scores: &'a [StartScores],
 }
 
 /// Estimate the typical-coding mixture share `pi` by 1D EM (with a Jeffreys
@@ -494,7 +575,8 @@ fn estimate_typical_share(coding: &CodingModel, code: &GeneticCode, prepared: &[
 /// distances of consecutive genes. Partial genes are skipped (but not for the
 /// last, where only positions matter). The start prior and context are learned
 /// from the genes whose start is [`confident`] under `prev`, the model that
-/// predicted them (all genes if `None`), and centred on all genes (or
+/// predicted them, with the start scores it predicted with (all genes if
+/// `None`), and centred on all genes (or
 /// uncentred when `features.generative` is active).
 #[allow(clippy::too_many_arguments)]
 fn train(
@@ -505,7 +587,7 @@ fn train(
     extra: &[Vec<Scored>],
     features: Features,
     learn: bool,
-    prev: Option<&Model>,
+    prev: Option<Previous>,
 ) -> Model {
     let learn_starts = features.start_prior && learn;
     let learn_context = features.context && learn;
@@ -517,17 +599,12 @@ fn train(
     let mut all_starts = StartCounts::new();
     let mut ctx = learn_context.then(|| (ContextCounts::new(), ContextCounts::new()));
     let mut pairs = AdjacencyCounts::new();
-    for (p, gs) in prepared.iter().zip(genes) {
+    for (i, (p, gs)) in prepared.iter().zip(genes).enumerate() {
         let n = p.seq.len();
         if (features.adjacency || features.generative) && learn {
             pairs.add_contig(&gs.iter().map(|s| s.gene.clone()).collect::<Vec<_>>());
         }
-        // ORFs by strand and end (strand coordinates), to find a gene's ORF.
-        let by_end: HashMap<(Strand, usize), &Orf> = if learn_starts || ctx.is_some() {
-            p.orfs.iter().map(|o| ((o.strand, o.end), o)).collect()
-        } else {
-            HashMap::new()
-        };
+        let find_orfs = learn_starts || ctx.is_some();
         for g in gs.iter().map(|s| &s.gene).filter(|g| !g.partial_5p && !g.partial_3p) {
             let (a, b) = strand_span(g, n);
             let seq = p.strand_seq(g.strand);
@@ -538,17 +615,31 @@ fn train(
                 }
             }
             lengths.add((b - 3 - a) / 3);
-            if let Some(o) = by_end.get(&(g.strand, b)) {
+            if let Some(&k) = p.orf_at_end.get(&(g.strand, b)).filter(|_| find_orfs) {
+                let o = &p.orfs[k];
                 let chosen = g.start_codon.map(|_| a);
-                let sure = chosen.is_some_and(|c| prev.is_none_or(|m| confident(o, seq, m, c, p.min_len)));
+                let sure = chosen.is_some_and(|c| prev.is_none_or(|prev| confident(o, p.orf_start_scores(&prev.start_scores[i], k), c)));
                 all_starts.add(o, chosen, p.min_len);
                 if sure {
                     starts.add(o, chosen, p.min_len);
                 }
                 if let Some((sure_ctx, all_ctx)) = &mut ctx {
-                    all_ctx.add_encoded(&seq.bases, o, chosen, p.min_len);
-                    if sure {
-                        sure_ctx.add_encoded(&seq.bases, o, chosen, p.min_len);
+                    // The chosen start among the ORF's candidate starts, whose
+                    // windows are kept.
+                    let windows = p.orf_start_windows(k);
+                    match chosen.and_then(|c| o.starts[..windows.len()].iter().position(|s| s.pos == c)) {
+                        Some(j) => {
+                            all_ctx.add_windows(windows, j);
+                            if sure {
+                                sure_ctx.add_windows(windows, j);
+                            }
+                        }
+                        None => {
+                            all_ctx.add_encoded(&seq.bases, o, chosen, p.min_len);
+                            if sure {
+                                sure_ctx.add_encoded(&seq.bases, o, chosen, p.min_len);
+                            }
+                        }
                     }
                 }
             }
@@ -588,7 +679,7 @@ fn train(
     };
     // The overlap limit the genes were called under, if any (the first
     // round's, if `prev` is None).
-    let limit = prev.and_then(|m| m.adjacency.as_ref()).map_or(Some(MAX_OVERLAP), Adjacency::limit);
+    let limit = prev.and_then(|prev| prev.model.adjacency.as_ref()).map_or(Some(MAX_OVERLAP), Adjacency::limit);
     let adjacency = features.adjacency.then(|| match (learn, features.any_overlap) {
         (false, _) => Adjacency::zero(),
         (true, false) => pairs.model(),
@@ -614,8 +705,9 @@ fn train(
     }
 }
 
-fn predict_contig(p: &Prepared, model: &Model) -> Vec<Scored> {
+fn predict_contig(p: &Prepared, model: &Model, start_scores: &mut StartScores) -> Vec<Scored> {
     let n = p.seq.len();
+    let context = p.context_weights(model);
     match &model.adjacency {
         // No overlap limit: overlapping genes count their shared bases once,
         // which needs each candidate's coding evidence.
@@ -627,7 +719,11 @@ fn predict_contig(p: &Prepared, model: &Model) -> Vec<Scored> {
             for (k, o) in p.orfs.iter().enumerate() {
                 let suffix = model.coding.orf_suffix_scores_encoded(p.strand_seq(o.strand), o.begin, body_end(o));
                 let before = cands.len();
-                for c in orf_candidates_scored(o, p.strand_seq(o.strand), model, n, MIN_GENE_LEN, &suffix).into_iter().filter(|c| c.score > 0.0) {
+                let ctx = &context[p.start_offsets[k]..p.start_offsets[k + 1]];
+                for c in orf_candidates_scored(o, p.strand_seq(o.strand), model, n, MIN_GENE_LEN, &suffix, ctx, start_scores)
+                    .into_iter()
+                    .filter(|c| c.score > 0.0)
+                {
                     let (begin, _) = strand_span(&c.gene, n);
                     evidence.push(adjacency::Evidence { orf: k, first: (begin - o.begin) / 3, stop: !o.open_3p });
                     cands.push(c);
@@ -645,25 +741,35 @@ fn predict_contig(p: &Prepared, model: &Model) -> Vec<Scored> {
                 beta,
             )
         }
-        Some(beta) => adjacency::decode(candidates(p, model), beta),
-        None => decode(candidates(p, model)),
+        Some(beta) => adjacency::decode(candidates(p, model, &context, start_scores), beta),
+        None => decode(candidates(p, model, &context, start_scores)),
     }
 }
 
 /// The candidate genes of a contig with a positive score.
-fn candidates(p: &Prepared, model: &Model) -> Vec<Scored> {
+fn candidates(p: &Prepared, model: &Model, context: &[f64], start_scores: &mut StartScores) -> Vec<Scored> {
     let n = p.seq.len();
-    p.orfs.iter().flat_map(|o| orf_candidates(o, p.strand_seq(o.strand), model, n, MIN_GENE_LEN)).filter(|c| c.score > 0.0).collect()
+    p.orfs
+        .iter()
+        .enumerate()
+        .flat_map(|(k, o)| {
+            let ctx = &context[p.start_offsets[k]..p.start_offsets[k + 1]];
+            orf_candidates(o, p.strand_seq(o.strand), model, n, MIN_GENE_LEN, ctx, start_scores)
+        })
+        .filter(|c| c.score > 0.0)
+        .collect()
 }
 
 /// Run hard EM from the seed gene sets: train, predict with `predict`, repeat
 /// until the prediction stops changing or after `max_rounds` rounds. The
 /// start prior, start context and length prior (if in `features`) are
 /// learned from the second round on. With [`Features::seed_coding`], every
-/// round's coding chain is trained on the seed too.
+/// round's coding chain is trained on the seed too. `predict` must append
+/// the scores of every ORF's starts to the [`StartScores`] it is given (laid
+/// out by [`Prepared::start_offsets`]).
 fn self_train<F>(prepared: &[Prepared], code: &GeneticCode, seed: Vec<Vec<Scored>>, features: Features, max_rounds: usize, predict: F) -> Prediction
 where
-    F: Fn(&Prepared, &Model) -> Vec<Scored>,
+    F: Fn(&Prepared, &Model, &mut StartScores) -> Vec<Scored>,
 {
     assert!(max_rounds >= 1, "at least one training round is needed");
     let bg = background(prepared);
@@ -671,9 +777,23 @@ where
     let mut genes = seed;
     let mut rounds = Vec::new();
     let mut prev: Option<Model> = None;
+    // The start scores of the previous round's model and of this round's.
+    let mut prev_scores: Vec<StartScores> = vec![Vec::new(); prepared.len()];
+    let mut scores: Vec<StartScores> = vec![Vec::new(); prepared.len()];
     for round in 0..max_rounds {
-        let model = train(&bg, code, prepared, &genes, &extra, features, round > 0, prev.as_ref());
-        let next: Vec<Vec<Scored>> = prepared.iter().map(|p| predict(p, &model)).collect();
+        let previous = prev.as_ref().map(|model| Previous { model, start_scores: &prev_scores });
+        let model = train(&bg, code, prepared, &genes, &extra, features, round > 0, previous);
+        let next: Vec<Vec<Scored>> = prepared
+            .iter()
+            .zip(&mut scores)
+            .map(|(p, s)| {
+                s.clear();
+                let genes = predict(p, &model, s);
+                assert_eq!(s.len(), *p.start_offsets.last().expect("offsets start at 0"), "a start score per candidate start");
+                genes
+            })
+            .collect();
+        std::mem::swap(&mut prev_scores, &mut scores);
         let stats = round_stats(prepared, &next, &genes, &model);
         let same = stats.new == 0 && stats.genes == genes.iter().map(Vec::len).sum::<usize>();
         rounds.push(stats);
@@ -730,6 +850,7 @@ pub fn predict_at_stops(
             }
             keep
         });
+        p.index();
         let mut seen = HashSet::new();
         missing.push(given.iter().copied().filter(|s| !found.contains(s) && seen.insert(*s)).collect());
     }
@@ -743,14 +864,17 @@ pub fn predict_at_stops(
         .collect();
     // The seed is the given stops' genes: no call to narrow.
     let features = Features { seed_coding: false, ..features };
-    let genes = self_train(&prepared, code, seed, features, max_rounds, |p, model| {
+    let genes = self_train(&prepared, code, seed, features, max_rounds, |p, model, start_scores| {
         let n = p.seq.len();
+        let context = p.context_weights(model);
         let mut genes: Vec<Scored> = p
             .orfs
             .iter()
-            .filter_map(|o| {
+            .enumerate()
+            .filter_map(|(k, o)| {
                 // The first of the best: ties go to the most upstream start.
-                orf_candidates(o, p.strand_seq(o.strand), model, n, 0)
+                let ctx = &context[p.start_offsets[k]..p.start_offsets[k + 1]];
+                orf_candidates(o, p.strand_seq(o.strand), model, n, 0, ctx, start_scores)
                     .into_iter()
                     .reduce(|best, c| if c.score > best.score { c } else { best })
             })

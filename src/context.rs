@@ -68,7 +68,7 @@ pub const UPSTREAM_CLASSES: usize = 2;
 const MIXTURE_ITERATIONS: usize = 30;
 
 /// A start's window as base indices, [`NONE`] where there is no base.
-type Window = [u8; LEN];
+pub type Window = [u8; LEN];
 
 /// No base at a window slot: off the sequence, or not A/C/G/T (the same
 /// code as in an encoded sequence).
@@ -107,7 +107,7 @@ fn window_array(seq: &[u8], pos: usize) -> Window {
 
 /// The window around a start at `pos`, from an encoded sequence's bases
 /// ([`crate::code::Encoded::bases`]): as [`window_array`] on the sequence.
-fn window_encoded(bases: &[u8], pos: usize) -> Window {
+pub fn window_encoded(bases: &[u8], pos: usize) -> Window {
     if pos >= UP && pos + 3 + DOWN <= bases.len() {
         let mut w = [NONE; LEN];
         w[..UP].copy_from_slice(&bases[pos - UP..pos]);
@@ -121,6 +121,83 @@ fn window_encoded(bases: &[u8], pos: usize) -> Window {
 /// The sum of per-slot log probabilities `lp` over `slots` of window `x`.
 fn log_lik(lp: &[[f64; 4]], x: &Window, slots: std::ops::Range<usize>) -> f64 {
     slots.filter(|&k| x[k] != NONE).map(|k| lp[k][x[k] as usize]).sum()
+}
+
+/// Per upstream slot and base, up to four sets of per-slot log probabilities
+/// side by side (unused lanes zero), so that a window's sums under all of
+/// them take one pass ([`lane_sums`]).
+type Lanes = [[[f64; 4]; 4]; UP];
+
+/// [`Lanes`] from up to four sets of per-slot log probabilities (at least
+/// [`UP`] slots each).
+fn lanes(sets: &[&[[f64; 4]]]) -> Box<Lanes> {
+    assert!(sets.len() <= 4);
+    let mut t = Box::new([[[0.0; 4]; 4]; UP]);
+    for (j, lp) in sets.iter().enumerate() {
+        for k in 0..UP {
+            for b in 0..4 {
+                t[k][b][j] = lp[k][b];
+            }
+        }
+    }
+    t
+}
+
+/// The upstream sums of window `x` under each lane of `t`: each exactly
+/// [`log_lik`] over `0..UP` (the same additions, in slot order).
+#[inline]
+fn lane_sums(t: &Lanes, x: &Window) -> [f64; 4] {
+    let mut acc = [-0.0f64; 4];
+    for (row, &b) in t.iter().zip(&x[..UP]) {
+        if b != NONE {
+            let r = &row[b as usize & 3];
+            for j in 0..4 {
+                acc[j] += r[j];
+            }
+        }
+    }
+    acc
+}
+
+/// Windows scored together by [`lane_sums_batch`] and
+/// [`ContextModel::window_weights`]: each window's sums are a chain of
+/// dependent additions, so several windows at once keep the CPU busy.
+const BATCH: usize = 4;
+
+/// [`lane_sums`] of each of up to [`BATCH`] windows (in the first
+/// `xs.len()` elements), interleaved.
+#[inline]
+fn lane_sums_batch(t: &Lanes, xs: &[Window]) -> [[f64; 4]; BATCH] {
+    debug_assert!(xs.len() <= BATCH);
+    let mut acc = [[-0.0f64; 4]; BATCH];
+    for (k, row) in t.iter().enumerate() {
+        for (a, x) in acc.iter_mut().zip(xs) {
+            let b = x[k];
+            if b != NONE {
+                let r = &row[b as usize & 3];
+                for j in 0..4 {
+                    a[j] += r[j];
+                }
+            }
+        }
+    }
+    acc
+}
+
+/// [`log_lik`] over `UP..LEN` of each of up to [`BATCH`] windows,
+/// interleaved.
+#[inline]
+fn down_sums_batch(lp: &[[f64; 4]], xs: &[Window]) -> [f64; BATCH] {
+    let mut acc = [-0.0f64; BATCH];
+    for k in UP..LEN {
+        for (a, x) in acc.iter_mut().zip(xs) {
+            let b = x[k];
+            if b != NONE {
+                *a += lp[k][b as usize & 3];
+            }
+        }
+    }
+    acc
 }
 
 /// Per-slot log probabilities from counts (pseudocounts included).
@@ -200,6 +277,27 @@ impl ContextCounts {
         }
     }
 
+    /// As [`Self::add`], given the windows of the ORF's starts that give a
+    /// gene at least `min_len` bp long (in order) and the index among them of
+    /// the chosen one.
+    pub fn add_windows(&mut self, windows: &[Window], chosen: usize) {
+        self.n_chosen += 1;
+        let w = windows[chosen];
+        for (k, &b) in w.iter().enumerate().filter(|(_, b)| **b != NONE) {
+            self.chosen[k][b as usize] += 1;
+        }
+        self.windows.push(w);
+        for (others, side) in [(&windows[..chosen], &mut self.upstream), (&windows[chosen + 1..], &mut self.downstream)] {
+            for x in others {
+                for (c, &b) in side.iter_mut().zip(x) {
+                    if b != NONE {
+                        c[b as usize & 3] += 1;
+                    }
+                }
+            }
+        }
+    }
+
     /// The model, with a pseudocount of one per base in both distributions,
     /// centred on the mean weight of the chosen starts.
     pub fn model(&self) -> ContextModel {
@@ -249,7 +347,7 @@ impl ContextCounts {
             return m;
         }
         let w = self.log_ratios();
-        let other = other_probs(&self.upstream[..UP], &self.downstream[..UP]).into_iter().map(|q| q.map(f64::ln)).collect();
+        let other: Vec<[f64; 4]> = other_probs(&self.upstream[..UP], &self.downstream[..UP]).into_iter().map(|q| q.map(f64::ln)).collect();
         let n = self.windows.len();
         let mut resp = vec![vec![0.0f64; classes]; n];
         let up: Vec<f64> = self.windows.iter().map(|x| log_lik(&w, x, 0..UP)).collect();
@@ -284,18 +382,33 @@ impl ContextCounts {
             if iteration == MIXTURE_ITERATIONS {
                 break;
             }
-            // E step: each start's posterior over the classes.
-            for (x, r) in self.windows.iter().zip(resp.iter_mut()) {
-                for (l, (lw, lp)) in l.iter_mut().zip(&comps) {
-                    *l = lw + log_lik(lp, x, 0..UP);
-                }
-                let z = log_sum_exp(l.iter().copied());
-                for (r, l) in r.iter_mut().zip(&l) {
-                    *r = (l - z).exp();
+            // E step: each start's posterior over the classes (with up to
+            // four classes, their sums in one pass).
+            let t = (classes <= 4).then(|| lanes(&comps.iter().map(|(_, lp)| &lp[..]).collect::<Vec<_>>()));
+            for (xs, rs) in self.windows.chunks(BATCH).zip(resp.chunks_mut(BATCH)) {
+                let sums = t.as_ref().map(|t| lane_sums_batch(t, xs));
+                for (i, (x, r)) in xs.iter().zip(rs).enumerate() {
+                    match &sums {
+                        Some(sums) => {
+                            for ((l, (lw, _)), s) in l.iter_mut().zip(&comps).zip(sums[i]) {
+                                *l = lw + s;
+                            }
+                        }
+                        None => {
+                            for (l, (lw, lp)) in l.iter_mut().zip(&comps) {
+                                *l = lw + log_lik(lp, x, 0..UP);
+                            }
+                        }
+                    }
+                    let z = log_sum_exp(l.iter().copied());
+                    for (r, l) in r.iter_mut().zip(&l) {
+                        *r = (l - z).exp();
+                    }
                 }
             }
         }
-        let mut model = ContextModel { w, mixture: Some(Mixture { classes: comps, other }), offset: 0.0 };
+        let lanes = (classes == 2).then(|| lanes(&[&comps[0].1, &comps[1].1, &other]));
+        let mut model = ContextModel { w, mixture: Some(Mixture { classes: comps, other, lanes }), offset: 0.0 };
         if let Some(centre) = centre {
             if !centre.windows.is_empty() {
                 model.offset = centre.windows.iter().map(|x| model.window_weight(x)).sum::<f64>() / centre.windows.len() as f64;
@@ -332,6 +445,9 @@ struct Mixture {
     /// Per upstream slot, ln Q(base) at the candidate starts not chosen
     /// ([`other_probs`]).
     other: Vec<[f64; 4]>,
+    /// With two classes: their and `other`'s log probabilities as
+    /// [`Lanes`] (class 0, class 1, other).
+    lanes: Option<Box<Lanes>>,
 }
 
 /// Per-offset base weights (log ratios), or a mixture for the upstream part,
@@ -369,6 +485,32 @@ impl ContextModel {
         self.weight_of(&window_encoded(bases, pos))
     }
 
+    /// Append the weight of each window in `windows` to `out`: as
+    /// [`Self::weight`] of the starts they are the windows of.
+    pub fn window_weights(&self, windows: &[Window], out: &mut Vec<f64>) {
+        if self.w.is_empty() {
+            out.extend(std::iter::repeat_n(0.0, windows.len()));
+            return;
+        }
+        let Some(m) = &self.mixture else {
+            out.extend(windows.iter().map(|x| self.weight_of(x)));
+            return;
+        };
+        let (Some(t), [(lw0, _), (lw1, _)]) = (&m.lanes, &m.classes[..]) else {
+            out.extend(windows.iter().map(|x| self.weight_of(x)));
+            return;
+        };
+        // Two classes: as `window_weight`, several windows at once.
+        for xs in windows.chunks(BATCH) {
+            let up = lane_sums_batch(t, xs);
+            let down = down_sums_batch(&self.w, xs);
+            for (&[s0, s1, so, _], d) in up.iter().zip(down).take(xs.len()) {
+                let up = log_sum_exp([lw0 + s0, lw1 + s1].into_iter()) - so;
+                out.push((up + d) - self.offset);
+            }
+        }
+    }
+
     /// The (centred) weight of a window.
     fn weight_of(&self, x: &Window) -> f64 {
         if self.mixture.is_some() {
@@ -397,20 +539,9 @@ impl ContextModel {
     /// The uncentred weight of a window, for a mixture model.
     fn window_weight(&self, x: &Window) -> f64 {
         let m = self.mixture.as_ref().expect("a mixture model");
-        if let [(lw0, lp0), (lw1, lp1)] = &m.classes[..] {
-            // Two classes: the three upstream sums in one pass (each in slot
-            // order, as `log_lik`'s).
-            let (lp0, lp1, other) = (&lp0[..UP], &lp1[..UP], &m.other[..UP]);
-            let (mut s0, mut s1, mut so) = (-0.0f64, -0.0f64, -0.0f64);
-            for k in 0..UP {
-                let b = x[k];
-                if b != NONE {
-                    let b = b as usize & 3;
-                    s0 += lp0[k][b];
-                    s1 += lp1[k][b];
-                    so += other[k][b];
-                }
-            }
+        if let (Some(t), [(lw0, _), (lw1, _)]) = (&m.lanes, &m.classes[..]) {
+            // Two classes: the three upstream sums in one pass.
+            let [s0, s1, so, _] = lane_sums(t, x);
             let up = log_sum_exp([lw0 + s0, lw1 + s1].into_iter()) - so;
             return up + log_lik(&self.w, x, UP..LEN);
         }
@@ -609,8 +740,23 @@ mod tests {
         assert!(direct.n_chosen > 50);
         assert_eq!((&direct.chosen, &direct.upstream, &direct.downstream), (&encoded.chosen, &encoded.upstream, &encoded.downstream));
         assert_eq!(direct.windows, encoded.windows);
-        for model in [direct.model(), direct.mixture_centred_on(&direct, 2), direct.mixture_centred_on(&direct, 3)] {
-            for pos in 0..seq.len() - 2 {
+        // Counting from precomputed windows, as predict does.
+        let mut from_windows = ContextCounts::new();
+        for o in crate::orfs::orfs_on_strand(&seq, crate::orfs::Strand::Forward, &code, 0) {
+            let windows: Vec<Window> = o.starts.iter().map(|s| window_encoded(&enc.bases, s.pos)).collect();
+            for j in (0..o.starts.len()).step_by(3) {
+                from_windows.add_windows(&windows, j);
+            }
+        }
+        assert_eq!((&direct.chosen, &direct.upstream, &direct.downstream), (&from_windows.chosen, &from_windows.upstream, &from_windows.downstream));
+        assert_eq!(direct.windows, from_windows.windows);
+        let all: Vec<Window> = (0..seq.len() - 2).map(|pos| window_encoded(&enc.bases, pos)).collect();
+        for model in [ContextModel::flat(), direct.model(), direct.mixture_centred_on(&direct, 2), direct.mixture_centred_on(&direct, 3)] {
+            let mut batched = Vec::new();
+            model.window_weights(&all, &mut batched);
+            assert_eq!(batched.len(), all.len());
+            for (pos, b) in batched.iter().enumerate() {
+                assert_eq!(b.to_bits(), model.weight_direct(&seq, pos).to_bits(), "{pos}");
                 let w = model.weight_direct(&seq, pos);
                 assert_eq!(model.weight(&seq, pos).to_bits(), w.to_bits(), "{pos}");
                 assert_eq!(model.weight_encoded(&enc.bases, pos).to_bits(), w.to_bits(), "{pos}");
