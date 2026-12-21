@@ -182,6 +182,12 @@ impl GeneticCode {
         codon_index(seq, i).and_then(|c| self.start[c])
     }
 
+    /// The start codon with index `c` (0..64), if it is one.
+    #[inline]
+    pub fn start(&self, c: usize) -> Option<StartCodon> {
+        self.start[c]
+    }
+
     /// Is codon index `c` (0..64) a canonical start codon?
     #[inline]
     pub fn is_start(&self, c: usize) -> bool {

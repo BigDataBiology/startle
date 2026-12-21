@@ -343,10 +343,12 @@ fn prepare<'a>(contigs: &[&'a [u8]], code: &GeneticCode, min_len: usize) -> Vec<
     contigs
         .iter()
         .map(|&seq| {
+            let enc = [Encoded::new(seq), Encoded::new(&reverse_complement(seq))];
+            let orfs = orfs::orfs_encoded(&enc[0], &enc[1], code, min_len);
             let mut p = Prepared {
                 seq,
-                enc: [Encoded::new(seq), Encoded::new(&reverse_complement(seq))],
-                orfs: orfs::orfs(seq, code, min_len),
+                enc,
+                orfs,
                 min_len,
                 orf_at_end: HashMap::new(),
                 start_offsets: Vec::new(),
@@ -810,10 +812,12 @@ where
 /// with at most `max_rounds` (≥ 1) rounds of self-training.
 pub fn predict(contigs: &[&[u8]], code: &GeneticCode, features: Features, max_rounds: usize) -> Prediction {
     let prepared = prepare(contigs, code, MIN_GENE_LEN);
-    let seed = contigs
+    // The `longest` baseline, from the ORFs just enumerated (the same as its
+    // own, as `prepare` used its minimum length).
+    let seed = prepared
         .iter()
-        .map(|seq| {
-            baseline::predict(seq, code, StartRule::Longest)
+        .map(|p| {
+            baseline::predict_from_orfs(&p.orfs, p.seq.len(), StartRule::Longest)
                 .into_iter()
                 .filter(|g| g.len() >= MIN_SEED_LEN)
                 .map(|gene| Scored { gene, score: 0.0 })

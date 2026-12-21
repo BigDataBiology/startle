@@ -16,7 +16,7 @@
 //! treated as linear: genes spanning the origin of a circular replicon are
 //! not built yet.
 
-use crate::code::{GeneticCode, StartCodon};
+use crate::code::{Encoded, GeneticCode, NO_BASE, StartCodon};
 
 /// Runs of at least this many ambiguous bases (anything but A/C/G/T) are
 /// treated as gaps: no ORF spans them, and ORFs touching them are open there,
@@ -124,13 +124,14 @@ pub fn to_contig(strand: Strand, a: usize, b: usize, len: usize) -> (usize, usiz
     }
 }
 
-/// Maximal runs of at least `MIN_GAP` ambiguous bases, as half-open intervals.
-fn gaps(seq: &[u8]) -> Vec<(usize, usize)> {
+/// Maximal runs of at least `MIN_GAP` ambiguous bases, as half-open
+/// intervals, given the bases' codes ([`Encoded::bases`]).
+fn gaps(bases: &[u8]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut i = 0;
-    while i < seq.len() {
-        if crate::code::base_code(seq[i]).is_none() {
-            let j = seq[i..].iter().position(|&b| crate::code::base_code(b).is_some()).map_or(seq.len(), |k| i + k);
+    while i < bases.len() {
+        if bases[i] == NO_BASE {
+            let j = bases[i..].iter().position(|&b| b != NO_BASE).map_or(bases.len(), |k| i + k);
             if j - i >= MIN_GAP {
                 out.push((i, j));
             }
@@ -146,11 +147,16 @@ fn gaps(seq: &[u8]) -> Vec<(usize, usize)> {
 /// for [`Strand::Reverse`]). Keeps ORFs whose [`Orf::max_len`] is at least
 /// `min_len`; with `min_len` 0, every stop and every open frame gives an ORF.
 pub fn orfs_on_strand(seq: &[u8], strand: Strand, code: &GeneticCode, min_len: usize) -> Vec<Orf> {
+    orfs_on_strand_encoded(&Encoded::new(seq), strand, code, min_len)
+}
+
+/// As [`orfs_on_strand`], on an encoded sequence.
+pub fn orfs_on_strand_encoded(seq: &Encoded, strand: Strand, code: &GeneticCode, min_len: usize) -> Vec<Orf> {
     let mut out = Vec::new();
     // Segments between gaps; each is scanned as if it were a whole contig.
     let mut segments = Vec::new();
     let mut prev = 0;
-    for (a, b) in gaps(seq) {
+    for (a, b) in gaps(&seq.bases) {
         segments.push((prev, a));
         prev = b;
     }
@@ -164,14 +170,15 @@ pub fn orfs_on_strand(seq: &[u8], strand: Strand, code: &GeneticCode, min_len: u
             let mut starts = Vec::new();
             let mut i = first;
             while i + 3 <= seg_end {
-                if code.is_stop_at(seq, i) {
+                let codon = seq.codon(i);
+                if codon.is_some_and(|c| code.is_stop(c)) {
                     let orf = Orf { strand, begin, end: i + 3, open_5p, open_3p: false, starts: std::mem::take(&mut starts) };
                     if orf.max_len() >= min_len {
                         out.push(orf);
                     }
                     begin = i + 3;
                     open_5p = false;
-                } else if let Some(codon) = code.start_at(seq, i) {
+                } else if let Some(codon) = codon.and_then(|c| code.start(c)) {
                     starts.push(Start { pos: i, codon });
                 }
                 i += 3;
@@ -192,8 +199,13 @@ pub fn orfs_on_strand(seq: &[u8], strand: Strand, code: &GeneticCode, min_len: u
 /// Enumerate the ORFs of a contig on both strands. Reverse-strand ORFs are in
 /// reverse-complement coordinates; use [`to_contig`] to map them.
 pub fn orfs(seq: &[u8], code: &GeneticCode, min_len: usize) -> Vec<Orf> {
-    let mut out = orfs_on_strand(seq, Strand::Forward, code, min_len);
-    out.extend(orfs_on_strand(&reverse_complement(seq), Strand::Reverse, code, min_len));
+    orfs_encoded(&Encoded::new(seq), &Encoded::new(&reverse_complement(seq)), code, min_len)
+}
+
+/// As [`orfs`], given the contig and its reverse complement, encoded.
+pub fn orfs_encoded(forward: &Encoded, reverse: &Encoded, code: &GeneticCode, min_len: usize) -> Vec<Orf> {
+    let mut out = orfs_on_strand_encoded(forward, Strand::Forward, code, min_len);
+    out.extend(orfs_on_strand_encoded(reverse, Strand::Reverse, code, min_len));
     out
 }
 

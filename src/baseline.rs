@@ -82,8 +82,13 @@ pub fn choose_start(orf: &Orf, rule: StartRule) -> Option<(usize, Option<StartCo
 /// Candidate genes of a contig: one per ORF with a start under `rule`, at
 /// least [`MIN_GENE_LEN`] long. Overlaps are not resolved.
 pub fn candidates(seq: &[u8], code: &GeneticCode, rule: StartRule) -> Vec<Gene> {
-    let n = seq.len();
-    orfs::orfs(seq, code, MIN_GENE_LEN)
+    candidates_from_orfs(&orfs::orfs(seq, code, MIN_GENE_LEN), seq.len(), rule)
+}
+
+/// As [`candidates`], given the contig's ORFs as [`orfs::orfs`] gives them
+/// (with a minimum length of at most [`MIN_GENE_LEN`]) and its length `n`.
+pub fn candidates_from_orfs(orfs: &[Orf], n: usize, rule: StartRule) -> Vec<Gene> {
+    orfs
         .iter()
         .filter_map(|o| {
             let (begin, start_codon) = choose_start(o, rule)?;
@@ -130,6 +135,11 @@ pub fn resolve_overlaps(mut genes: Vec<Gene>) -> Vec<Gene> {
 /// Predict the genes of one contig with a baseline.
 pub fn predict(seq: &[u8], code: &GeneticCode, rule: StartRule) -> Vec<Gene> {
     resolve_overlaps(candidates(seq, code, rule))
+}
+
+/// As [`predict`], given the contig's ORFs (as [`candidates_from_orfs`]).
+pub fn predict_from_orfs(orfs: &[Orf], n: usize, rule: StartRule) -> Vec<Gene> {
+    resolve_overlaps(candidates_from_orfs(orfs, n, rule))
 }
 
 /// Oracle-stop mode: one gene per given stop, with its start chosen by

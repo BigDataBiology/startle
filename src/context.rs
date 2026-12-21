@@ -434,7 +434,15 @@ impl ContextCounts {
 
 fn log_sum_exp(xs: impl Iterator<Item = f64> + Clone) -> f64 {
     let m = xs.clone().fold(f64::NEG_INFINITY, f64::max);
-    m + xs.map(|x| (x - m).exp()).sum::<f64>().ln()
+    // exp(0) is 1 exactly: the maximum's term needs no call.
+    m + xs.map(|x| exp_or_one(x - m)).sum::<f64>().ln()
+}
+
+/// `d.exp()`, without calling it for `d == 0` (whose exponential is exactly
+/// 1).
+#[inline]
+fn exp_or_one(d: f64) -> f64 {
+    if d == 0.0 { 1.0 } else { d.exp() }
 }
 
 /// The upstream part of a mixture model.
@@ -713,6 +721,15 @@ mod tests {
         // Centred: the training starts average zero.
         let mean = counts.windows.iter().map(|x| mix.window_weight(x)).sum::<f64>() / counts.windows.len() as f64;
         assert!((mean - mix.offset).abs() < 1e-9);
+    }
+
+    #[test]
+    fn exp_of_zero_is_one() {
+        assert_eq!(0.0f64.exp().to_bits(), 1.0f64.to_bits());
+        assert_eq!((-0.0f64).exp().to_bits(), 1.0f64.to_bits());
+        for d in [0.0, -0.0, -1e-300, -0.5, -40.0, f64::NEG_INFINITY, f64::NAN] {
+            assert_eq!(exp_or_one(d).to_bits(), d.exp().to_bits(), "{d}");
+        }
     }
 
     /// The encoded-sequence paths (counting and weights) give exactly what
