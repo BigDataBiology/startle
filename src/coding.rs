@@ -368,7 +368,13 @@ impl CodingModel {
 
     /// As [`Self::orf_suffix_scores`], on an encoded sequence.
     pub fn orf_suffix_scores_encoded(&self, seq: &Encoded, begin: usize, body_end: usize) -> OrfSuffixScores {
-        let typical = self.suffix_scores_encoded(seq, begin, body_end);
+        self.orf_suffix_scores_in(seq, begin, body_end, Vec::new())
+    }
+
+    /// As [`Self::orf_suffix_scores_encoded`], the typical-chain scores
+    /// written into `typical` (its contents replaced, its memory reused).
+    pub fn orf_suffix_scores_in(&self, seq: &Encoded, begin: usize, body_end: usize, mut typical: Vec<f64>) -> OrfSuffixScores {
+        self.suffix_scores_into(seq, begin, body_end, &mut typical);
         if !self.ln_1m_pi.is_finite() {
             return OrfSuffixScores::plain(typical);
         }
@@ -389,11 +395,20 @@ impl CodingModel {
 
     /// As [`Self::suffix_scores`], on an encoded sequence.
     pub fn suffix_scores_encoded(&self, seq: &Encoded, begin: usize, body_end: usize) -> Vec<f64> {
+        let mut out = Vec::new();
+        self.suffix_scores_into(seq, begin, body_end, &mut out);
+        out
+    }
+
+    /// As [`Self::suffix_scores_encoded`], into `out` (its contents
+    /// replaced).
+    pub fn suffix_scores_into(&self, seq: &Encoded, begin: usize, body_end: usize, out: &mut Vec<f64>) {
         debug_assert_eq!((body_end - begin) % 3, 0);
         let n = (body_end - begin) / 3;
-        let mut out = vec![0.0; n + 1];
+        out.clear();
+        out.resize(n + 1, 0.0);
         if n == 0 {
-            return out;
+            return;
         }
         // The codons of the body, `codons[3k]` the k-th.
         let codons = &seq.codons[begin..body_end - 2];
@@ -411,7 +426,6 @@ impl CodingModel {
             }
             out[k] = transitions + if a == crate::code::NO_CODON { 0.0 } else { codon_llr[a as usize & 63] };
         }
-        out
     }
 }
 
