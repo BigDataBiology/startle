@@ -36,13 +36,33 @@ pub struct Contig {
     pub seq: Vec<u8>,
 }
 
-/// Coding density: the bases in genes (including stop codons) over all
-/// bases, as CheckM computes it, so overlapping bases count once per gene.
-/// `genes` and `seqs` are per contig; 0 if there is no sequence.
+/// Coding density: the bases covered by genes (including stop codons, on
+/// either strand) over all bases. A base in several genes counts once:
+/// CheckM sums gene lengths instead, which is nearly the same on Prodigal's
+/// calls (short overlaps), but models that allow overlaps of any length call
+/// many long overlaps under a wrong table (TGA read through), and summing
+/// them would favour that table. `genes` and `seqs` are per contig; 0 if
+/// there is no sequence.
 pub fn coding_density(seqs: &[&[u8]], genes: &[Vec<Gene>]) -> f64 {
     let total: usize = seqs.iter().map(|s| s.len()).sum();
-    let coding: usize = genes.iter().flatten().map(Gene::len).sum();
+    let coding: usize = genes.iter().map(|g| covered_bases(g)).sum();
     if total == 0 { 0.0 } else { coding as f64 / total as f64 }
+}
+
+/// Bases of one contig covered by at least one of `genes` (in any order).
+fn covered_bases(genes: &[Gene]) -> usize {
+    let mut spans: Vec<(usize, usize)> = genes.iter().map(|g| (g.left, g.right)).collect();
+    spans.sort_unstable();
+    let mut covered = 0;
+    let mut end = 0; // end of the bases counted so far
+    for (left, right) in spans {
+        let left = left.max(end);
+        if right > left {
+            covered += right - left;
+            end = right;
+        }
+    }
+    covered
 }
 
 /// Read all records of a FASTA file (optionally gzipped).
@@ -170,19 +190,25 @@ mod tests {
     }
 
     #[test]
-    fn coding_density_counts_overlaps_twice() {
-        let g = |left, right| Gene {
-            strand: Strand::Forward,
+    fn coding_density_counts_bases_once() {
+        let g = |strand, left, right| Gene {
+            strand,
             left,
             right,
             partial_5p: false,
             partial_3p: false,
             start_codon: Some(code::StartCodon::Atg),
         };
+        let (f, r) = (Strand::Forward, Strand::Reverse);
         let (a, b) = (vec![b'A'; 100], vec![b'A'; 300]);
         let seqs: Vec<&[u8]> = vec![&a, &b];
         assert_eq!(coding_density(&seqs, &[vec![], vec![]]), 0.0);
-        assert_eq!(coding_density(&seqs, &[vec![g(0, 90)], vec![g(0, 90), g(60, 150)]]), 270.0 / 400.0);
+        // Contig b: [0, 90) and [60, 150) overlap by 30 bases (opposite strands),
+        // given out of order; [200, 290) contains [210, 240) (same strand).
+        let b_genes = vec![g(r, 60, 150), g(f, 200, 290), g(f, 0, 90), g(f, 210, 240)];
+        assert_eq!(coding_density(&seqs, &[vec![g(f, 0, 90)], b_genes]), (90.0 + 150.0 + 90.0) / 400.0);
+        // Adjacent genes: nothing shared.
+        assert_eq!(coding_density(&seqs, &[vec![g(f, 0, 50), g(r, 50, 100)], vec![]]), 100.0 / 400.0);
         assert_eq!(coding_density(&[], &[]), 0.0);
     }
 

@@ -54,18 +54,21 @@ enum Model {
     CodingStartContextMixLengthBetaSeedOverlapGenStopfree,
 }
 
-/// The `-g` argument.
+/// The `-g` argument: one table, or the tables to choose between, the
+/// first preferred (for now only `11,4`).
 #[derive(Clone, Copy)]
 enum Table {
-    Auto,
     Fixed(u8),
+    Choose11Or4,
 }
 
 fn parse_table(s: &str) -> Result<Table, String> {
-    if s == "auto" {
-        return Ok(Table::Auto);
+    match s {
+        "11,4" => return Ok(Table::Choose11Or4),
+        "auto" => return Err("`-g auto` is now `-g 11,4` (the tables it chooses between)".into()),
+        _ => {}
     }
-    let id: u8 = s.parse().map_err(|_| format!("expected a table number or `auto`, not {s:?}"))?;
+    let id: u8 = s.parse().map_err(|_| format!("expected a table number or `11,4`, not {s:?}"))?;
     startle::GeneticCode::new(id).map_err(|e| e.to_string())?;
     Ok(Table::Fixed(id))
 }
@@ -80,10 +83,11 @@ struct Args {
     /// Output GFF3 path.
     #[arg(short, long)]
     output: PathBuf,
-    /// Translation table (4, 11 or 25), or `auto`: call genes under tables 11
-    /// and 4 and keep table 4 only if its coding density is more than 0.05
-    /// higher and above 0.70 (CheckM's rule); the choice is written as a
-    /// comment in the GFF. `auto` never picks 25, whose genes are those of 4.
+    /// Translation table (4, 11 or 25), or `11,4` to choose: call genes under
+    /// tables 11 and 4 and keep table 4 only if its coding density (bases in
+    /// genes, each counted once) is more than 0.05 higher and above 0.70
+    /// (CheckM's rule); the choice is written as a comment in the GFF. Table
+    /// 25 has the same genes as 4 (it differs only in TGA's amino acid).
     #[arg(short = 'g', long, default_value = "11", value_parser = parse_table)]
     table: Table,
     /// Gene-calling model.
@@ -110,8 +114,8 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    if matches!(args.table, Table::Auto) && args.stops.is_some() {
-        bail!("-g auto cannot be combined with --stops: give the translation table");
+    if matches!(args.table, Table::Choose11Or4) && args.stops.is_some() {
+        bail!("-g 11,4 cannot be combined with --stops: give the translation table");
     }
     let mut stops = match &args.stops {
         Some(p) => {
@@ -132,14 +136,14 @@ fn main() -> Result<()> {
     let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
     let (table, Calls { genes, missing, rounds }) = match args.table {
         Table::Fixed(id) => (id, call_genes(&args, &GeneticCode::new(id)?, &seqs, given.as_deref())),
-        Table::Auto => {
+        Table::Choose11Or4 => {
             let calls_11 = call_genes(&args, &GeneticCode::new(11)?, &seqs, None);
             let calls_4 = call_genes(&args, &GeneticCode::new(4)?, &seqs, None);
             let density_11 = startle::coding_density(&seqs, &calls_11.genes);
             let density_4 = startle::coding_density(&seqs, &calls_4.genes);
             let table = startle::choose_table(density_11, density_4);
             let note = format!(
-                "translation table {table} chosen automatically \
+                "translation table {table} chosen from 11,4 \
                  (coding density: table 11 {density_11:.4}, table 4 {density_4:.4})"
             );
             writeln!(out, "# startle: {note}")?;

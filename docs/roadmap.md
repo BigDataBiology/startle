@@ -879,7 +879,8 @@ properly under the mixture, then benchmark.
     Prodigal under 4 and 11 and pick 4 only if its coding density is
     > 0.05 higher and > 0.70; they never consider 25 (whose stops, and so
     genes, are those of 4). *Done (CheckM's rule as `-g auto`, December
-    2026):* on the 23 benchmark genomes it picks 11 on every table-11
+    2026; renamed `-g 11,4`, and its density counts each covered base
+    once, see below):* on the 23 benchmark genomes it picks 11 on every table-11
     genome and 4 on *M. genitalium*, with both `longest` and
     `coding-start-context-mix`. Densities (11 / 4): *M. genitalium*
     0.904 / 0.976 (`longest`), 0.798 / 0.953 (`-mix`); on table-11 genomes
@@ -888,6 +889,21 @@ properly under the mixture, then benchmark.
     self-trained model learns little from merged genes. `longest` calls
     nearly every ORF (density ~0.96), so its gap is small (0.07 on
     *M. genitalium*, table 4 up to 0.03 higher on table-11 genomes).
+    *Overlaps counted once (21 December 2026):* with `-overlap`, `-g auto`
+    picked table 4 for 6,131 of 28,290 SPIRE MAGs that CheckM2 calls 11
+    (with `-mix`, about 1 in 10,000): under the wrong table the model calls
+    many long overlapping genes (TGA read through), and the density summed
+    gene lengths, as CheckM does (summed / covered ≈ 1.10, up to 1.44; 1.00
+    under the right table). Counting each covered base once, on 160 sampled
+    MAGs: 59 of 60 such MAGs back to 11, 39 of 40 that both call 4 still 4.
+    Even so, the covered density under the wrong table comes close to the
+    right one's (median 0.886 vs 0.894), so the fixed 0.05 margin does the
+    work: replace it by learned evidence (e.g. whether TGA is read through
+    in conserved positions) when this is revisited. Renamed `-g 11,4`: the
+    tables it chooses between, the first preferred.
+  - *Future:* `-g 11,25`, the same choice with 25 for 4. They give the
+    same genes (same stops and starts), so the only difference is in
+    proteins (TGA: W in 4, G in 25): add it together with protein output.
     On 3,754 SPIRE MAGs (startle-benchmarks `PLAN.md`, "Translation-table
     detection on MAGs"), `coding-start-context-mix` agrees with CheckM2's
     call on the lineages known to use table 4 or 25 (all but 2 of 1,439
@@ -1044,7 +1060,8 @@ Output requirements this adds:
 
 - **protein FASTA with Prodigal-compatible headers**
   (`>contig_N # start # end # strand # ...`), because several tools parse
-  them;
+  them; with it, `-g 11,25` (Phase 5, automatic table detection), as 4 and
+  25 differ only in proteins;
 - probably a **Prodigal-compatible CLI** (`-i -a -d -o -f -p -g -q`). Then a
   `prodigal` wrapper placed first on `PATH` lets us run tools unmodified, which
   also measures how the tool really behaves when used normally.
@@ -1130,7 +1147,7 @@ marine…), kept only if the benchmark shows it helps.
 | Issue | Phase | Notes |
 |---|---|---|
 | Translation tables 11 / 4 / 25 (stop and start sets as data) | 2 | design in from the start |
-| Automatic table detection | 5 | `-g auto`: CheckM's 11-vs-4 coding-density rule; tested on SPIRE MAGs; table 25 not chosen |
+| Automatic table detection | 5 | `-g 11,4` (was `-g auto`): CheckM's 11-vs-4 coding-density rule, covered bases counted once; tested on SPIRE MAGs; `-g 11,25` with protein output |
 | Recoded phages | 5 | decide whether in scope |
 | Selenocysteine / pyrrolysine readthrough | — | out of scope; excluded from references, counted |
 | Programmed frameshifts, pseudogenes | — | out of scope; excluded from references |

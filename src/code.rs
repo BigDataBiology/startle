@@ -45,8 +45,8 @@ const TABLES: &[TableDef] = &[
 /// Translation tables accepted on the command line.
 pub const SUPPORTED_TABLES: &[u8] = &[4, 11, 25];
 
-/// Automatic choice between tables 11 and 4: CheckM's rule (also CheckM2's
-/// and GTDB-Tk's). Genes are called under both tables, and table 4 is chosen
+/// The choice between tables 11 and 4 (`-g 11,4`): CheckM's rule (also
+/// CheckM2's and GTDB-Tk's). Genes are called under both tables, and table 4 is chosen
 /// only if its coding density beats table 11's by more than this...
 pub const AUTO_MIN_GAIN: f64 = 0.05;
 /// ...and is itself above this. Otherwise table 11.

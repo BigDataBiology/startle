@@ -183,14 +183,14 @@ fn coding_models_run() {
 }
 
 #[test]
-fn auto_table() {
+fn choose_table_11_or_4() {
     // One gene in table 4; in table 11 its first TGA cuts it to 96 bp (CTG
     // before each TGA, so no other frame gains a start).
     let t4 = format!("{FLANK}ATG{}{}TAA{FLANK}", format!("{}TGA", "GCC".repeat(30)).repeat(10), "GCC".repeat(30));
-    let (ok, text) = run("auto-4", &format!(">c\n{t4}\n"), &["-g", "auto"]);
+    let (ok, text) = run("auto-4", &format!(">c\n{t4}\n"), &["-g", "11,4"]);
     assert!(ok);
     let lines: Vec<&str> = text.lines().collect();
-    assert!(lines[2].starts_with("# startle: translation table 4 chosen automatically (coding density: table 11 0.09"), "{text}");
+    assert!(lines[2].starts_with("# startle: translation table 4 chosen from 11,4 (coding density: table 11 0.09"), "{text}");
     let genes: Vec<Vec<&str>> = lines.iter().filter(|l| !l.starts_with('#')).map(|l| l.split('\t').collect()).collect();
     assert_eq!(genes.len(), 1, "{text}");
     assert_eq!((genes[0][3], genes[0][4]), ("13", &*(t4.len() - 12).to_string()));
@@ -199,13 +199,15 @@ fn auto_table() {
     assert_eq!(text.lines().filter(|l| !l.starts_with("# ")).collect::<Vec<_>>(), t4_fixed.lines().collect::<Vec<_>>());
 
     // No TGA at all: both tables give the same genes, so table 11.
-    let (ok, text) = run("auto-11", &format!(">c\n{}\n", two_start_gene()), &["-g", "auto", "--model", "atg"]);
+    let (ok, text) = run("auto-11", &format!(">c\n{}\n", two_start_gene()), &["-g", "11,4", "--model", "atg"]);
     assert!(ok);
-    assert!(text.contains("# startle: translation table 11 chosen automatically"), "{text}");
+    assert!(text.contains("# startle: translation table 11 chosen from 11,4"), "{text}");
     assert_eq!(text.lines().filter(|l| !l.starts_with('#')).count(), 1, "{text}");
 
-    let (ok, _) = run("auto-stops", ">c\nACGT\n", &["-g", "auto", "--stops", "/nonexistent"]);
+    let (ok, _) = run("auto-stops", ">c\nACGT\n", &["-g", "11,4", "--stops", "/nonexistent"]);
     assert!(!ok);
-    let (ok, _) = run("auto-bad", ">c\nACGT\n", &["-g", "automatic"]);
-    assert!(!ok);
+    for bad in ["auto", "4,11", "11,25", "11,"] {
+        let (ok, _) = run("auto-bad", ">c\nACGT\n", &["-g", bad]);
+        assert!(!ok, "{bad}");
+    }
 }

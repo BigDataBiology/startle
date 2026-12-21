@@ -71,11 +71,13 @@ Model variants are selected by CLI flags in one binary, not separate programs.
 - `src/bin/startle.rs`: clap CLI (`-i`, `-o`, `-g` table, `--model`, `--stops`
   oracle-stop file, `--max-rounds` of self-training, `-v` per-round training
   diagnostics on stderr). Keep it thin; logic belongs in the library.
-  `-g auto` (not with `--stops`) runs the chosen model under tables 11 and
-  4, keeps the genes of the table `code::choose_table` picks from the two
-  coding densities (`lib.rs` `coding_density`: CheckM's rule, table 4 only
-  if its density is > 0.05 higher and > 0.70), and records the choice and
-  both densities in a `# startle:` comment line after the GFF header.
+  `-g 11,4` (not with `--stops`; it was `-g auto`) runs the chosen model
+  under tables 11 and 4, keeps the genes of the table `code::choose_table`
+  picks from the two coding densities (`lib.rs` `coding_density`: bases
+  covered, each counted once, as `-overlap` calls long overlaps under a
+  wrong table; CheckM's rule, table 4 only if its density is > 0.05 higher
+  and > 0.70), and records the choice and both densities in a `# startle:`
+  comment line after the GFF header.
 - `src/lib.rs`: FASTA reading (needletail; sequences upper-cased, ID = first
   header word), stop-list reading and GFF writing.
 - Oracle-stop mode (`--stops`): a stop is a `StopSite` (`orfs.rs`): strand
