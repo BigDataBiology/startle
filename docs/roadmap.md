@@ -901,6 +901,36 @@ properly under the mixture, then benchmark.
     work: replace it by learned evidence (e.g. whether TGA is read through
     in conserved positions) when this is revisited. Renamed `-g 11,4`: the
     tables it chooses between, the first preferred.
+    *Replaced by TGA readthrough (22 December 2026; `src/recoding.rs`):* the
+    density gain did not separate the groups: on the SPIRE MAGs startle's
+    false table-4 calls gained 0.050–0.097 and real table-4 genomes as
+    little as 0.066, so no margin fixes it (removing TGA from the stops
+    lengthens ORFs in non-coding DNA too, by an amount that depends on GC
+    and the non-coding share). Now `-g 11,4` calls genes under table 11 and
+    scores, with the genome's coding chain trained on that call, the
+    in-frame stretch after each codon up to the next TAA/TAG: coding
+    continues past TGA ends of a table-4 genome (they are internal Trp
+    codons), as past internal TGG codons, and not past real stops, as past
+    TAA/TAG ends. The two controls come from the genome itself; three
+    models (table 11, table 4, mixed per contig) are compared by Bayes
+    factors (beta-binomial per contig; π of the mixed model integrated).
+    Table 4 is called only if chosen, so on table-11 genomes `-g 11,4` now
+    costs what `-g 11` does (0.96×; it was 2.45×, as a table-4 run costs
+    1.4× a table-11 one). On 3,239 SPIRE MAGs (`-overlap`, against Codetta;
+    startle-benchmarks): all 604 firm table-4 and 100 table-25 MAGs table 4,
+    0 of 2,497 table-11 MAGs (all 66 of the old rule's false table-4 calls,
+    993 with a density gain near the margin, 1,438 at random), and none of
+    Codetta's 38 weak table-4 calls (3–28 TGA columns). Gene length by stop
+    codon was weaker evidence (table-11 calls in a table-4 genome are
+    fragments whatever their stop). A first version with a free table-4
+    rate above the TAA/TAG one called table 4 or mixed on 18 of 1,438
+    random table-11 MAGs, from small differences between stop codons: the
+    TGG control makes the table-4 model sharp. *Flagged* `mixed_code`: 7
+    table-11 bins with table-4-like contigs (7–43% of the bases; ln BF
+    29–340; two are among Codetta's weak table-4 calls: perhaps phages or
+    contaminants that read TGA as Trp, not checked) and 32 table-4 genomes
+    with 1–15% table-11-like bases (ln BF margins 0.2–25: contaminants, or
+    readthrough varying between contigs). *Future:* table per contig.
   - *Future:* `-g 11,25`, the same choice with 25 for 4. They give the
     same genes (same stops and starts), so the only difference is in
     proteins (TGA: W in 4, G in 25): add it together with protein output.
@@ -1147,7 +1177,7 @@ marine…), kept only if the benchmark shows it helps.
 | Issue | Phase | Notes |
 |---|---|---|
 | Translation tables 11 / 4 / 25 (stop and start sets as data) | 2 | design in from the start |
-| Automatic table detection | 5 | `-g 11,4` (was `-g auto`): CheckM's 11-vs-4 coding-density rule, covered bases counted once; tested on SPIRE MAGs; `-g 11,25` with protein output |
+| Automatic table detection | 5 | `-g 11,4` (was `-g auto`): TGA readthrough in the table-11 call against TAA/TAG and TGG controls, Bayes factors, mixed bins flagged (was CheckM's coding-density rule); tested on SPIRE MAGs; table per contig; `-g 11,25` with protein output |
 | Recoded phages | 5 | decide whether in scope |
 | Selenocysteine / pyrrolysine readthrough | — | out of scope; excluded from references, counted |
 | Programmed frameshifts, pseudogenes | — | out of scope; excluded from references |

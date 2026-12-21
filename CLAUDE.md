@@ -72,12 +72,12 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   oracle-stop file, `--max-rounds` of self-training, `-v` per-round training
   diagnostics on stderr). Keep it thin; logic belongs in the library.
   `-g 11,4` (not with `--stops`; it was `-g auto`) runs the chosen model
-  under tables 11 and 4, keeps the genes of the table `code::choose_table`
-  picks from the two coding densities (`lib.rs` `coding_density`: bases
-  covered, each counted once, as `-overlap` calls long overlaps under a
-  wrong table; CheckM's rule, table 4 only if its density is > 0.05 higher
-  and > 0.70), and records the choice and both densities in a `# startle:`
-  comment line after the GFF header.
+  under table 11, lets `recoding::choose_11_or_4` choose from that call,
+  runs it under table 4 only if table 4 is chosen, and records the choice
+  and its evidence in a `# startle:` comment line after the GFF header
+  (`key=value` fields, parsed by startle-benchmarks). Flags (`flag()` in the
+  CLI: `# startle: flag <name>: <message>` lines plus a warning on stderr)
+  mark results to look at; so far only `mixed_code`.
 - `src/lib.rs`: FASTA reading (needletail; sequences upper-cased, ID = first
   header word), stop-list reading and GFF writing.
 - Oracle-stop mode (`--stops`): a stop is a `StopSite` (`orfs.rs`): strand
@@ -87,7 +87,7 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   model's rule; no length limit, no overlap resolution); stops that give none
   are warned about on stderr, not errors.
 - `src/code.rs`: translation tables **as data** (stop set + start set; tables
-  11, 4, 25) and the automatic 11-vs-4 rule (`choose_table`). Codons are 2-bit indices 0..64 (A=0, C=1, G=2, T=3, first base
+  11, 4, 25). Codons are 2-bit indices 0..64 (A=0, C=1, G=2, T=3, first base
   most significant); a codon containing a non-ACGT base is neither start nor
   stop.
 - `src/orfs.rs`: stop-to-stop ORFs on both strands, each carrying all
@@ -131,6 +131,21 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   on the training starts (`mixture_centred_on`; e.g. Shine-Dalgarno vs
   leaderless genes), against the other candidates' model; the downstream
   part stays shared.
+- `src/recoding.rs`: the 11-vs-4 choice of `-g 11,4`. From a table-11
+  call: the coding LLR (codon chain of `coding.rs`, trained on the call's
+  complete genes against all six frames) of the in-frame stretch after a
+  codon, up to the next stop of both tables (TGA skipped, breaking the
+  chain); coding *continues* if it is positive. Scored after TGA ends (per
+  contig), and two controls pooled over contigs: after TAA/TAG ends (what a
+  stop does) and after internal TGG codons (what Trp, TGA's table-4 reading,
+  does). Each control's rate has a Beta posterior (uniform prior); each
+  contig's TGA ends are beta-binomial under one of them. Models: table 11
+  (all contigs like TAA/TAG), table 4 (all like TGG), mixed (each contig
+  table 4 with probability `π`, uniform, integrated on a grid). The best
+  marginal likelihood wins (ties to 11); a mixed genome takes the majority
+  of its bases' table and is flagged. A table-4 model with a free rate above
+  the TAA/TAG rate was tried first: small differences between stop codons
+  then called table 4 or mixed on table-11 genomes (3 + 15 of 1,438).
 - `src/length.rs`: gene length prior, `ln P(L | gene)` for a log-normal
   fitted to the training genes' lengths in codons, centred (mean over them
   subtracted). Not a stop-free reward: the coding score has that already,

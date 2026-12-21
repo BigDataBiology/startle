@@ -84,9 +84,11 @@ struct Args {
     #[arg(short, long)]
     output: PathBuf,
     /// Translation table (4, 11 or 25), or `11,4` to choose: call genes under
-    /// tables 11 and 4 and keep table 4 only if its coding density (bases in
-    /// genes, each counted once) is more than 0.05 higher and above 0.70
-    /// (CheckM's rule); the choice is written as a comment in the GFF. Table
+    /// table 11, and under table 4 only if coding continues past the call's
+    /// TGA stops more often than past its TAA/TAG stops (by a Bayes factor);
+    /// the choice and its evidence are written as a comment in the GFF, and
+    /// a genome that reads TGA through on only part of its contigs is
+    /// flagged (`mixed_code`; genes called with the majority's table). Table
     /// 25 has the same genes as 4 (it differs only in TGA's amino acid).
     #[arg(short = 'g', long, default_value = "11", value_parser = parse_table)]
     table: Table,
@@ -137,20 +139,38 @@ fn main() -> Result<()> {
     let (table, Calls { genes, missing, rounds }) = match args.table {
         Table::Fixed(id) => (id, call_genes(&args, &GeneticCode::new(id)?, &seqs, given.as_deref())),
         Table::Choose11Or4 => {
+            // Table 4 is called only if the table-11 call's 3' ends choose it.
             let calls_11 = call_genes(&args, &GeneticCode::new(11)?, &seqs, None);
-            let calls_4 = call_genes(&args, &GeneticCode::new(4)?, &seqs, None);
+            let choice = startle::recoding::choose_11_or_4(&seqs, &calls_11.genes);
             let density_11 = startle::coding_density(&seqs, &calls_11.genes);
-            let density_4 = startle::coding_density(&seqs, &calls_4.genes);
-            let table = startle::choose_table(density_11, density_4);
+            let (calls, density_4) = if choice.table == 4 {
+                let calls_4 = call_genes(&args, &GeneticCode::new(4)?, &seqs, None);
+                let d = startle::coding_density(&seqs, &calls_4.genes);
+                (calls_4, format!("{d:.4}"))
+            } else {
+                (calls_11, "NA".to_string())
+            };
             let note = format!(
-                "translation table {table} chosen from 11,4 \
-                 (coding density: table 11 {density_11:.4}, table 4 {density_4:.4})"
+                "translation table {} chosen from 11,4: {} density_11={density_11:.4} density_4={density_4}",
+                choice.table,
+                choice.describe()
             );
             writeln!(out, "# startle: {note}")?;
             if args.verbose {
                 eprintln!("startle: {note}");
             }
-            (table, if table == 4 { calls_4 } else { calls_11 })
+            if choice.mixed {
+                flag(
+                    &mut out,
+                    "mixed_code",
+                    &format!(
+                        "coding continues past TGA on part of the genome only (posterior share of bases {:.3}): \
+                         genes called with table {}, that of the majority",
+                        choice.evidence.mixed_share_4, choice.table
+                    ),
+                )?;
+            }
+            (choice.table, calls)
         }
     };
     if args.verbose {
@@ -306,6 +326,14 @@ fn describe_beta(b: &startle::adjacency::Adjacency) -> String {
     } else {
         String::new()
     }
+}
+
+/// Flag the genome: a `# startle: flag <name>: <message>` line in the GFF
+/// and a warning on stderr.
+fn flag(out: &mut impl Write, name: &str, message: &str) -> Result<()> {
+    writeln!(out, "# startle: flag {name}: {message}")?;
+    eprintln!("startle: warning: flag {name}: {message}");
+    Ok(())
 }
 
 fn unscored(genes: Vec<predict::Scored>) -> Vec<Gene> {

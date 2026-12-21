@@ -5,7 +5,8 @@
 //! coding potential ([`coding`]), start-codon priors ([`starts`]), the
 //! start context ([`context`]) and the gene length prior ([`length`]), and
 //! the chain decoder with interactions between consecutive genes
-//! ([`adjacency`]; Phase 4).
+//! ([`adjacency`]; Phase 4), and the choice between tables 11 and 4
+//! ([`recoding`]).
 
 pub mod adjacency;
 pub mod baseline;
@@ -16,6 +17,7 @@ pub mod length;
 pub mod orfs;
 pub mod overlap;
 pub mod predict;
+pub mod recoding;
 pub mod starts;
 
 use std::collections::HashMap;
@@ -25,7 +27,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 pub use baseline::Gene;
-pub use code::{GeneticCode, SUPPORTED_TABLES, choose_table};
+pub use code::{GeneticCode, SUPPORTED_TABLES};
 pub use orfs::{StopSite, Strand};
 
 /// One input sequence (contig, chromosome or plasmid).
@@ -37,12 +39,10 @@ pub struct Contig {
 }
 
 /// Coding density: the bases covered by genes (including stop codons, on
-/// either strand) over all bases. A base in several genes counts once:
-/// CheckM sums gene lengths instead, which is nearly the same on Prodigal's
-/// calls (short overlaps), but models that allow overlaps of any length call
-/// many long overlaps under a wrong table (TGA read through), and summing
-/// them would favour that table. `genes` and `seqs` are per contig; 0 if
-/// there is no sequence.
+/// either strand) over all bases. A base in several genes counts once
+/// (CheckM sums gene lengths instead, which is nearly the same on Prodigal's
+/// calls, with their short overlaps). `genes` and `seqs` are per contig; 0
+/// if there is no sequence.
 pub fn coding_density(seqs: &[&[u8]], genes: &[Vec<Gene>]) -> f64 {
     let total: usize = seqs.iter().map(|s| s.len()).sum();
     let coding: usize = genes.iter().map(|g| covered_bases(g)).sum();

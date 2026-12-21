@@ -182,27 +182,66 @@ fn coding_models_run() {
     }
 }
 
+/// A deterministic genome of `n` forward genes made of pseudo-random sense
+/// codons (all 61 used, with a codon bias like real genes': two thirds drawn
+/// from 15 of them), separated by [`FLANK`]: with `tga_inside`, each gene
+/// has a TGA every 40 codons (Trp in table 4) and ends in TAA; without, none
+/// inside, and the genes end in TAA, TAG and TGA in turn.
+fn random_genome(n: usize, tga_inside: bool) -> String {
+    const BASES: [char; 4] = ['A', 'C', 'G', 'T'];
+    let sense: Vec<String> = (0..64)
+        .map(|i| format!("{}{}{}", BASES[i >> 4], BASES[(i >> 2) & 3], BASES[i & 3]))
+        .filter(|c| !["TAA", "TAG", "TGA"].contains(&c.as_str()))
+        .collect();
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut seq = String::from(FLANK);
+    for g in 0..n {
+        seq.push_str("ATG");
+        for k in 1..300 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let c = if x % 3 == 0 { (x >> 8) % 61 } else { (x >> 8) % 15 };
+            seq.push_str(if tga_inside && k % 40 == 0 { "TGA" } else { &sense[c as usize] });
+        }
+        seq.push_str(if tga_inside { "TAA" } else { ["TAA", "TAG", "TGA"][g % 3] });
+        seq.push_str(FLANK);
+    }
+    seq
+}
+
 #[test]
 fn choose_table_11_or_4() {
-    // One gene in table 4; in table 11 its first TGA cuts it to 96 bp (CTG
-    // before each TGA, so no other frame gains a start).
-    let t4 = format!("{FLANK}ATG{}{}TAA{FLANK}", format!("{}TGA", "GCC".repeat(30)).repeat(10), "GCC".repeat(30));
-    let (ok, text) = run("auto-4", &format!(">c\n{t4}\n"), &["-g", "11,4"]);
+    // Table 4: under table 11 the genes end at their TGAs, and coding
+    // continues past them. With a coding model: the evidence is scored by a
+    // coding model trained on the call, and the baselines' calls (shadow
+    // ORFs included) train too poor a one on a genome this small.
+    let t4 = format!(">c\n{}\n", random_genome(30, true));
+    let (ok, text) = run("auto-4", &t4, &["-g", "11,4", "--model", "coding"]);
     assert!(ok);
     let lines: Vec<&str> = text.lines().collect();
-    assert!(lines[2].starts_with("# startle: translation table 4 chosen from 11,4 (coding density: table 11 0.09"), "{text}");
-    let genes: Vec<Vec<&str>> = lines.iter().filter(|l| !l.starts_with('#')).map(|l| l.split('\t').collect()).collect();
-    assert_eq!(genes.len(), 1, "{text}");
-    assert_eq!((genes[0][3], genes[0][4]), ("13", &*(t4.len() - 12).to_string()));
-    let (ok, t4_fixed) = run("auto-4-fixed", &format!(">c\n{t4}\n"), &["-g", "4"]);
+    assert!(lines[2].starts_with("# startle: translation table 4 chosen from 11,4: tga_continues="), "{}", lines[2]);
+    assert!(!lines[2].contains("density_4=NA") && !text.contains("flag"), "{}", lines[2]);
+    let (ok, t4_fixed) = run("auto-4-fixed", &t4, &["-g", "4", "--model", "coding"]);
     assert!(ok);
     assert_eq!(text.lines().filter(|l| !l.starts_with("# ")).collect::<Vec<_>>(), t4_fixed.lines().collect::<Vec<_>>());
 
-    // No TGA at all: both tables give the same genes, so table 11.
-    let (ok, text) = run("auto-11", &format!(">c\n{}\n", two_start_gene()), &["-g", "11,4", "--model", "atg"]);
+    // Table 11: coding continues past no stop, TGA or not.
+    let t11 = format!(">c\n{}\n", random_genome(30, false));
+    let (ok, text) = run("auto-11", &t11, &["-g", "11,4", "--model", "coding"]);
     assert!(ok);
-    assert!(text.contains("# startle: translation table 11 chosen from 11,4"), "{text}");
-    assert_eq!(text.lines().filter(|l| !l.starts_with('#')).count(), 1, "{text}");
+    assert!(text.contains("# startle: translation table 11 chosen from 11,4: tga_continues="), "{text}");
+    assert!(text.contains(" density_4=NA") && !text.contains("flag"), "{text}");
+    let (ok, t11_fixed) = run("auto-11-fixed", &t11, &["-g", "11", "--model", "coding"]);
+    assert!(ok);
+    assert_eq!(text.lines().filter(|l| !l.starts_with("# ")).collect::<Vec<_>>(), t11_fixed.lines().collect::<Vec<_>>());
+
+    // No TGA ends at all: no evidence either way, so table 11.
+    let (ok, text) = run("auto-none", &format!(">c\n{}\n", two_start_gene()), &["-g", "11,4", "--model", "atg"]);
+    assert!(text.contains(" taa_tag_continues=0/1 tgg_continues=0/0 "), "{text}");
+    assert!(ok);
+    assert!(text.contains("# startle: translation table 11 chosen from 11,4: tga_continues=0/0 "), "{text}");
+    assert!(text.contains(" ln_bf_4=0.00 "), "{text}");
 
     let (ok, _) = run("auto-stops", ">c\nACGT\n", &["-g", "11,4", "--stops", "/nonexistent"]);
     assert!(!ok);
