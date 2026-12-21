@@ -112,10 +112,22 @@ impl GeneticCode {
         codon_index(seq, i).is_some_and(|c| self.stop[c])
     }
 
+    /// Is codon index `c` (0..64) a stop codon?
+    #[inline]
+    pub fn is_stop(&self, c: usize) -> bool {
+        self.stop[c]
+    }
+
     /// The start codon at `seq[i..i + 3]`, if it is one.
     #[inline]
     pub fn start_at(&self, seq: &[u8], i: usize) -> Option<StartCodon> {
         codon_index(seq, i).and_then(|c| self.start[c])
+    }
+
+    /// Is codon index `c` (0..64) a canonical start codon?
+    #[inline]
+    pub fn is_start(&self, c: usize) -> bool {
+        self.start[c].is_some()
     }
 }
 

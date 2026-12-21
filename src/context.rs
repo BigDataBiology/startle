@@ -207,9 +207,26 @@ impl ContextCounts {
     /// under the plain model (in `classes` equal parts), so it is
     /// deterministic.
     pub fn mixture_centred_on(&self, centre: &ContextCounts, classes: usize) -> ContextModel {
+        self.mixture_with_centre(Some(centre), classes)
+    }
+
+    /// As [`Self::mixture_centred_on`], without subtracting the training
+    /// starts' mean weight (uncentred log-likelihood ratio).
+    pub fn mixture_uncentred(&self, classes: usize) -> ContextModel {
+        self.mixture_with_centre(None, classes)
+    }
+
+    fn mixture_with_centre(&self, centre: Option<&ContextCounts>, classes: usize) -> ContextModel {
         assert!(classes >= 1, "at least one class is needed");
         if classes == 1 || self.windows.is_empty() {
-            return self.model_centred_on(centre);
+            let mut m = match centre {
+                Some(c) => self.model_centred_on(c),
+                None => ContextModel { w: self.log_ratios(), mixture: None, offset: 0.0 },
+            };
+            if centre.is_none() {
+                m.offset = 0.0;
+            }
+            return m;
         }
         let w = self.log_ratios();
         let other = other_probs(&self.upstream[..UP], &self.downstream[..UP]).into_iter().map(|q| q.map(f64::ln)).collect();
@@ -251,8 +268,10 @@ impl ContextCounts {
             }
         }
         let mut model = ContextModel { w, mixture: Some(Mixture { classes: comps, other }), offset: 0.0 };
-        if !centre.windows.is_empty() {
-            model.offset = centre.windows.iter().map(|x| model.window_weight(x)).sum::<f64>() / centre.windows.len() as f64;
+        if let Some(centre) = centre {
+            if !centre.windows.is_empty() {
+                model.offset = centre.windows.iter().map(|x| model.window_weight(x)).sum::<f64>() / centre.windows.len() as f64;
+            }
         }
         model
     }

@@ -116,6 +116,12 @@ impl StartPrior {
         codon.map_or(0.0, |c| self.w[index(c)] - self.offset)
     }
 
+    /// The uncentred log ratio of a start codon; zero for none (a 5'-partial
+    /// gene).
+    pub fn uncentred_weight(&self, codon: Option<StartCodon>) -> f64 {
+        codon.map_or(0.0, |c| self.w[index(c)])
+    }
+
     /// The log ratios, uncentred, in the order ATG, GTG, TTG (for
     /// diagnostics: the weights differ from them by a constant).
     pub fn weights(&self) -> [f64; 3] {

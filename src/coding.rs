@@ -15,7 +15,7 @@
 //! score came out about twice as confident as it should: next to the
 //! [start-codon weights](crate::starts) it then pulled starts downstream.
 
-use crate::code::codon_index;
+use crate::code::{GeneticCode, codon_index};
 
 /// Number of hexamers: two codons, 64 × 64.
 pub const N_HEXAMERS: usize = 4096;
@@ -70,6 +70,38 @@ impl HexamerCounts {
     /// Hexamers counted as coding so far.
     pub fn n_coding(&self) -> u64 {
         self.coding.iter().sum()
+    }
+
+    /// Probability mass of canonical start codons under the coding first-codon
+    /// marginal (with the same +1 per hexamer pseudocount as [`Self::model`]).
+    pub fn coding_start_mass(&self, code: &GeneticCode) -> f64 {
+        let tc = self.n_coding() as f64 + N_HEXAMERS as f64;
+        let mut mass = 0.0;
+        for c in 0..64 {
+            if code.is_start(c) {
+                for b in 0..64 {
+                    mass += self.coding[(c << 6) | b] as f64 + 1.0;
+                }
+            }
+        }
+        mass / tc
+    }
+
+    /// Unconditional background probability of each stop codon (zero for sense
+    /// codons), from the background first-codon marginal.
+    pub fn bg_stop_probs(&self, code: &GeneticCode) -> [f64; 64] {
+        let tb = self.background.iter().sum::<u64>() as f64 + N_HEXAMERS as f64;
+        let mut out = [0.0f64; 64];
+        for c in 0..64 {
+            if code.is_stop(c) {
+                let mut sum = 0.0;
+                for b in 0..64 {
+                    sum += self.background[(c << 6) | b] as f64 + 1.0;
+                }
+                out[c] = sum / tb;
+            }
+        }
+        out
     }
 
     /// The model. Each distribution has a pseudocount of one for every

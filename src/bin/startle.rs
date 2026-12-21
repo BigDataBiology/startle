@@ -44,6 +44,10 @@ enum Model {
     /// genes are not limited to 60 bp after the first round: β scores each
     /// by a learned distribution of overlap lengths.
     CodingStartContextMixLengthBetaSeedOverlap,
+    /// As `coding-start-context-mix-length-beta-seed-overlap`, with uncentred
+    /// semi-Markov generative accounting (uncentred start, stop, context and
+    /// length LLRs plus a learned intergenic initiation prior).
+    CodingStartContextMixLengthBetaSeedOverlapGen,
 }
 
 /// The `-g` argument.
@@ -195,10 +199,12 @@ fn call_genes(args: &Args, code: &GeneticCode, seqs: &[&[u8]], given: Option<&[V
         | Model::CodingStartContextMixLength
         | Model::CodingStartContextMixLengthBeta
         | Model::CodingStartContextMixLengthBetaSeed
-        | Model::CodingStartContextMixLengthBetaSeedOverlap => {
+        | Model::CodingStartContextMixLengthBetaSeedOverlap
+        | Model::CodingStartContextMixLengthBetaSeedOverlapGen => {
             use Model::*;
             let m = args.model;
-            let any_overlap = matches!(m, CodingStartContextMixLengthBetaSeedOverlap);
+            let generative = matches!(m, CodingStartContextMixLengthBetaSeedOverlapGen);
+            let any_overlap = generative || matches!(m, CodingStartContextMixLengthBetaSeedOverlap);
             let seed = any_overlap || matches!(m, CodingStartContextMixLengthBetaSeed);
             let beta = seed || matches!(m, CodingStartContextMixLengthBeta);
             let length = beta || matches!(m, CodingStartContextMixLength);
@@ -211,6 +217,7 @@ fn call_genes(args: &Args, code: &GeneticCode, seqs: &[&[u8]], given: Option<&[V
                 adjacency: beta,
                 seed_coding: seed,
                 any_overlap,
+                generative,
             };
             let max_rounds = args.max_rounds as usize;
             let (prediction, missing) = match given {

@@ -98,23 +98,30 @@ impl LengthModel {
         self.params
     }
 
-    /// The weight of a gene of `codons` codons (stop codon excluded): the
-    /// centred `ln P(L | gene)`, or for a `partial` gene that of its visible
-    /// length. Zero if flat.
-    pub fn weight(&self, codons: usize, partial: bool) -> f64 {
+    /// The uncentred `ln P(L | gene)` for a gene of `codons` codons (stop
+    /// codon excluded), or for a `partial` gene that of its visible length.
+    /// Zero if flat.
+    pub fn uncentred_weight(&self, codons: usize, partial: bool) -> f64 {
         let Some((mu, sigma)) = self.params else { return 0.0 };
         let x = (codons.max(1) as f64).ln();
         let z = (x - mu) / sigma;
-        // Mean of ln P(L | gene) over the genes it was fitted to.
-        let centre = -mu - (sigma * (2.0 * std::f64::consts::PI).sqrt()).ln() - 0.5;
-        let ln_p = if partial {
+        if partial {
             // ln P(length ≥ L) − ln E[length].
             ln_erfc(z / std::f64::consts::SQRT_2) - std::f64::consts::LN_2 - (mu + sigma * sigma / 2.0)
         } else {
             // Density of ln L, less ln L for the density per codon.
             -0.5 * z * z - (sigma * (2.0 * std::f64::consts::PI).sqrt()).ln() - x
-        };
-        ln_p - centre
+        }
+    }
+
+    /// The weight of a gene of `codons` codons (stop codon excluded): the
+    /// centred `ln P(L | gene)`, or for a `partial` gene that of its visible
+    /// length. Zero if flat.
+    pub fn weight(&self, codons: usize, partial: bool) -> f64 {
+        let Some((mu, sigma)) = self.params else { return 0.0 };
+        // Mean of ln P(L | gene) over the genes it was fitted to.
+        let centre = -mu - (sigma * (2.0 * std::f64::consts::PI).sqrt()).ln() - 0.5;
+        self.uncentred_weight(codons, partial) - centre
     }
 }
 

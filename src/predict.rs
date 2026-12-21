@@ -37,7 +37,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::baseline::{self, Gene, MAX_OVERLAP, MIN_GENE_LEN, StartRule};
-use crate::code::GeneticCode;
+use crate::code::{GeneticCode, codon_index};
 use crate::coding::{CodingModel, HexamerCounts};
 use crate::orfs::{self, Orf, StopSite, Strand, reverse_complement};
 use crate::starts::{self, StartCounts, StartPrior};
@@ -104,12 +104,34 @@ pub struct Features {
     /// not cluttered with long overlaps; the distribution learned from it is
     /// corrected for that limit.
     pub any_overlap: bool,
+    /// Uncentred semi-Markov generative accounting: replaces per-feature
+    /// centring of start, context and length with uncentred log-likelihood
+    /// ratios, adds stop-codon usage/presence (`ln P_gene(stop) / P_bg(stop)`)
+    /// and start-codon presence (`-ln P_coding(is_start)`), a gene-initiation
+    /// prior `ln(0.5 * q)` and per-bp saved-intergenic term `-ln(1 - q)` (from
+    /// the genome's own mean non-overlapping intergenic distance, subtracted
+    /// once on overlaps), and clamps shared coding subtraction to ≥ 0.
+    pub generative: bool,
 }
 
 /// The trained parameters.
 struct Model {
     coding: CodingModel,
     start: StartPrior,
+    /// Uncentred stop-codon LLR `ln(P_gene(s) / P_bg(s))` (zero unless
+    /// generative accounting is active).
+    stop_w: [f64; 64],
+    /// Whether uncentred semi-Markov generative accounting is active for this
+    /// round (false in round 0 or with too few training genes/pairs).
+    generative_active: bool,
+    /// Per-gene initiation prior `ln(0.5 * q)` (0.0 unless generative).
+    gene_prior: f64,
+    /// Per-bp saved intergenic log-prob `-ln(1 - q)` (0.0 unless generative).
+    saved_ig_per_bp: f64,
+    /// Start-codon presence LLR `-ln P_coding(is_start)` (0.0 unless generative).
+    start_presence: f64,
+    /// Clamp shared coding evidence subtraction to ≥ 0 in overlap decoding.
+    nonneg_shared: bool,
     context: ContextModel,
     length: LengthModel,
     /// None: the α-only decoder.
@@ -118,12 +140,28 @@ struct Model {
 
 impl Model {
     /// The score of the gene of ORF `o` (on `seq`, its strand) starting at
-    /// `pos` with `codon`, given the ORF's coding `scores` (from
-    /// [`CodingModel::suffix_scores`]).
+    /// `pos` with `codon`, given the ORF's coding `scores`.
     fn start_score(&self, o: &Orf, seq: &[u8], scores: &[f64], pos: usize, codon: crate::code::StartCodon) -> f64 {
         let k = (pos - o.begin) / 3;
         let codons = (body_end(o) - pos) / 3;
-        scores[k] + self.start.weight(Some(codon)) + self.context.weight(seq, pos) + self.length.weight(codons, o.open_3p)
+        if self.generative_active {
+            let stop_w = if !o.open_3p {
+                codon_index(seq, o.end - 3).map_or(0.0, |c| self.stop_w[c])
+            } else {
+                0.0
+            };
+            let bp = o.end - pos;
+            self.gene_prior
+                + self.saved_ig_per_bp * bp as f64
+                + scores[k]
+                + self.start.uncentred_weight(Some(codon))
+                + self.start_presence
+                + stop_w
+                + self.context.weight(seq, pos)
+                + self.length.uncentred_weight(codons, o.open_3p)
+        } else {
+            scores[k] + self.start.weight(Some(codon)) + self.context.weight(seq, pos) + self.length.weight(codons, o.open_3p)
+        }
     }
 }
 
@@ -265,7 +303,21 @@ fn orf_candidates_scored(o: &Orf, seq: &[u8], model: &Model, n: usize, min_len: 
     let mut out = Vec::new();
     if o.open_5p {
         if o.end - o.begin >= min_len {
-            let score = scores[0] + model.length.weight((be - o.begin) / 3, true);
+            let codons = (be - o.begin) / 3;
+            let score = if model.generative_active {
+                let stop_w = if !o.open_3p {
+                    codon_index(seq, o.end - 3).map_or(0.0, |c| model.stop_w[c])
+                } else {
+                    0.0
+                };
+                model.gene_prior
+                    + model.saved_ig_per_bp * (o.end - o.begin) as f64
+                    + scores[0]
+                    + stop_w
+                    + model.length.uncentred_weight(codons, true)
+            } else {
+                scores[0] + model.length.weight(codons, true)
+            };
             out.push(Scored { gene: gene(o.begin, None), score });
         }
         return out;
@@ -373,9 +425,12 @@ fn confident(o: &Orf, seq: &[u8], model: &Model, chosen: usize, min_len: usize) 
 /// distances of consecutive genes. Partial genes are skipped (but not for the
 /// last, where only positions matter). The start prior and context are learned
 /// from the genes whose start is [`confident`] under `prev`, the model that
-/// predicted them (all genes if `None`), and centred on all genes.
+/// predicted them (all genes if `None`), and centred on all genes (or
+/// uncentred when `features.generative` is active).
+#[allow(clippy::too_many_arguments)]
 fn train(
     bg: &HexamerCounts,
+    code: &GeneticCode,
     prepared: &[Prepared],
     genes: &[Vec<Scored>],
     extra: &[Vec<Scored>],
@@ -387,6 +442,7 @@ fn train(
     let learn_context = features.context && learn;
     let mut counts = bg.clone();
     let mut lengths = LengthCounts::new();
+    let mut stop_counts = [0u64; 64];
     // Confident genes for the weights, all genes for centring them.
     let mut starts = StartCounts::new();
     let mut all_starts = StartCounts::new();
@@ -394,7 +450,7 @@ fn train(
     let mut pairs = AdjacencyCounts::new();
     for (p, gs) in prepared.iter().zip(genes) {
         let n = p.seq.len();
-        if features.adjacency && learn {
+        if (features.adjacency || features.generative) && learn {
             pairs.add_contig(&gs.iter().map(|s| s.gene.clone()).collect::<Vec<_>>());
         }
         // ORFs by strand and end (strand coordinates), to find a gene's ORF.
@@ -405,10 +461,15 @@ fn train(
         };
         for g in gs.iter().map(|s| &s.gene).filter(|g| !g.partial_5p && !g.partial_3p) {
             let (a, b) = strand_span(g, n);
-            counts.add_coding(p.strand_seq(g.strand), a, b - 3);
+            let seq = p.strand_seq(g.strand);
+            counts.add_coding(seq, a, b - 3);
+            if let Some(sc) = codon_index(seq, b - 3) {
+                if code.is_stop(sc) {
+                    stop_counts[sc] += 1;
+                }
+            }
             lengths.add((b - 3 - a) / 3);
             if let Some(o) = by_end.get(&(g.strand, b)) {
-                let seq = p.strand_seq(g.strand);
                 let chosen = g.start_codon.map(|_| a);
                 let sure = chosen.is_some_and(|c| prev.is_none_or(|m| confident(o, seq, m, c, p.min_len)));
                 all_starts.add(o, chosen, p.min_len);
@@ -431,9 +492,31 @@ fn train(
         }
     }
     let start = if learn_starts { starts.prior_centred_on(&all_starts) } else { StartPrior::flat() };
-    let classes = if features.context_mix { UPSTREAM_CLASSES } else { 1 };
-    let context = ctx.map_or_else(ContextModel::flat, |(sure, all)| sure.mixture_centred_on(&all, classes));
     let length = if features.length && learn { lengths.model() } else { LengthModel::flat() };
+    let generative_active = features.generative && learn && length.params().is_some() && pairs.apart_pairs() >= adjacency::MIN_PAIRS;
+    let classes = if features.context_mix { UPSTREAM_CLASSES } else { 1 };
+    let context = ctx.map_or_else(ContextModel::flat, |(sure, all)| {
+        if generative_active { sure.mixture_uncentred(classes) } else { sure.mixture_centred_on(&all, classes) }
+    });
+    let mut stop_w = [0.0f64; 64];
+    let (gene_prior, saved_ig_per_bp, start_presence) = if generative_active {
+        let bg_stops = bg.bg_stop_probs(code);
+        let n_stops = (0..64).filter(|&c| code.is_stop(c)).count() as f64;
+        let tot_g = stop_counts.iter().sum::<u64>() as f64;
+        if tot_g > 0.0 && n_stops > 0.0 {
+            for c in 0..64 {
+                if code.is_stop(c) && bg_stops[c] > 0.0 {
+                    let pg = (stop_counts[c] as f64 + 1.0) / (tot_g + n_stops);
+                    stop_w[c] = (pg / bg_stops[c]).ln();
+                }
+            }
+        }
+        let q = 1.0 / (1.0 + pairs.mean_apart());
+        let sp = -(counts.coding_start_mass(code).max(1e-9)).ln();
+        ((0.5 * q).ln(), -(1.0 - q).ln(), sp)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
     // The overlap limit the genes were called under, if any (the first
     // round's, if `prev` is None).
     let limit = prev.and_then(|m| m.adjacency.as_ref()).map_or(Some(MAX_OVERLAP), Adjacency::limit);
@@ -442,7 +525,19 @@ fn train(
         (true, false) => pairs.model(),
         (true, true) => pairs.model_any_overlap(limit),
     });
-    Model { coding: counts.model(), start, context, length, adjacency }
+    Model {
+        coding: counts.model(),
+        start,
+        stop_w,
+        generative_active,
+        gene_prior,
+        saved_ig_per_bp,
+        start_presence,
+        nonneg_shared: features.generative,
+        context,
+        length,
+        adjacency,
+    }
 }
 
 fn predict_contig(p: &Prepared, model: &Model) -> Vec<Scored> {
@@ -465,7 +560,16 @@ fn predict_contig(p: &Prepared, model: &Model) -> Vec<Scored> {
                 }
                 scores.push(if cands.len() > before { suffix } else { Vec::new() });
             }
-            adjacency::decode_counting_once(cands, &adjacency::SharedBases { scores: &scores, evidence }, beta)
+            adjacency::decode_counting_once(
+                cands,
+                &adjacency::SharedBases {
+                    scores: &scores,
+                    evidence,
+                    nonneg: model.nonneg_shared,
+                    saved_ig_per_bp: model.saved_ig_per_bp,
+                },
+                beta,
+            )
         }
         Some(beta) => adjacency::decode(candidates(p, model), beta),
         None => decode(candidates(p, model)),
@@ -483,7 +587,7 @@ fn candidates(p: &Prepared, model: &Model) -> Vec<Scored> {
 /// start prior, start context and length prior (if in `features`) are
 /// learned from the second round on. With [`Features::seed_coding`], every
 /// round's coding chain is trained on the seed too.
-fn self_train<F>(prepared: &[Prepared], seed: Vec<Vec<Scored>>, features: Features, max_rounds: usize, predict: F) -> Prediction
+fn self_train<F>(prepared: &[Prepared], code: &GeneticCode, seed: Vec<Vec<Scored>>, features: Features, max_rounds: usize, predict: F) -> Prediction
 where
     F: Fn(&Prepared, &Model) -> Vec<Scored>,
 {
@@ -494,7 +598,7 @@ where
     let mut rounds = Vec::new();
     let mut prev: Option<Model> = None;
     for round in 0..max_rounds {
-        let model = train(&bg, prepared, &genes, &extra, features, round > 0, prev.as_ref());
+        let model = train(&bg, code, prepared, &genes, &extra, features, round > 0, prev.as_ref());
         let next: Vec<Vec<Scored>> = prepared.iter().map(|p| predict(p, &model)).collect();
         let stats = round_stats(prepared, &next, &genes, &model);
         let same = stats.new == 0 && stats.genes == genes.iter().map(Vec::len).sum::<usize>();
@@ -522,7 +626,7 @@ pub fn predict(contigs: &[&[u8]], code: &GeneticCode, features: Features, max_ro
                 .collect()
         })
         .collect();
-    self_train(&prepared, seed, features, max_rounds, predict_contig)
+    self_train(&prepared, code, seed, features, max_rounds, predict_contig)
 }
 
 /// Oracle-stop mode: one gene per given stop (`stops[i]` for `contigs[i]`),
@@ -565,7 +669,7 @@ pub fn predict_at_stops(
         .collect();
     // The seed is the given stops' genes: no call to narrow.
     let features = Features { seed_coding: false, ..features };
-    let genes = self_train(&prepared, seed, features, max_rounds, |p, model| {
+    let genes = self_train(&prepared, code, seed, features, max_rounds, |p, model| {
         let n = p.seq.len();
         let mut genes: Vec<Scored> = p
             .orfs
@@ -757,8 +861,17 @@ mod tests {
         let code = GeneticCode::new(11).unwrap();
         let mut state = 7;
         let (seq, _) = synthetic_genome(&mut state);
-        for any_overlap in [false, true] {
-        let features = Features { start_prior: true, context: true, context_mix: true, length: true, adjacency: true, seed_coding: true, any_overlap };
+        for (any_overlap, generative) in [(false, false), (true, false), (true, true)] {
+        let features = Features {
+            start_prior: true,
+            context: true,
+            context_mix: true,
+            length: true,
+            adjacency: true,
+            seed_coding: true,
+            any_overlap,
+            generative,
+        };
         // One round: the coding model only, start weights still flat.
         let one = predict(&[&seq], &code, features, 1);
         assert_eq!(one.rounds.len(), 1);
@@ -809,9 +922,9 @@ mod tests {
         ];
         let joined: Vec<Vec<Scored>> = vec![call[0].iter().chain(&seed[0]).cloned().collect()];
         let features = Features::default();
-        let with = train(&bg, &prepared, &call, &seed, features, true, None);
-        let both = train(&bg, &prepared, &joined, &[], features, true, None);
-        let alone = train(&bg, &prepared, &call, &[], features, true, None);
+        let with = train(&bg, &code, &prepared, &call, &seed, features, true, None);
+        let both = train(&bg, &code, &prepared, &joined, &[], features, true, None);
+        let alone = train(&bg, &code, &prepared, &call, &[], features, true, None);
         let scores = |m: &Model| m.coding.suffix_scores(&seq, 0, seq.len() / 3 * 3);
         assert_eq!(scores(&with), scores(&both));
         assert_ne!(scores(&with), scores(&alone));
@@ -851,6 +964,12 @@ mod tests {
         let model = |w: [f64; 3]| Model {
             coding: crate::coding::HexamerCounts::new().model(),
             start: StartPrior::with_weights(w),
+            stop_w: [0.0; 64],
+            generative_active: false,
+            gene_prior: 0.0,
+            saved_ig_per_bp: 0.0,
+            start_presence: 0.0,
+            nonneg_shared: false,
             context: ContextModel::flat(),
             length: LengthModel::flat(),
             adjacency: None,

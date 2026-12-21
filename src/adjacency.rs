@@ -233,6 +233,12 @@ pub struct SharedBases<'a> {
     pub scores: &'a [Vec<f64>],
     /// Per candidate, in the candidates' order.
     pub evidence: Vec<Evidence>,
+    /// Never forgive negative shared coding evidence (clamp shared coding
+    /// subtraction to ≥ 0).
+    pub nonneg: bool,
+    /// Per-bp saved intergenic credit (`-ln(1 - q)` in generative mode) to
+    /// subtract once on overlapping bases so they are not credited twice.
+    pub saved_ig_per_bp: f64,
 }
 
 impl SharedBases<'_> {
@@ -255,12 +261,13 @@ impl SharedBases<'_> {
 
     /// What to take off the score of `left` (with evidence `el`) and
     /// `right` (`er`), consecutive, for the `o` bp they share: the smaller
-    /// of the two genes' coding scores of those bases, so that the call
-    /// counts them once, as the better of the two explains them.
+    /// of the two genes' coding scores of those bases (clamped to ≥ 0 when
+    /// `nonneg`), plus the saved-intergenic term of the shared bases.
     fn shared(&self, left: &Gene, el: &Evidence, right: &Gene, er: &Evidence, o: usize) -> f64 {
         let l = self.end_score(el, o, left.strand == Strand::Forward);
         let r = self.end_score(er, o, right.strand == Strand::Reverse);
-        l.min(r)
+        let sh = l.min(r);
+        (if self.nonneg { sh.max(0.0) } else { sh }) + self.saved_ig_per_bp * o as f64
     }
 }
 
@@ -483,6 +490,16 @@ impl AdjacencyCounts {
             self.pairs += 1;
             self.sum_x += (d + MAX_OVERLAP as isize) as f64;
         }
+    }
+
+    /// Non-overlapping consecutive pairs counted.
+    pub fn apart_pairs(&self) -> usize {
+        self.apart
+    }
+
+    /// Mean distance of non-overlapping consecutive pairs (≥ 1 bp).
+    pub fn mean_apart(&self) -> f64 {
+        (self.apart_sum / self.apart.max(1) as f64).max(1.0)
     }
 
     /// Consecutive pairs counted.
