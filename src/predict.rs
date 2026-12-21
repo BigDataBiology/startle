@@ -776,8 +776,18 @@ where
     F: Fn(&Prepared, &Model, &mut StartScores) -> Vec<Scored>,
 {
     assert!(max_rounds >= 1, "at least one training round is needed");
-    let bg = background(prepared);
-    let extra = if features.seed_coding { seed.clone() } else { Vec::new() };
+    let mut bg = background(prepared);
+    // The seed's coding counts, the same every round (a gene in both counts
+    // twice), are counted once, with the background.
+    if features.seed_coding {
+        for (p, gs) in prepared.iter().zip(&seed) {
+            for g in gs.iter().map(|s| &s.gene).filter(|g| !g.partial_5p && !g.partial_3p) {
+                let (a, b) = strand_span(g, p.seq.len());
+                bg.add_coding_encoded(p.strand_seq(g.strand), a, b - 3);
+            }
+        }
+    }
+    let extra: Vec<Vec<Scored>> = Vec::new();
     let mut genes = seed;
     let mut rounds = Vec::new();
     let mut prev: Option<Model> = None;

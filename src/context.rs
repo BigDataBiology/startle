@@ -360,21 +360,53 @@ impl ContextCounts {
         let mut counts = vec![vec![[0.0f64; 4]; UP]; classes];
         let mut shares = vec![0.0f64; classes];
         let mut l = vec![0.0f64; classes];
+        // With up to four classes, the counts by slot, base and class (each
+        // window's responsibilities added to all classes at once).
+        let mut lane_counts: Option<Box<Lanes>> = (classes <= 4).then(|| Box::new([[[0.0; 4]; 4]; UP]));
         for iteration in 0..=MIXTURE_ITERATIONS {
             // M step: each class's share and upstream base distributions,
             // with a pseudocount of one. All classes in one pass over the
             // windows (each sum still in window order).
-            for (cs, sh) in counts.iter_mut().zip(&mut shares) {
-                cs.iter_mut().for_each(|c| *c = [1.0; 4]);
-                *sh = 0.0;
-            }
-            for (x, r) in self.windows.iter().zip(&resp) {
-                for c in 0..classes {
-                    let rc = r[c];
-                    shares[c] += rc;
-                    let cs = &mut counts[c];
-                    for k in (0..UP).filter(|&k| x[k] != NONE) {
-                        cs[k][x[k] as usize & 3] += rc;
+            shares.fill(0.0);
+            match &mut lane_counts {
+                Some(lc) => {
+                    for slot in lc.iter_mut() {
+                        *slot = [[1.0; 4]; 4];
+                    }
+                    for (x, r) in self.windows.iter().zip(&resp) {
+                        let mut rs = [0.0f64; 4];
+                        rs[..classes].copy_from_slice(&r[..classes]);
+                        for (sh, &rc) in shares.iter_mut().zip(r) {
+                            *sh += rc;
+                        }
+                        for (slot, &b) in lc.iter_mut().zip(&x[..UP]) {
+                            if b != NONE {
+                                let cell = &mut slot[b as usize & 3];
+                                for j in 0..4 {
+                                    cell[j] += rs[j];
+                                }
+                            }
+                        }
+                    }
+                    for (c, cs) in counts.iter_mut().enumerate() {
+                        for (cell, slot) in cs.iter_mut().zip(lc.iter()) {
+                            *cell = std::array::from_fn(|b| slot[b][c]);
+                        }
+                    }
+                }
+                None => {
+                    for cs in counts.iter_mut() {
+                        cs.iter_mut().for_each(|c| *c = [1.0; 4]);
+                    }
+                    for (x, r) in self.windows.iter().zip(&resp) {
+                        for c in 0..classes {
+                            let rc = r[c];
+                            shares[c] += rc;
+                            let cs = &mut counts[c];
+                            for k in (0..UP).filter(|&k| x[k] != NONE) {
+                                cs[k][x[k] as usize & 3] += rc;
+                            }
+                        }
                     }
                 }
             }

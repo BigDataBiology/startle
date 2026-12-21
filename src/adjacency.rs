@@ -322,14 +322,22 @@ fn decode_impl(cands: Vec<Scored>, shared: Option<&SharedBases>, beta: &Adjacenc
     // run[s][i]: the best F (and its candidate) among the first i candidates
     // on strand s.
     let mut run: [Vec<Option<(f64, usize)>>; 2] = [vec![None; n + 1], vec![None; n + 1]];
+    // The candidates ending before the current one's end (ends are sorted).
+    let mut before = 0;
     for (i, c) in cands.iter().enumerate() {
         let g = &c.gene;
+        while ends[before] < g.right {
+            before += 1;
+        }
         // Possible predecessors: the candidates that end before g (and, with
         // a limit, at distance ≥ −limit); those of them that do not start
         // before g are skipped below.
-        let legal = ends.partition_point(|&e| e < g.right && limit.is_none_or(|l| e <= g.left + l));
+        let legal = match limit {
+            None => before,
+            Some(l) => count_at_most(&ends, before, g.left + l),
+        };
         // Of those, the first `far` are at distance ≥ NEAR (and start before g).
-        let far = if g.left >= NEAR { ends.partition_point(|&e| e <= g.left - NEAR) } else { 0 };
+        let far = if g.left >= NEAR { count_at_most(&ends, legal, g.left - NEAR) } else { 0 };
         let mut best = 0.0;
         let mut arg = None;
         for s in [Strand::Forward, Strand::Reverse] {
@@ -386,6 +394,24 @@ fn decode_impl(cands: Vec<Scored>, shared: Option<&SharedBases>, beta: &Adjacenc
     }
     out.sort_by_key(|c| (c.gene.left, c.gene.right, c.gene.strand == Strand::Reverse));
     out
+}
+
+/// How many of the sorted `ends` are at most `x`, given that none from `hi`
+/// on are (`ends.partition_point(|&e| e <= x)`), searching back from `hi`:
+/// the answer is usually close to it.
+fn count_at_most(ends: &[usize], hi: usize, x: usize) -> usize {
+    debug_assert!(ends[hi..].first().is_none_or(|&e| e > x));
+    // Invariant: ends[upper..hi] are all > x.
+    let mut upper = hi;
+    let mut step = 1;
+    loop {
+        let lower = upper.saturating_sub(step);
+        if lower == 0 || ends[lower] <= x {
+            return lower + ends[lower..upper].partition_point(|&e| e <= x);
+        }
+        upper = lower;
+        step *= 2;
+    }
 }
 
 /// The total score of a call (genes sorted by shrunk end, i.e. any legal
@@ -1035,5 +1061,24 @@ mod tests {
         assert_eq!(beta.at(Arrangement::Divergent, NEAR as isize - 1), 2000.0 + NEAR as f64 - 1.0);
         assert_eq!(beta.at(Arrangement::Divergent, NEAR as isize), -1.0);
         assert_eq!(beta.far(Arrangement::Tandem), -1.0);
+    }
+
+    #[test]
+    fn count_at_most_is_partition_point() {
+        let mut state = 5u64;
+        let mut next = |m: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % m
+        };
+        for _ in 0..200 {
+            let mut ends: Vec<usize> = (0..next(40)).map(|_| next(100) as usize).collect();
+            ends.sort();
+            for x in 0..110 {
+                let want = ends.partition_point(|&e| e <= x);
+                for hi in want..=ends.len() {
+                    assert_eq!(count_at_most(&ends, hi, x), want, "{ends:?} {hi} {x}");
+                }
+            }
+        }
     }
 }
