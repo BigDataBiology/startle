@@ -370,8 +370,9 @@ impl ContextStats {
     }
 
     /// Update a copy of these prior stats with new observations from `obs`
-    /// (`ContextCounts`) using one soft-EM E-step under the prior's mixture
-    /// classes, for fast MAP adaptation on mid-length contigs.
+    /// (`ContextCounts`) by running MAP-EM to convergence (holding `self` as
+    /// the conjugate Dirichlet prior on class weights and slot probabilities),
+    /// for MAP adaptation on mid-length contigs.
     pub fn adapt_with(&self, obs: &ContextCounts) -> Self {
         let mut out = self.clone();
         for (a, b) in out.chosen.iter_mut().zip(&obs.chosen) {
@@ -393,41 +394,52 @@ impl ContextStats {
         if out.classes.is_empty() || obs.windows.is_empty() {
             return out;
         }
-        // Assign each observed window softly to the prior's classes and add to
-        // the prior's class sufficient statistics.
-        let k = out.classes.len();
-        let total_share: f64 = out.classes.iter().map(|(s, _)| *s).sum();
-        let comps: Vec<(f64, Vec<[f64; 4]>)> = out
-            .classes
-            .iter()
-            .map(|(share, raw)| {
-                let lp: Vec<[f64; 4]> = raw
-                    .iter()
-                    .map(|c| {
-                        let t: f64 = c.iter().map(|&v| v + 1.0).sum();
-                        std::array::from_fn(|b| ((c[b] + 1.0) / t).ln())
-                    })
-                    .collect();
-                (((share + 1.0) / (total_share + k as f64)).ln(), lp)
-            })
-            .collect();
+        let k = self.classes.len();
         let mut l = vec![0.0f64; k];
-        for x in &obs.windows {
-            for (lv, (lw, lp)) in l.iter_mut().zip(&comps) {
-                *lv = lw + log_lik(lp, x, 0..UP);
-            }
-            let z = log_sum_exp(l.iter().copied());
-            for (c, &lv) in l.iter().enumerate() {
-                let r = (lv - z).exp();
-                out.classes[c].0 += r;
-                let slots = &mut out.classes[c].1;
-                for (slot, &b) in slots.iter_mut().zip(&x[..UP]) {
-                    if b != NONE {
-                        slot[b as usize & 3] += r;
+        let mut cur = self.classes.clone();
+        for _ in 0..15 {
+            let total_share: f64 = cur.iter().map(|(s, _)| *s).sum();
+            let comps: Vec<(f64, Vec<[f64; 4]>)> = cur
+                .iter()
+                .map(|(share, raw)| {
+                    let lp: Vec<[f64; 4]> = raw
+                        .iter()
+                        .map(|c| {
+                            let t: f64 = c.iter().map(|&v| v + 1.0).sum();
+                            std::array::from_fn(|b| ((c[b] + 1.0) / t).ln())
+                        })
+                        .collect();
+                    (((share + 1.0) / (total_share + k as f64)).ln(), lp)
+                })
+                .collect();
+            let mut next = self.classes.clone();
+            for x in &obs.windows {
+                for (lv, (lw, lp)) in l.iter_mut().zip(&comps) {
+                    *lv = lw + log_lik(lp, x, 0..UP);
+                }
+                let z = log_sum_exp(l.iter().copied());
+                for (c, &lv) in l.iter().enumerate() {
+                    let r = (lv - z).exp();
+                    next[c].0 += r;
+                    let slots = &mut next[c].1;
+                    for (slot, &b) in slots.iter_mut().zip(&x[..UP]) {
+                        if b != NONE {
+                            slot[b as usize & 3] += r;
+                        }
                     }
                 }
             }
+            let max_diff = cur
+                .iter()
+                .zip(&next)
+                .map(|((a, _), (b, _))| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            cur = next;
+            if max_diff < 1e-3 {
+                break;
+            }
         }
+        out.classes = cur;
         out
     }
 }
@@ -1058,5 +1070,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn adapt_with_map_em_shifts_class_shares() {
+        // Prior favors class 0 (80% share, A-rich) over class 1 (20% share, G-rich);
+        // observed contig has 120 windows all from class 1 (G-rich). MAP-EM must
+        // shift class 1 above class 0 cleanly without drifting outside [0, N].
+        let mut s0 = vec![[1.0; 4]; UP];
+        let mut s1 = vec![[1.0; 4]; UP];
+        for p in 18..25 {
+            s0[p] = [16.0, 1.0, 1.0, 1.0];
+            s1[p] = [1.0, 1.0, 16.0, 1.0];
+        }
+        let prior = ContextStats {
+            chosen: vec![[5; 4]; LEN],
+            upstream: vec![[5; 4]; LEN],
+            downstream: vec![[5; 4]; LEN],
+            n_chosen: 20,
+            classes: vec![(16.0, s0), (4.0, s1)],
+            offset: 0.0,
+        };
+        let mut obs = ContextCounts::new();
+        let mut win = [1u8; LEN]; // C everywhere except G motif in 18..25
+        win[18..25].fill(2); // G
+        for _ in 0..120 {
+            obs.add_windows(&[win], 0);
+        }
+        let adapted = prior.adapt_with(&obs);
+        let (sh0, sh1) = (adapted.classes[0].0, adapted.classes[1].0);
+        assert!(sh1 > sh0 * 5.0, "expected class 1 to dominate after MAP-EM: {sh0} vs {sh1}");
+        assert!(((sh0 + sh1) - 140.0).abs() < 1e-6, "total weight conserved: {}", sh0 + sh1);
     }
 }
