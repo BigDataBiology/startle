@@ -931,6 +931,33 @@ properly under the mixture, then benchmark.
     contaminants that read TGA as Trp, not checked) and 32 table-4 genomes
     with 1–15% table-11-like bases (ln BF margins 0.2–25: contaminants, or
     readthrough varying between contigs). *Future:* table per contig.
+    *Revised (22 December 2026), after all 30,415 SPIRE and 2,676 dog
+    MAGs (startle-benchmarks):* table calls were right (0 false table 4
+    of 28,255 Codetta table-11 MAGs; CheckM2 74), but 324 + 7 MAGs were
+    flagged, most with ln BF margins below 3. Two causes fixed: (1) the
+    stretch after an internal TGG ran to the next TAA/TAG, so in GC-rich
+    genomes (most genes ending in TGA) past the gene's end; it now ends
+    at the gene's own stop (median rate in the formerly flagged GC-rich
+    MAGs 0.39 → 0.80). (2) Readthrough rates vary between contigs more
+    than counting noise: the controls are now counted per contig and
+    each is a Beta across contigs (pooled mean, κ by moments, capped at
+    the pooled posterior's). On the 331 flagged MAGs: 214 still flagged,
+    none of the table calls changed but one firm table-25 MAG (now 11,
+    mixed, share 0.42); on the 3,239 validation MAGs flags 40 → 38, calls
+    unchanged. What remains: table-4 genomes whose TGA ends continue a
+    little less often than their TGG codons (≈0.91 vs 0.96: spurious
+    TGA-ended genes in the table-11 call), which the mixed model absorbs
+    (margins 0.1–10), and table-11 bins at margins below 3.
+    *Found on the way:* on GC-rich genomes the self-trained call can lock
+    onto shadow frames. spire_mag_00907233 (GC 0.75, 97.8% complete):
+    4,484 genes, of which only 1,190 share a 3' end with Prodigal's 3,360;
+    2,407 are antisense to Prodigal genes and 852 in another frame on the
+    same strand (median 1,056 and 543 bp), so even 100–200-codon stretches
+    inside called genes score as coding only 75% of the time. Across SPIRE,
+    406 MAGs get > 1.2× Prodigal's gene count and 228 lose > 10 points of
+    CheckM2 completeness with startle's genes. A Phase 3/4 problem, not a
+    recoding one: the coding chain's training (seed, background) on
+    extreme-GC genomes.
   - *Future:* `-g 11,25`, the same choice with 25 for 4. They give the
     same genes (same stops and starts), so the only difference is in
     proteins (TGA: W in 4, G in 25): add it together with protein output.

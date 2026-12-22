@@ -135,13 +135,19 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   call: the coding LLR (codon chain of `coding.rs`, trained on the call's
   complete genes against all six frames) of the in-frame stretch after a
   codon, up to the next stop of both tables (TGA skipped, breaking the
-  chain); coding *continues* if it is positive. Scored after TGA ends (per
-  contig), and two controls pooled over contigs: after TAA/TAG ends (what a
-  stop does) and after internal TGG codons (what Trp, TGA's table-4 reading,
-  does). Each control's rate has a Beta posterior (uniform prior); each
-  contig's TGA ends are beta-binomial under one of them. Models: table 11
-  (all contigs like TAA/TAG), table 4 (all like TGG), mixed (each contig
-  table 4 with probability `π`, uniform, integrated on a grid). The best
+  chain); coding *continues* if it is positive. Scored per contig after TGA
+  ends, and for two controls: after TAA/TAG ends (what a stop does) and
+  after internal TGG codons, to the gene's own stop (what Trp, TGA's
+  table-4 reading, does; to the next TAA/TAG it ran past TGA-ended genes
+  into non-coding DNA in GC-rich genomes). Each control's rate across
+  contigs is a Beta with the pooled posterior mean (uniform prior) and a
+  concentration κ from the moment estimate of the beta-binomial
+  overdispersion, at most the pooled posterior's `n + 2` (`spread`; the
+  likelihood with the mean held fixed sends κ to 0 on one contig with
+  all-continuing counts); each contig's TGA ends are beta-binomial under
+  one of the two. Models: table 11 (all contigs like TAA/TAG), table 4 (all
+  like TGG), mixed (each contig table 4 with probability `π`, uniform,
+  integrated on a grid). The best
   marginal likelihood wins (ties to 11); a mixed genome takes the majority
   of its bases' table and is flagged. A table-4 model with a free rate above
   the TAA/TAG rate was tried first: small differences between stop codons
