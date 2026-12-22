@@ -14,6 +14,7 @@ pub mod code;
 pub mod coding;
 pub mod context;
 pub mod length;
+pub mod model;
 pub mod orfs;
 pub mod overlap;
 pub mod predict;
@@ -21,13 +22,15 @@ pub mod recoding;
 pub mod starts;
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
 pub use baseline::Gene;
 pub use code::{GeneticCode, SUPPORTED_TABLES};
+pub use model::{TrainedBank, TrainedModel};
 pub use orfs::{StopSite, Strand};
 
 /// One input sequence (contig, chromosome or plasmid).
@@ -81,6 +84,36 @@ pub fn read_fasta(path: &Path) -> Result<Vec<Contig>> {
         contigs.push(Contig { id, seq });
     }
     Ok(contigs)
+}
+
+/// Write a trained model to `path`.
+pub fn save_model(model: &TrainedModel, path: &Path) -> Result<()> {
+    let file = File::create(path).with_context(|| format!("cannot create {}", path.display()))?;
+    let mut w = BufWriter::new(file);
+    model.to_writer(&mut w)?;
+    w.flush()?;
+    Ok(())
+}
+
+/// Load a trained model from `path`.
+pub fn load_model(path: &Path) -> Result<TrainedModel> {
+    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    TrainedModel::from_reader(BufReader::new(file)).with_context(|| format!("invalid model {}", path.display()))
+}
+
+/// Write a model bank to `path`.
+pub fn save_bank(bank: &TrainedBank, path: &Path) -> Result<()> {
+    let file = File::create(path).with_context(|| format!("cannot create {}", path.display()))?;
+    let mut w = BufWriter::new(file);
+    bank.to_writer(&mut w)?;
+    w.flush()?;
+    Ok(())
+}
+
+/// Load a model bank from `path`.
+pub fn load_bank(path: &Path) -> Result<TrainedBank> {
+    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    TrainedBank::from_reader(BufReader::new(file)).with_context(|| format!("invalid model bank {}", path.display()))
 }
 
 /// Read a stop list for oracle-stop mode, grouped by sequence ID (in file

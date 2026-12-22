@@ -57,7 +57,8 @@ pub const UP: usize = 30;
 /// Bases after the start codon in the window.
 pub const DOWN: usize = 15;
 
-const LEN: usize = UP + DOWN;
+/// Total slots in the context window (`UP + DOWN`).
+pub const LEN: usize = UP + DOWN;
 
 /// Classes of upstream sequence in the mixture model. Three did better on
 /// some benchmark genomes and worse on others.
@@ -226,6 +227,211 @@ fn other_probs(upstream: &[[u64; 4]], downstream: &[[u64; 4]]) -> Vec<[f64; 4]> 
         .collect()
 }
 
+/// Per-class upstream mixture sufficient statistics: `(share, slot_counts)`.
+pub type ClassStats = (f64, Vec<[f64; 4]>);
+
+/// Additive sufficient statistics of a fitted [`ContextModel`] (without raw
+/// windows), suitable for serialization, cluster pooling, and prior
+/// adaptation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContextStats {
+    pub chosen: Vec<[u64; 4]>,
+    pub upstream: Vec<[u64; 4]>,
+    pub downstream: Vec<[u64; 4]>,
+    pub n_chosen: u64,
+    /// Per upstream mixture class (empty for a single-class model):
+    /// `(share, slot_counts)` where `slot_counts` has length [`UP`] and holds
+    /// raw fractional counts (before the +1 pseudocount).
+    pub classes: Vec<ClassStats>,
+    /// Centring offset subtracted from uncentred weights (`0.0` in generative mode).
+    pub offset: f64,
+}
+
+impl ContextStats {
+    /// Reconstruct the [`ContextModel`] from these sufficient statistics.
+    pub fn model(&self) -> ContextModel {
+        assert_eq!(self.chosen.len(), LEN);
+        assert_eq!(self.upstream.len(), LEN);
+        assert_eq!(self.downstream.len(), LEN);
+        let w: Vec<[f64; 4]> = self
+            .chosen
+            .iter()
+            .zip(other_probs(&self.upstream, &self.downstream))
+            .map(|(c, q)| {
+                let tc = c.iter().sum::<u64>() as f64 + 4.0;
+                std::array::from_fn(|b| ((c[b] as f64 + 1.0) / tc).ln() - q[b].ln())
+            })
+            .collect();
+        if self.classes.is_empty() {
+            return ContextModel { w, mixture: None, offset: self.offset };
+        }
+        let other: Vec<[f64; 4]> = other_probs(&self.upstream[..UP], &self.downstream[..UP]).into_iter().map(|q| q.map(f64::ln)).collect();
+        let k = self.classes.len();
+        let total_share: f64 = self.classes.iter().map(|(s, _)| *s).sum();
+        let comps: Vec<(f64, Vec<[f64; 4]>)> = self
+            .classes
+            .iter()
+            .map(|(share, raw)| {
+                let lp: Vec<[f64; 4]> = raw
+                    .iter()
+                    .map(|c| {
+                        let t: f64 = c.iter().map(|&v| v + 1.0).sum();
+                        std::array::from_fn(|b| ((c[b] + 1.0) / t).ln())
+                    })
+                    .collect();
+                (((share + 1.0) / (total_share + k as f64)).ln(), lp)
+            })
+            .collect();
+        let lanes = (k == 2).then(|| lanes(&[&comps[0].1, &comps[1].1, &other]));
+        ContextModel { w, mixture: Some(Mixture { classes: comps, other, lanes }), offset: self.offset }
+    }
+
+    /// Add `other`'s counts into `self`, aligning mixture classes by expected
+    /// log-likelihood so matching motifs (e.g. SD with SD, leaderless with
+    /// leaderless) pool together.
+    pub fn merge(&mut self, other: &Self) {
+        for (a, b) in self.chosen.iter_mut().zip(&other.chosen) {
+            for i in 0..4 {
+                a[i] += b[i];
+            }
+        }
+        for (a, b) in self.upstream.iter_mut().zip(&other.upstream) {
+            for i in 0..4 {
+                a[i] += b[i];
+            }
+        }
+        for (a, b) in self.downstream.iter_mut().zip(&other.downstream) {
+            for i in 0..4 {
+                a[i] += b[i];
+            }
+        }
+        let n_old = self.n_chosen as f64;
+        let n_add = other.n_chosen as f64;
+        if n_old + n_add > 0.0 {
+            self.offset = (self.offset * n_old + other.offset * n_add) / (n_old + n_add);
+        }
+        self.n_chosen += other.n_chosen;
+        if self.classes.is_empty() || other.classes.is_empty() {
+            if self.classes.is_empty() {
+                self.classes = other.classes.clone();
+            }
+            return;
+        }
+        assert_eq!(self.classes.len(), other.classes.len(), "mismatched context class counts");
+        // For two classes (the standard case), pick the pairing (identity vs
+        // swapped) with higher cross log-likelihood.
+        let lp = |raw: &[[f64; 4]]| -> Vec<[f64; 4]> {
+            raw.iter()
+                .map(|c| {
+                    let t: f64 = c.iter().map(|&v| v + 1.0).sum();
+                    std::array::from_fn(|b| ((c[b] + 1.0) / t).ln())
+                })
+                .collect()
+        };
+        let xll = |a_lp: &[[f64; 4]], b_raw: &[[f64; 4]]| -> f64 {
+            a_lp.iter().zip(b_raw).map(|(p, c)| (0..4).map(|b| p[b] * c[b]).sum::<f64>()).sum()
+        };
+        let swap = if self.classes.len() == 2 {
+            let lp0 = lp(&self.classes[0].1);
+            let lp1 = lp(&self.classes[1].1);
+            let id = xll(&lp0, &other.classes[0].1) + xll(&lp1, &other.classes[1].1);
+            let sw = xll(&lp0, &other.classes[1].1) + xll(&lp1, &other.classes[0].1);
+            sw > id
+        } else {
+            false
+        };
+        for (idx, (sh_a, slots_a)) in self.classes.iter_mut().enumerate() {
+            let src = if swap { 1 - idx } else { idx };
+            let (sh_b, slots_b) = &other.classes[src];
+            *sh_a += *sh_b;
+            for (ra, rb) in slots_a.iter_mut().zip(slots_b) {
+                for b in 0..4 {
+                    ra[b] += rb[b];
+                }
+            }
+        }
+    }
+
+    /// Scale all counts by `factor` (for MAP prior scaling).
+    pub fn scaled(&self, factor: f64) -> Self {
+        let sc = |x: u64| (x as f64 * factor).round() as u64;
+        ContextStats {
+            chosen: self.chosen.iter().map(|r| r.map(sc)).collect(),
+            upstream: self.upstream.iter().map(|r| r.map(sc)).collect(),
+            downstream: self.downstream.iter().map(|r| r.map(sc)).collect(),
+            n_chosen: sc(self.n_chosen),
+            classes: self
+                .classes
+                .iter()
+                .map(|(sh, slots)| (*sh * factor, slots.iter().map(|r| r.map(|v| v * factor)).collect()))
+                .collect(),
+            offset: self.offset,
+        }
+    }
+
+    /// Update a copy of these prior stats with new observations from `obs`
+    /// (`ContextCounts`) using one soft-EM E-step under the prior's mixture
+    /// classes, for fast MAP adaptation on mid-length contigs.
+    pub fn adapt_with(&self, obs: &ContextCounts) -> Self {
+        let mut out = self.clone();
+        for (a, b) in out.chosen.iter_mut().zip(&obs.chosen) {
+            for i in 0..4 {
+                a[i] += b[i];
+            }
+        }
+        for (a, b) in out.upstream.iter_mut().zip(&obs.upstream) {
+            for i in 0..4 {
+                a[i] += b[i];
+            }
+        }
+        for (a, b) in out.downstream.iter_mut().zip(&obs.downstream) {
+            for i in 0..4 {
+                a[i] += b[i];
+            }
+        }
+        out.n_chosen += obs.n_chosen;
+        if out.classes.is_empty() || obs.windows.is_empty() {
+            return out;
+        }
+        // Assign each observed window softly to the prior's classes and add to
+        // the prior's class sufficient statistics.
+        let k = out.classes.len();
+        let total_share: f64 = out.classes.iter().map(|(s, _)| *s).sum();
+        let comps: Vec<(f64, Vec<[f64; 4]>)> = out
+            .classes
+            .iter()
+            .map(|(share, raw)| {
+                let lp: Vec<[f64; 4]> = raw
+                    .iter()
+                    .map(|c| {
+                        let t: f64 = c.iter().map(|&v| v + 1.0).sum();
+                        std::array::from_fn(|b| ((c[b] + 1.0) / t).ln())
+                    })
+                    .collect();
+                (((share + 1.0) / (total_share + k as f64)).ln(), lp)
+            })
+            .collect();
+        let mut l = vec![0.0f64; k];
+        for x in &obs.windows {
+            for (lv, (lw, lp)) in l.iter_mut().zip(&comps) {
+                *lv = lw + log_lik(lp, x, 0..UP);
+            }
+            let z = log_sum_exp(l.iter().copied());
+            for (c, &lv) in l.iter().enumerate() {
+                let r = (lv - z).exp();
+                out.classes[c].0 += r;
+                let slots = &mut out.classes[c].1;
+                for (slot, &b) in slots.iter_mut().zip(&x[..UP]) {
+                    if b != NONE {
+                        slot[b as usize & 3] += r;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Counts for training a [`ContextModel`].
 #[derive(Clone, Debug)]
 pub struct ContextCounts {
@@ -341,7 +547,27 @@ impl ContextCounts {
         self.mixture_with_centre(None, classes)
     }
 
+    /// Fit a context model (with `classes` upstream mixture classes, centred on
+    /// `centre` if `Some`, or uncentred if `None`) and return both the model
+    /// and its exportable [`ContextStats`].
+    pub fn fit_stats(&self, centre: Option<&ContextCounts>, classes: usize) -> (ContextModel, ContextStats) {
+        let (model, class_stats) = self.mixture_with_centre_and_stats(centre, classes);
+        let stats = ContextStats {
+            chosen: self.chosen.clone(),
+            upstream: self.upstream.clone(),
+            downstream: self.downstream.clone(),
+            n_chosen: self.n_chosen,
+            classes: class_stats,
+            offset: model.offset,
+        };
+        (model, stats)
+    }
+
     fn mixture_with_centre(&self, centre: Option<&ContextCounts>, classes: usize) -> ContextModel {
+        self.mixture_with_centre_and_stats(centre, classes).0
+    }
+
+    fn mixture_with_centre_and_stats(&self, centre: Option<&ContextCounts>, classes: usize) -> (ContextModel, Vec<ClassStats>) {
         assert!(classes >= 1, "at least one class is needed");
         if classes == 1 || self.windows.is_empty() {
             let mut m = match centre {
@@ -351,7 +577,7 @@ impl ContextCounts {
             if centre.is_none() {
                 m.offset = 0.0;
             }
-            return m;
+            return (m, Vec::new());
         }
         let w = self.log_ratios();
         let other: Vec<[f64; 4]> = other_probs(&self.upstream[..UP], &self.downstream[..UP]).into_iter().map(|q| q.map(f64::ln)).collect();
@@ -453,7 +679,14 @@ impl ContextCounts {
                 model.offset = centre.windows.iter().map(|x| model.window_weight(x)).sum::<f64>() / centre.windows.len() as f64;
             }
         }
-        model
+        // Raw per-class counts without the +1 pseudocount, so ContextStats::model
+        // and pooled models add the pseudocount once.
+        let class_stats: Vec<(f64, Vec<[f64; 4]>)> = shares
+            .into_iter()
+            .zip(counts)
+            .map(|(sh, cs)| (sh, cs.into_iter().map(|row| row.map(|v| (v - 1.0).max(0.0))).collect()))
+            .collect();
+        (model, class_stats)
     }
 
     /// Per-slot log ratios, chosen starts against the others (balanced,

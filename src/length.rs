@@ -62,6 +62,28 @@ impl LengthCounts {
         self.sum_sq += x * x;
     }
 
+    /// Raw sufficient statistics `(n, sum(ln L), sum((ln L)^2))`.
+    pub fn raw(&self) -> (usize, f64, f64) {
+        (self.n, self.sum, self.sum_sq)
+    }
+
+    /// Construct from raw sufficient statistics (for model import and pooling).
+    pub fn from_raw(n: usize, sum: f64, sum_sq: f64) -> Self {
+        LengthCounts { n, sum, sum_sq }
+    }
+
+    /// Add `other`'s sufficient statistics into `self`.
+    pub fn merge(&mut self, other: &Self) {
+        self.n += other.n;
+        self.sum += other.sum;
+        self.sum_sq += other.sum_sq;
+    }
+
+    /// Scale sufficient statistics by `factor`.
+    pub fn scaled(&self, factor: f64) -> Self {
+        LengthCounts { n: (self.n as f64 * factor).round() as usize, sum: self.sum * factor, sum_sq: self.sum_sq * factor }
+    }
+
     /// The fitted, centred model: the maximum-likelihood log-normal, or a
     /// flat model with fewer than [`MIN_GENES`] genes.
     pub fn model(&self) -> LengthModel {
@@ -119,6 +141,40 @@ impl LengthModel {
         match self.table.get(codons) {
             Some(&(_, w)) if !partial => w,
             _ => self.compute_uncentred(codons, partial),
+        }
+    }
+
+    /// `ln P(L ≥ codons)` under the fitted log-normal (zero if flat): the
+    /// exact semi-Markov survival probability for a single-edge partial gene
+    /// (for a 3′-partial gene starting inside the contig, the probability it
+    /// runs past the edge; for a 5′-partial gene cut at the edge, the `1/E[L]`
+    /// of renewal density cancels with the `E[L]` of the stationary coding
+    /// fraction per reading frame).
+    pub fn ln_prob_ge(&self, codons: usize) -> f64 {
+        let Some((mu, sigma)) = self.params else { return 0.0 };
+        let z = ((codons.max(1) as f64).ln() - mu) / sigma;
+        ln_erfc(z / std::f64::consts::SQRT_2) - std::f64::consts::LN_2
+    }
+
+    /// `ln E[(L − codons)_+]` under the fitted log-normal (zero if flat): the
+    /// semi-Markov boundary weight (divided by `2 I`, with `gene_prior`) for a
+    /// contig-spanning (`partial_5p && partial_3p`) gene of `codons` visible
+    /// codons.
+    pub fn ln_expected_excess(&self, codons: usize) -> f64 {
+        let Some((mu, sigma)) = self.params else { return 0.0 };
+        let c = codons.max(1) as f64;
+        let x = c.ln();
+        let z = (x - mu) / sigma;
+        let ln_a = (mu + 0.5 * sigma * sigma) + ln_erfc((z - sigma) / std::f64::consts::SQRT_2) - std::f64::consts::LN_2;
+        let ln_b = x + ln_erfc(z / std::f64::consts::SQRT_2) - std::f64::consts::LN_2;
+        let diff = ln_b - ln_a;
+        if diff >= -1e-12 {
+            // Far in the upper tail where Chebyshev rounding can bring B ≈ A:
+            // asymptotic E[(L - c)_+] ≈ c * P(L >= c) * sigma^2 / z^2.
+            let tail = (sigma / z.max(1.0)).powi(2);
+            ln_b + tail.ln()
+        } else {
+            ln_a + (-diff.exp_m1()).ln()
         }
     }
 
@@ -246,5 +302,22 @@ mod tests {
             let total: f64 = (1..200_000).map(|l| (m.weight(l, partial) + centre).exp()).sum();
             assert!((total - 1.0).abs() < 0.01, "partial {partial}: {total}");
         }
+    }
+
+    #[test]
+    fn survival_and_expected_excess_match_numerical_sum() {
+        let m = LengthModel::log_normal(5.5, 0.7);
+        // P(L >= 1) ≈ 1; at median exp(5.5) ≈ 245, P(L >= 245) ≈ 0.5.
+        assert!(m.ln_prob_ge(1).exp() > 0.9999);
+        assert!((m.ln_prob_ge(245).exp() - 0.5).abs() < 0.01);
+        // E[(L - c)_+] summed directly from the density matches the closed form.
+        for c in [30usize, 150, 300, 1000] {
+            let num: f64 = (c..50_000).map(|l| (l - c) as f64 * m.uncentred_weight(l, false).exp()).sum();
+            let got = m.ln_expected_excess(c).exp();
+            assert!((got - num).abs() / num < 0.02, "c={c}: got={got} num={num}");
+        }
+        // Extreme tail stays finite and decreasing.
+        assert!(m.ln_expected_excess(50_000).is_finite());
+        assert!(m.ln_expected_excess(50_000) < m.ln_expected_excess(10_000));
     }
 }

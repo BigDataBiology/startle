@@ -217,6 +217,11 @@ impl Adjacency {
 /// found first in a deterministic order, so the result does not depend on the
 /// input order.
 pub fn decode(cands: Vec<Scored>, beta: &Adjacency) -> Vec<Scored> {
+    decode_impl(cands, None, beta).0
+}
+
+/// As [`decode`], also returning the optimal chain score `max(0, max_g F(g))`.
+pub fn decode_with_score(cands: Vec<Scored>, beta: &Adjacency) -> (Vec<Scored>, f64) {
     decode_impl(cands, None, beta)
 }
 
@@ -282,12 +287,17 @@ impl SharedBases<'_> {
 /// gene's evidence for free. A hard limit on overlaps was a crude guard
 /// against this. Only for β without a limit.
 pub fn decode_counting_once(cands: Vec<Scored>, shared: &SharedBases, beta: &Adjacency) -> Vec<Scored> {
+    decode_counting_once_with_score(cands, shared, beta).0
+}
+
+/// As [`decode_counting_once`], also returning the optimal chain score.
+pub fn decode_counting_once_with_score(cands: Vec<Scored>, shared: &SharedBases, beta: &Adjacency) -> (Vec<Scored>, f64) {
     assert_eq!(cands.len(), shared.evidence.len());
     assert!(beta.limit().is_none(), "counting shared bases once is for β without an overlap limit");
     decode_impl(cands, Some(shared), beta)
 }
 
-fn decode_impl(cands: Vec<Scored>, shared: Option<&SharedBases>, beta: &Adjacency) -> Vec<Scored> {
+fn decode_impl(cands: Vec<Scored>, shared: Option<&SharedBases>, beta: &Adjacency) -> (Vec<Scored>, f64) {
     let limit = beta.limit();
     if let Some(l) = limit {
         for c in &cands {
@@ -393,7 +403,7 @@ fn decode_impl(cands: Vec<Scored>, shared: Option<&SharedBases>, beta: &Adjacenc
         last = back[i];
     }
     out.sort_by_key(|c| (c.gene.left, c.gene.right, c.gene.strand == Strand::Reverse));
-    out
+    (out, top)
 }
 
 /// How many of the sorted `ends` are at most `x`, given that none from `hi`
@@ -431,7 +441,7 @@ fn bin_edges() -> Vec<isize> {
     (lo..-15).step_by(5).chain(-15..1).chain((1..NEAR as isize).step_by(10)).collect()
 }
 
-const N_BINS: usize = (MAX_OVERLAP - 15) / 5 + 16 + (NEAR - 1).div_ceil(10);
+pub const N_BINS: usize = (MAX_OVERLAP - 15) / 5 + 16 + (NEAR - 1).div_ceil(10);
 
 /// For each distance in `-MAX_OVERLAP..NEAR` (as `d + MAX_OVERLAP`), its bin.
 fn bin_table() -> Vec<usize> {
@@ -551,6 +561,69 @@ impl AdjacencyCounts {
     /// Consecutive pairs counted.
     pub fn pairs(&self) -> usize {
         self.pairs
+    }
+
+    /// Raw sufficient statistics for model export and pooling.
+    #[allow(clippy::type_complexity)]
+    pub fn raw(&self) -> (&[Vec<f64>; 3], usize, f64, [usize; 2], usize, &[Vec<f64>; 3], usize, f64) {
+        (&self.n, self.pairs, self.sum_x, self.strands, self.all_pairs, &self.overlaps, self.apart, self.apart_sum)
+    }
+
+    /// Add `other`'s counts into `self` (for cluster pooling and MAP adaptation).
+    pub fn merge(&mut self, other: &Self) {
+        for (a, b) in self.n.iter_mut().zip(&other.n) {
+            for (x, &y) in a.iter_mut().zip(b) {
+                *x += y;
+            }
+        }
+        self.pairs += other.pairs;
+        self.sum_x += other.sum_x;
+        self.strands[0] += other.strands[0];
+        self.strands[1] += other.strands[1];
+        self.all_pairs += other.all_pairs;
+        for (a, b) in self.overlaps.iter_mut().zip(&other.overlaps) {
+            if a.len() < b.len() {
+                a.resize(b.len(), 0.0);
+            }
+            for (x, &y) in a.iter_mut().zip(b) {
+                *x += y;
+            }
+        }
+        self.apart += other.apart;
+        self.apart_sum += other.apart_sum;
+    }
+
+    /// Scale all counts by `factor` (for MAP prior scaling).
+    pub fn scaled(&self, factor: f64) -> Self {
+        AdjacencyCounts {
+            n: std::array::from_fn(|a| self.n[a].iter().map(|&v| v * factor).collect()),
+            pairs: (self.pairs as f64 * factor).round() as usize,
+            sum_x: self.sum_x * factor,
+            strands: [(self.strands[0] as f64 * factor).round() as usize, (self.strands[1] as f64 * factor).round() as usize],
+            bins: self.bins.clone(),
+            all_pairs: (self.all_pairs as f64 * factor).round() as usize,
+            overlaps: std::array::from_fn(|a| self.overlaps[a].iter().map(|&v| v * factor).collect()),
+            apart: (self.apart as f64 * factor).round() as usize,
+            apart_sum: self.apart_sum * factor,
+        }
+    }
+
+    /// Construct from raw sufficient statistics (for model import and pooling).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_raw(
+        n: [Vec<f64>; 3],
+        pairs: usize,
+        sum_x: f64,
+        strands: [usize; 2],
+        all_pairs: usize,
+        overlaps: [Vec<f64>; 3],
+        apart: usize,
+        apart_sum: f64,
+    ) -> Self {
+        for b in &n {
+            assert_eq!(b.len(), N_BINS + 1);
+        }
+        AdjacencyCounts { n, pairs, sum_x, strands, bins: bin_table(), all_pairs, overlaps, apart, apart_sum }
     }
 
     /// β: per arrangement and bin, `ln((n + c) / (E + c))`, with n the pairs

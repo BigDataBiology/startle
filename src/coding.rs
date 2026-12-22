@@ -107,6 +107,33 @@ impl HexamerCounts {
         self.coding.iter().sum()
     }
 
+    /// Raw coding hexamer counts (length [`N_HEXAMERS`]).
+    pub fn coding_counts(&self) -> &[u64] {
+        &self.coding
+    }
+
+    /// Raw background hexamer counts (length [`N_HEXAMERS`]).
+    pub fn background_counts(&self) -> &[u64] {
+        &self.background
+    }
+
+    /// Raw background base counts `[A, C, G, T]`.
+    pub fn bg_bases(&self) -> [u64; 4] {
+        self.bg_bases
+    }
+
+    /// Raw background dinucleotide counts `[prev][next]`.
+    pub fn bg_dinucs(&self) -> [[u64; 4]; 4] {
+        self.bg_dinucs
+    }
+
+    /// Construct from raw sufficient statistics (for model import and pooling).
+    pub fn from_raw(coding: Vec<u64>, background: Vec<u64>, bg_bases: [u64; 4], bg_dinucs: [[u64; 4]; 4]) -> Self {
+        assert_eq!(coding.len(), N_HEXAMERS);
+        assert_eq!(background.len(), N_HEXAMERS);
+        HexamerCounts { coding, background, bg_bases, bg_dinucs }
+    }
+
     /// Probability mass of canonical start codons under the coding first-codon
     /// marginal (with the same +1 per hexamer pseudocount as [`Self::model`]).
     pub fn coding_start_mass(&self, code: &GeneticCode) -> f64 {
@@ -137,6 +164,56 @@ impl HexamerCounts {
             }
         }
         out
+    }
+
+    /// Genome GC fraction from the background base counts.
+    pub fn gc_fraction(&self) -> f64 {
+        let tot = self.bg_bases.iter().sum::<u64>() as f64;
+        if tot == 0.0 { 0.5 } else { (self.bg_bases[1] + self.bg_bases[2]) as f64 / tot }
+    }
+
+    /// Add `other`'s counts into `self` (for cluster pooling).
+    pub fn merge(&mut self, other: &Self) {
+        for (a, &b) in self.coding.iter_mut().zip(&other.coding) {
+            *a += b;
+        }
+        for (a, &b) in self.background.iter_mut().zip(&other.background) {
+            *a += b;
+        }
+        for (a, &b) in self.bg_bases.iter_mut().zip(&other.bg_bases) {
+            *a += b;
+        }
+        for (ra, rb) in self.bg_dinucs.iter_mut().zip(&other.bg_dinucs) {
+            for (a, &b) in ra.iter_mut().zip(rb) {
+                *a += b;
+            }
+        }
+    }
+
+    /// Scale all counts by `factor` (rounded to u64, for MAP prior scaling).
+    pub fn scaled(&self, factor: f64) -> Self {
+        let sc = |x: u64| (x as f64 * factor).round() as u64;
+        HexamerCounts {
+            coding: self.coding.iter().map(|&v| sc(v)).collect(),
+            background: self.background.iter().map(|&v| sc(v)).collect(),
+            bg_bases: self.bg_bases.map(sc),
+            bg_dinucs: self.bg_dinucs.map(|r| r.map(sc)),
+        }
+    }
+
+    /// Background codon-chain log-probabilities: `(ln P_bg(c), ln P_bg(c' | c))`,
+    /// matching the background denominator of [`Self::model`].
+    pub fn bg_chain(&self) -> (Box<[f64; 64]>, Box<[f64; N_HEXAMERS]>) {
+        let tb = self.background.iter().sum::<u64>() as f64 + N_HEXAMERS as f64;
+        let mut first_b = [0.0f64; 64];
+        for h in 0..N_HEXAMERS {
+            first_b[h >> 6] += self.background[h] as f64 + 1.0;
+        }
+        let codon_lp: Vec<f64> = (0..64).map(|c| (first_b[c] / tb).ln()).collect();
+        let trans_lp: Vec<f64> = (0..N_HEXAMERS)
+            .map(|h| ((self.background[h] as f64 + 1.0) / first_b[h >> 6]).ln())
+            .collect();
+        (codon_lp.try_into().expect("64 codons"), trans_lp.try_into().expect("4096 hexamers"))
     }
 
     /// The model. Each distribution has a pseudocount of one for every
@@ -256,6 +333,48 @@ impl OrfSuffixScores {
         let mix_all = log_sum_exp2(self.ln_pi + typ_all, self.ln_1m_pi + sf_all);
         let mix_un = log_sum_exp2(self.ln_pi + (typ_all - typ_sh), self.ln_1m_pi + (sf_all - sf_sh));
         mix_all - mix_un
+    }
+}
+
+/// Background codon-chain log-likelihood of a contig (both strands, averaged
+/// across all six reading frames and normalized to `fwd.len()` bases).
+///
+/// Exact reverse-complement invariant, and matches the background denominator
+/// of [`CodingModel`] so `bg_log_lik + dp_score` gives a consistent joint
+/// log-likelihood for comparing models across a bank.
+pub fn bg_log_lik_encoded(fwd: &Encoded, rev: &Encoded, codon_lp: &[f64; 64], trans_lp: &[f64; N_HEXAMERS]) -> f64 {
+    let mut ll = 0.0;
+    let mut codons_scored = 0usize;
+    for seq in [fwd, rev] {
+        let n = seq.len();
+        if n < 3 {
+            continue;
+        }
+        for frame in 0..3 {
+            let mut i = frame;
+            let mut prev: Option<usize> = None;
+            while i + 3 <= n {
+                let c = seq.codons[i];
+                if c != crate::code::NO_CODON {
+                    let cu = c as usize;
+                    ll += match prev {
+                        None => codon_lp[cu],
+                        Some(p) => trans_lp[(p << 6) | cu],
+                    };
+                    codons_scored += 1;
+                    prev = Some(cu);
+                } else {
+                    prev = None;
+                }
+                i += 3;
+            }
+        }
+    }
+    if codons_scored == 0 {
+        0.0
+    } else {
+        // Average per-base log-likelihood across all 6 frames, times contig length.
+        ll / (3.0 * codons_scored as f64) * fwd.len() as f64
     }
 }
 

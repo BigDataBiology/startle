@@ -79,6 +79,31 @@ impl StartCounts {
         self.chosen.iter().sum()
     }
 
+    /// Raw chosen, upstream-rival and downstream-rival counts `[ATG, GTG, TTG]`.
+    pub fn raw(&self) -> ([u64; 3], [u64; 3], [u64; 3]) {
+        (self.chosen, self.upstream, self.downstream)
+    }
+
+    /// Construct from raw sufficient statistics (for model import and pooling).
+    pub fn from_raw(chosen: [u64; 3], upstream: [u64; 3], downstream: [u64; 3]) -> Self {
+        StartCounts { chosen, upstream, downstream }
+    }
+
+    /// Add `other`'s counts into `self`.
+    pub fn merge(&mut self, other: &Self) {
+        for i in 0..3 {
+            self.chosen[i] += other.chosen[i];
+            self.upstream[i] += other.upstream[i];
+            self.downstream[i] += other.downstream[i];
+        }
+    }
+
+    /// Scale all counts by `factor` (rounded to u64).
+    pub fn scaled(&self, factor: f64) -> Self {
+        let sc = |x: u64| (x as f64 * factor).round() as u64;
+        StartCounts { chosen: self.chosen.map(sc), upstream: self.upstream.map(sc), downstream: self.downstream.map(sc) }
+    }
+
     /// The prior, with a pseudocount of one for every codon type in both
     /// distributions, centred on the mean log ratio of the chosen starts.
     pub fn prior(&self) -> StartPrior {

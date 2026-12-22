@@ -112,10 +112,41 @@ struct Args {
     /// of their ORF's most upstream start.
     #[arg(short, long)]
     verbose: bool,
+    /// Save the trained model (sufficient statistics) to this file (`coding`
+    /// models only).
+    #[arg(long)]
+    save_model: Option<PathBuf>,
+    /// Predict using a pre-trained model file (skips self-training; uses the
+    /// model's own translation table and feature flags).
+    #[arg(long)]
+    load_model: Option<PathBuf>,
+    /// Metagenomic mode: predict each contig independently using a bank of
+    /// pre-trained models (`startle-bank v1`), selecting the best model per
+    /// contig by joint log-likelihood.
+    #[arg(long)]
+    load_bank: Option<PathBuf>,
+    /// With `--load-bank`: evaluate only bank models within this GC distance
+    /// of each contig (always keeping the closest model per translation table).
+    #[arg(long)]
+    bank_gc_window: Option<f64>,
+    /// With `--load-bank`: adapt the winning bank model to each contig (with
+    /// at least 10 initial genes) via MAP-EM using the bank model scaled to
+    /// this many effective prior genes.
+    #[arg(long)]
+    adapt_prior: Option<f64>,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if [args.save_model.is_some(), args.load_model.is_some(), args.load_bank.is_some()].into_iter().filter(|&x| x).count() > 1 {
+        bail!("--save-model, --load-model and --load-bank cannot be combined");
+    }
+    if (args.load_model.is_some() || args.load_bank.is_some()) && matches!(args.table, Table::Choose11Or4) {
+        bail!("-g 11,4 cannot be combined with --load-model or --load-bank");
+    }
+    if args.load_bank.is_some() && args.stops.is_some() {
+        bail!("--load-bank cannot be combined with --stops");
+    }
     if matches!(args.table, Table::Choose11Or4) && args.stops.is_some() {
         bail!("-g 11,4 cannot be combined with --stops: give the translation table");
     }
@@ -136,43 +167,81 @@ fn main() -> Result<()> {
     let given: Option<Vec<Vec<StopSite>>> =
         stops.as_mut().map(|s| contigs.iter().map(|c| s.remove(&c.id).unwrap_or_default()).collect());
     let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
-    let (table, Calls { genes, missing, rounds }) = match args.table {
-        Table::Fixed(id) => (id, call_genes(&args, &GeneticCode::new(id)?, &seqs, given.as_deref())),
-        Table::Choose11Or4 => {
-            // Table 4 is called only if the table-11 call's 3' ends choose it.
-            let calls_11 = call_genes(&args, &GeneticCode::new(11)?, &seqs, None);
-            let choice = startle::recoding::choose_11_or_4(&seqs, &calls_11.genes);
-            let density_11 = startle::coding_density(&seqs, &calls_11.genes);
-            let (calls, density_4) = if choice.table == 4 {
-                let calls_4 = call_genes(&args, &GeneticCode::new(4)?, &seqs, None);
-                let d = startle::coding_density(&seqs, &calls_4.genes);
-                (calls_4, format!("{d:.4}"))
-            } else {
-                (calls_11, "NA".to_string())
-            };
-            let note = format!(
-                "translation table {} chosen from 11,4: {} density_11={density_11:.4} density_4={density_4}",
-                choice.table,
-                choice.describe()
-            );
-            writeln!(out, "# startle: {note}")?;
-            if args.verbose {
-                eprintln!("startle: {note}");
+    let (table, Calls { genes, missing, rounds, model }) = if let Some(path) = &args.load_bank {
+        let bank = startle::load_bank(path)?;
+        let opts = predict::BankOptions {
+            gc_window: args.bank_gc_window,
+            adapt_prior_genes: args.adapt_prior,
+            adapt_rounds: 3,
+        };
+        let (pred_genes, choices) = predict::predict_with_bank(&seqs, &bank, opts)?;
+        if args.verbose {
+            for (c, ch) in contigs.iter().zip(&choices) {
+                eprintln!(
+                    "startle: contig={} len={} gc={:.3} model={} table={} model_gc={:.3} dgc={:.3} ll={:.2}",
+                    c.id,
+                    c.seq.len(),
+                    ch.contig_gc,
+                    ch.model_name,
+                    ch.table,
+                    ch.model_gc,
+                    (ch.contig_gc - ch.model_gc).abs(),
+                    ch.log_lik,
+                );
             }
-            if choice.mixed {
-                flag(
-                    &mut out,
-                    "mixed_code",
-                    &format!(
-                        "coding continues past TGA on part of the genome only (posterior share of bases {:.3}): \
-                         genes called with table {}, that of the majority",
-                        choice.evidence.mixed_share_4, choice.table
-                    ),
-                )?;
+        }
+        (0u8, Calls { genes: pred_genes.into_iter().map(unscored).collect(), missing: vec![], rounds: vec![], model: None })
+    } else if let Some(path) = &args.load_model {
+        let loaded = startle::load_model(path)?;
+        let table = loaded.table;
+        let (prediction, missing) = match given.as_deref() {
+            None => (predict::predict_with_model(&seqs, &loaded)?, vec![]),
+            Some(given) => predict::predict_at_stops_with_model(&seqs, given, &loaded)?,
+        };
+        (table, Calls { genes: prediction.genes.into_iter().map(unscored).collect(), missing, rounds: vec![], model: None })
+    } else {
+        match args.table {
+            Table::Fixed(id) => (id, call_genes(&args, &GeneticCode::new(id)?, &seqs, given.as_deref())),
+            Table::Choose11Or4 => {
+                // Table 4 is called only if the table-11 call's 3' ends choose it.
+                let calls_11 = call_genes(&args, &GeneticCode::new(11)?, &seqs, None);
+                let choice = startle::recoding::choose_11_or_4(&seqs, &calls_11.genes);
+                let density_11 = startle::coding_density(&seqs, &calls_11.genes);
+                let (calls, density_4) = if choice.table == 4 {
+                    let calls_4 = call_genes(&args, &GeneticCode::new(4)?, &seqs, None);
+                    let d = startle::coding_density(&seqs, &calls_4.genes);
+                    (calls_4, format!("{d:.4}"))
+                } else {
+                    (calls_11, "NA".to_string())
+                };
+                let note = format!(
+                    "translation table {} chosen from 11,4: {} density_11={density_11:.4} density_4={density_4}",
+                    choice.table,
+                    choice.describe()
+                );
+                writeln!(out, "# startle: {note}")?;
+                if args.verbose {
+                    eprintln!("startle: {note}");
+                }
+                if choice.mixed {
+                    flag(
+                        &mut out,
+                        "mixed_code",
+                        &format!(
+                            "coding continues past TGA on part of the genome only (posterior share of bases {:.3}): \
+                             genes called with table {}, that of the majority",
+                            choice.evidence.mixed_share_4, choice.table
+                        ),
+                    )?;
+                }
+                (choice.table, calls)
             }
-            (choice.table, calls)
         }
     };
+    if let Some(path) = &args.save_model {
+        let trained = model.as_ref().ok_or_else(|| anyhow::anyhow!("--save-model requires a self-trained coding model"))?;
+        startle::save_model(trained, path)?;
+    }
     if args.verbose {
         for (i, r) in rounds.iter().enumerate() {
             eprintln!("startle: {}", describe_round(i + 1, r));
@@ -214,6 +283,7 @@ struct Calls {
     genes: Vec<Vec<Gene>>,
     missing: Vec<Vec<StopSite>>,
     rounds: Vec<predict::Round>,
+    model: Option<startle::TrainedModel>,
 }
 
 /// Call genes with the model chosen on the command line, in full mode or,
@@ -255,7 +325,12 @@ fn call_genes(args: &Args, code: &GeneticCode, seqs: &[&[u8]], given: Option<&[V
                 None => (predict::predict(seqs, code, features, max_rounds), vec![]),
                 Some(given) => predict::predict_at_stops(seqs, code, given, features, max_rounds),
             };
-            Calls { genes: prediction.genes.into_iter().map(unscored).collect(), missing, rounds: prediction.rounds }
+            Calls {
+                genes: prediction.genes.into_iter().map(unscored).collect(),
+                missing,
+                rounds: prediction.rounds,
+                model: prediction.model,
+            }
         }
         Model::Longest | Model::Atg => {
             let rule = if matches!(args.model, Model::Longest) { StartRule::Longest } else { StartRule::Atg };
@@ -265,7 +340,7 @@ fn call_genes(args: &Args, code: &GeneticCode, seqs: &[&[u8]], given: Option<&[V
                     seqs.iter().zip(given).map(|(s, g)| baseline::predict_at_stops(s, code, rule, g)).unzip()
                 }
             };
-            Calls { genes, missing, rounds: vec![] }
+            Calls { genes, missing, rounds: vec![], model: None }
         }
     }
 }

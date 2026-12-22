@@ -250,3 +250,46 @@ fn choose_table_11_or_4() {
         assert!(!ok, "{bad}");
     }
 }
+
+#[test]
+fn save_and_load_model() {
+    let dir = std::env::temp_dir().join(format!("startle-test-model-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fasta = dir.join("in.fa");
+    let model = dir.join("m.txt");
+    let gff1 = dir.join("out1.gff");
+    let gff2 = dir.join("out2.gff");
+    std::fs::write(&fasta, format!(">c\n{}\n", random_genome(40, false))).unwrap();
+
+    let s1 = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["-i", fasta.to_str().unwrap(), "-o", gff1.to_str().unwrap(), "-g", "11",
+               "--model", "coding-start-context-mix-length-beta-seed-overlap-gen-stopfree",
+               "--save-model", model.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(s1.success());
+
+    let s2 = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["-i", fasta.to_str().unwrap(), "-o", gff2.to_str().unwrap(),
+               "--load-model", model.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(s2.success());
+    assert_eq!(std::fs::read_to_string(&gff1).unwrap(), std::fs::read_to_string(&gff2).unwrap());
+
+    // Error cases: combining save and load, or saving a baseline model.
+    let bad1 = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["-i", fasta.to_str().unwrap(), "-o", gff2.to_str().unwrap(),
+               "--save-model", model.to_str().unwrap(), "--load-model", model.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(!bad1.success());
+    let bad2 = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["-i", fasta.to_str().unwrap(), "-o", gff2.to_str().unwrap(),
+               "--model", "longest", "--save-model", model.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(!bad2.success());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
