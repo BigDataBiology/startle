@@ -73,6 +73,17 @@ impl TrainedBank {
         }
         Ok(TrainedBank { models })
     }
+
+    /// Deserialize a bank from raw bytes, transparently decompressing gzip
+    /// payloads (`0x1f 0x8b` header).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.starts_with(&[0x1f, 0x8b]) {
+            let gz = flate2::read::GzDecoder::new(bytes);
+            Self::from_reader(std::io::BufReader::new(gz))
+        } else {
+            Self::from_reader(std::io::Cursor::new(bytes))
+        }
+    }
 }
 
 /// Sufficient statistics of a trained startle model.

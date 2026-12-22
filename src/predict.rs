@@ -1063,6 +1063,19 @@ pub struct BankOptions {
     pub adapt_rounds: usize,
 }
 
+impl BankOptions {
+    /// Default metagenomic mode settings: GC pre-filter window of 0.12 (always
+    /// retaining the closest model per translation table) and MAP adaptation on
+    /// contigs with >= 10 genes using a 100-gene prior for 3 rounds.
+    pub fn meta_default() -> Self {
+        BankOptions {
+            gc_window: Some(0.12),
+            adapt_prior_genes: Some(100.0),
+            adapt_rounds: 3,
+        }
+    }
+}
+
 /// Minimum initial predicted genes on a contig before MAP adaptation runs.
 const MIN_ADAPT_GENES: usize = 10;
 

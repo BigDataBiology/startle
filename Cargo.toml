@@ -9,4 +9,5 @@ description = "A gene predictor for microbial genomes"
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 needletail = { version = "0.7.4", default-features = false, features = ["flate2"] }

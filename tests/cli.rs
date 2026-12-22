@@ -293,3 +293,74 @@ fn save_and_load_model() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn meta_mode_runs_and_checks_conflicts() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("startle-test-meta-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let train_fa = dir.join("train.fa");
+    let model_path = dir.join("m.model");
+    let bank_gz = dir.join("test.bank.gz");
+    let query_fa = dir.join("query.fa");
+    let out1 = dir.join("out1.gff");
+    let out2 = dir.join("out2.gff");
+    let out3 = dir.join("out3.gff");
+    std::fs::write(&train_fa, format!(">t\n{}\n", random_genome(40, false))).unwrap();
+    std::fs::write(&query_fa, format!(">c1\n{}\n>c2\n{}\n", random_genome(5, false), random_genome(5, false))).unwrap();
+
+    // Train a tiny model and pack it into a gzipped startle-bank v1 file.
+    let s_tr = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["-i", train_fa.to_str().unwrap(), "-o", out1.to_str().unwrap(), "-g", "11",
+               "--model", "coding-start-context-mix-length-beta-seed-overlap-gen-stopfree",
+               "--save-model", model_path.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(s_tr.success());
+    let model_txt = std::fs::read_to_string(&model_path).unwrap();
+    let bank_txt = format!("startle-bank v1 1\nmember synth_t11\n{model_txt}");
+    {
+        let f = std::fs::File::create(&bank_gz).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+        gz.write_all(bank_txt.as_bytes()).unwrap();
+        gz.finish().unwrap();
+    }
+
+    // --meta --load-bank bank.gz and STARTLE_BANK=bank.gz --meta must match.
+    let s1 = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["-i", query_fa.to_str().unwrap(), "-o", out1.to_str().unwrap(), "--meta", "--load-bank", bank_gz.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(s1.success());
+    let s2 = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .env("STARTLE_BANK", &bank_gz)
+        .args(["-i", query_fa.to_str().unwrap(), "-o", out2.to_str().unwrap(), "--meta"])
+        .status()
+        .unwrap();
+    assert!(s2.success());
+    let gff1 = std::fs::read_to_string(&out1).unwrap();
+    assert_eq!(gff1, std::fs::read_to_string(&out2).unwrap());
+    assert!(gff1.lines().any(|l| !l.starts_with('#')), "expected CDS lines:\n{gff1}");
+
+    // --meta with --adapt-prior 0 runs cleanly without adaptation.
+    let s3 = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["-i", query_fa.to_str().unwrap(), "-o", out3.to_str().unwrap(),
+               "--meta", "--load-bank", bank_gz.to_str().unwrap(), "--adapt-prior", "0"])
+        .status()
+        .unwrap();
+    assert!(s3.success());
+
+    // Error cases: --meta without a bank, or combined with --stops / -g 11,4.
+    let bad_nobank = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .env_remove("STARTLE_BANK")
+        .args(["-i", query_fa.to_str().unwrap(), "-o", out3.to_str().unwrap(), "--meta"])
+        .status()
+        .unwrap();
+    assert!(!bad_nobank.success());
+    let (ok, _) = run("meta-conflict", ">c\nACGT\n", &["--meta", "--stops", "/nonexistent"]);
+    assert!(!ok);
+    let (ok, _) = run("meta-conflict2", ">c\nACGT\n", &["--meta", "-g", "11,4"]);
+    assert!(!ok);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

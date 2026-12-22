@@ -110,10 +110,10 @@ pub fn save_bank(bank: &TrainedBank, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Load a model bank from `path`.
+/// Load a model bank from `path` (plain text or gzipped `startle-bank v1`).
 pub fn load_bank(path: &Path) -> Result<TrainedBank> {
-    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-    TrainedBank::from_reader(BufReader::new(file)).with_context(|| format!("invalid model bank {}", path.display()))
+    let bytes = std::fs::read(path).with_context(|| format!("cannot open {}", path.display()))?;
+    TrainedBank::from_bytes(&bytes).with_context(|| format!("invalid model bank {}", path.display()))
 }
 
 /// Read a stop list for oracle-stop mode, grouped by sequence ID (in file

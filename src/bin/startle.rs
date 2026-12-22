@@ -120,32 +120,39 @@ struct Args {
     /// model's own translation table and feature flags).
     #[arg(long)]
     load_model: Option<PathBuf>,
-    /// Metagenomic mode: predict each contig independently using a bank of
-    /// pre-trained models (`startle-bank v1`), selecting the best model per
-    /// contig by joint log-likelihood.
+    /// Metagenomic mode: enable default metagenomic bank settings (GC
+    /// pre-filtering window 0.12 and MAP adaptation with 100 prior genes) on
+    /// the bank given by `--load-bank` or the `STARTLE_BANK` environment
+    /// variable.
+    #[arg(long)]
+    meta: bool,
+    /// Metagenomic model bank file (plain or gzipped `startle-bank v1`),
+    /// selecting the best model per contig by joint log-likelihood.
     #[arg(long)]
     load_bank: Option<PathBuf>,
-    /// With `--load-bank`: evaluate only bank models within this GC distance
-    /// of each contig (always keeping the closest model per translation table).
+    /// With `--meta` or `--load-bank`: evaluate only bank models within this
+    /// GC distance of each contig (always keeping the closest model per
+    /// translation table).
     #[arg(long)]
     bank_gc_window: Option<f64>,
-    /// With `--load-bank`: adapt the winning bank model to each contig (with
-    /// at least 10 initial genes) via MAP-EM using the bank model scaled to
-    /// this many effective prior genes.
+    /// With `--meta` or `--load-bank`: adapt the winning bank model to each
+    /// contig (with at least 10 initial genes) via MAP-EM using the bank model
+    /// scaled to this many effective prior genes (pass 0 to disable).
     #[arg(long)]
     adapt_prior: Option<f64>,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    if [args.save_model.is_some(), args.load_model.is_some(), args.load_bank.is_some()].into_iter().filter(|&x| x).count() > 1 {
-        bail!("--save-model, --load-model and --load-bank cannot be combined");
+    let bank_mode = args.meta || args.load_bank.is_some();
+    if [args.save_model.is_some(), args.load_model.is_some(), bank_mode].into_iter().filter(|&x| x).count() > 1 {
+        bail!("--save-model, --load-model and --meta/--load-bank cannot be combined");
     }
-    if (args.load_model.is_some() || args.load_bank.is_some()) && matches!(args.table, Table::Choose11Or4) {
-        bail!("-g 11,4 cannot be combined with --load-model or --load-bank");
+    if (args.load_model.is_some() || bank_mode) && matches!(args.table, Table::Choose11Or4) {
+        bail!("-g 11,4 cannot be combined with --meta, --load-model or --load-bank");
     }
-    if args.load_bank.is_some() && args.stops.is_some() {
-        bail!("--load-bank cannot be combined with --stops");
+    if bank_mode && args.stops.is_some() {
+        bail!("--meta and --load-bank cannot be combined with --stops");
     }
     if matches!(args.table, Table::Choose11Or4) && args.stops.is_some() {
         bail!("-g 11,4 cannot be combined with --stops: give the translation table");
@@ -167,12 +174,24 @@ fn main() -> Result<()> {
     let given: Option<Vec<Vec<StopSite>>> =
         stops.as_mut().map(|s| contigs.iter().map(|c| s.remove(&c.id).unwrap_or_default()).collect());
     let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
-    let (table, Calls { genes, missing, rounds, model }) = if let Some(path) = &args.load_bank {
-        let bank = startle::load_bank(path)?;
+    let (table, Calls { genes, missing, rounds, model }) = if bank_mode {
+        let bank_path = match &args.load_bank {
+            Some(p) => p.clone(),
+            None => std::env::var_os("STARTLE_BANK")
+                .map(PathBuf::from)
+                .ok_or_else(|| anyhow::anyhow!("--meta requires a model bank: pass --load-bank PATH or set STARTLE_BANK"))?,
+        };
+        let bank = startle::load_bank(&bank_path)?;
+        let defaults = if args.meta { predict::BankOptions::meta_default() } else { predict::BankOptions { adapt_rounds: 3, ..Default::default() } };
+        let adapt_prior_genes = match args.adapt_prior {
+            Some(p) if p <= 0.0 => None,
+            Some(p) => Some(p),
+            None => defaults.adapt_prior_genes,
+        };
         let opts = predict::BankOptions {
-            gc_window: args.bank_gc_window,
-            adapt_prior_genes: args.adapt_prior,
-            adapt_rounds: 3,
+            gc_window: args.bank_gc_window.or(defaults.gc_window),
+            adapt_prior_genes,
+            adapt_rounds: defaults.adapt_rounds,
         };
         let (pred_genes, choices) = predict::predict_with_bank(&seqs, &bank, opts)?;
         if args.verbose {
