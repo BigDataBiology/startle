@@ -86,6 +86,26 @@ impl TrainedBank {
     }
 }
 
+/// Data-driven conjugate prior strengths (effective sample sizes) estimated
+/// from within-cluster dispersion across member genomes in
+/// [`TrainedModel::pool`].
+///
+/// Tight clusters yield larger prior strengths; heterogeneous clusters yield
+/// smaller prior strengths so MAP adaptation shifts faster towards each
+/// contig's own data.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EmpiricalPrior {
+    /// Effective coding hexamer transitions (sum of per-row
+    /// Dirichlet-multinomial concentrations across the 64 codon-transition rows).
+    pub hexamer_transitions: f64,
+    /// Effective genes for start-codon frequencies (`[ATG, GTG, TTG]`).
+    pub starts_genes: f64,
+    /// Effective genes for upstream/downstream start context.
+    pub context_genes: f64,
+    /// Effective genes for gene length and adjacency priors.
+    pub structure_genes: f64,
+}
+
 /// Sufficient statistics of a trained startle model.
 #[derive(Clone, Debug)]
 pub struct TrainedModel {
@@ -105,6 +125,9 @@ pub struct TrainedModel {
     pub overlap_limit: Option<usize>,
     /// Learned typical-coding mixture share `pi` when `features.stopfree` is on.
     pub typical_share: Option<f64>,
+    /// Empirical Bayes prior strengths estimated from within-cluster dispersion
+    /// (populated by [`Self::pool`]).
+    pub eb_prior: Option<EmpiricalPrior>,
 }
 
 impl TrainedModel {
@@ -138,6 +161,7 @@ impl TrainedModel {
             adjacency: self.adjacency.scaled(factor),
             overlap_limit: self.overlap_limit,
             typical_share: self.typical_share,
+            eb_prior: self.eb_prior,
         }
     }
 
@@ -149,6 +173,50 @@ impl TrainedModel {
             return self.clone();
         }
         self.scaled(target_genes / n as f64)
+    }
+
+    /// Prepare a component-scaled conjugate prior model and coding-transition
+    /// prior mass for MAP adaptation on a single contig.
+    ///
+    /// When `override_genes` is `Some(g)`, every component is scaled to `g`
+    /// effective genes. When `None`, uses [`Self::eb_prior`] (learned from
+    /// within-cluster dispersion during [`Self::pool`]), or falls back to the
+    /// model's own stored counts if unpooled.
+    pub fn prior_for_adaptation(&self, override_genes: Option<f64>) -> (Self, f64) {
+        let n = self.n_genes().max(1) as f64;
+        let mean_cod_per_gene = (self.hexamers.n_coding() as f64 / n).max(1.0);
+        // With seed_coding, coding hexamers count seed genes twice (~2x single-pass);
+        // use half when translating a gene-count override to single-pass contig transitions.
+        let single_pass_cod = if self.features.seed_coding { 0.5 * mean_cod_per_gene } else { mean_cod_per_gene };
+        let (hex_trans, starts_g, ctx_g, struct_g) = match (override_genes, self.eb_prior) {
+            (Some(g), _) => (g * single_pass_cod, g, g, g),
+            (None, Some(eb)) => (eb.hexamer_transitions, eb.starts_genes, eb.context_genes, eb.structure_genes),
+            (None, None) => (self.hexamers.n_coding() as f64, n, n, n),
+        };
+        let f_st = starts_g / self.starts.n_chosen().max(1) as f64;
+        let f_ctx = self.context.as_ref().map_or(1.0, |c| ctx_g / c.n_chosen.max(1) as f64);
+        let f_str = struct_g / n;
+        let f_stop = struct_g / self.stop_counts.iter().sum::<u64>().max(1) as f64;
+        let mut stop_counts = [0u64; 64];
+        for (o, &v) in stop_counts.iter_mut().zip(&self.stop_counts) {
+            *o = (v as f64 * f_stop).round() as u64;
+        }
+        let prior = TrainedModel {
+            table: self.table,
+            features: self.features,
+            learned: self.learned,
+            hexamers: self.hexamers.clone(),
+            stop_counts,
+            starts: self.starts.scaled(f_st),
+            all_starts: self.all_starts.scaled(f_st),
+            context: self.context.as_ref().map(|c| c.scaled(f_ctx)),
+            length: self.length.scaled(f_str),
+            adjacency: self.adjacency.scaled(f_str),
+            overlap_limit: self.overlap_limit,
+            typical_share: self.typical_share,
+            eb_prior: self.eb_prior,
+        };
+        (prior, hex_trans)
     }
 
     /// Merge `other`'s sufficient statistics into `self` (must share `table`
@@ -186,7 +254,9 @@ impl TrainedModel {
     }
 
     /// Pool a non-empty slice of models (each scaled to equal weight of 1,000
-    /// genes so large genomes do not dominate small ones in the same cluster).
+    /// genes so large genomes do not dominate small ones in the same cluster),
+    /// and estimate [`EmpiricalPrior`] strengths from within-cluster dispersion
+    /// across the members.
     pub fn pool(models: &[TrainedModel]) -> Result<Self> {
         let Some((first, rest)) = models.split_first() else {
             bail!("cannot pool an empty list of models");
@@ -195,6 +265,7 @@ impl TrainedModel {
         for m in rest {
             acc.merge(&m.scaled_to_genes(1000.0))?;
         }
+        acc.eb_prior = estimate_empirical_prior(models);
         Ok(acc)
     }
 
@@ -295,6 +366,13 @@ impl TrainedModel {
                 write!(w, " {v:.17e}")?;
             }
             writeln!(w)?;
+        }
+        if let Some(eb) = self.eb_prior {
+            writeln!(
+                w,
+                "eb_prior {:.17e} {:.17e} {:.17e} {:.17e}",
+                eb.hexamer_transitions, eb.starts_genes, eb.context_genes, eb.structure_genes
+            )?;
         }
         writeln!(w, "end")?;
         Ok(())
@@ -453,7 +531,22 @@ impl TrainedModel {
         let overlaps: [Vec<f64>; 3] = ov_vec.try_into().expect("3 arrangements");
         let adjacency = AdjacencyCounts::from_raw(bins, pairs, sum_x, strands, all_pairs, overlaps, apart, apart_sum);
 
-        let end = next(&mut r, &mut line)?;
+        let tail = next(&mut r, &mut line)?;
+        let (eb_prior, end) = if let Some(rest) = tail.strip_prefix("eb_prior ") {
+            let p: Vec<f64> = rest.split_whitespace().map(|s| s.parse()).collect::<std::result::Result<_, _>>()?;
+            if p.len() != 4 {
+                bail!("invalid eb_prior line: {tail:?}");
+            }
+            let eb = EmpiricalPrior {
+                hexamer_transitions: p[0],
+                starts_genes: p[1],
+                context_genes: p[2],
+                structure_genes: p[3],
+            };
+            (Some(eb), next(&mut r, &mut line)?)
+        } else {
+            (None, tail)
+        };
         if end != "end" {
             bail!("expected 'end' trailer, got {end:?}");
         }
@@ -471,8 +564,188 @@ impl TrainedModel {
             adjacency,
             overlap_limit,
             typical_share,
+            eb_prior,
         })
     }
+}
+
+/// Method-of-moments Dirichlet-multinomial concentration `alpha` for a set of
+/// count vectors (one per cluster member): `alpha = (1 - sum p_bar^2) / v_true - 1`,
+/// where `v_true = sum_j (Var_obs(P_j) - p_bar_j (1 - p_bar_j) mean(1/n_m))`.
+/// Returns `None` if fewer than 2 members have > 1 count or between-member
+/// variance does not exceed multinomial sampling noise.
+fn dm_concentration(rows: &[Vec<f64>]) -> Option<f64> {
+    let valid: Vec<(&[f64], f64)> = rows
+        .iter()
+        .filter_map(|r| {
+            let s: f64 = r.iter().sum();
+            (s > 1.0).then_some((r.as_slice(), s))
+        })
+        .collect();
+    let m = valid.len();
+    if m < 2 {
+        return None;
+    }
+    let d = valid[0].0.len();
+    let mut p_bar = vec![0.0f64; d];
+    let mut inv_n_sum = 0.0;
+    for &(r, s) in &valid {
+        inv_n_sum += 1.0 / s;
+        for j in 0..d {
+            p_bar[j] += r[j] / s;
+        }
+    }
+    for v in &mut p_bar {
+        *v /= m as f64;
+    }
+    let mean_inv_n = inv_n_sum / m as f64;
+    let mut var_obs = 0.0;
+    let mut var_samp = 0.0;
+    let mut sum_p2 = 0.0;
+    for j in 0..d {
+        let mut ss = 0.0;
+        for &(r, s) in &valid {
+            let diff = r[j] / s - p_bar[j];
+            ss += diff * diff;
+        }
+        var_obs += ss / (m - 1) as f64;
+        var_samp += p_bar[j] * (1.0 - p_bar[j]) * mean_inv_n;
+        sum_p2 += p_bar[j] * p_bar[j];
+    }
+    let var_true = var_obs - var_samp;
+    if var_true <= 1e-12 {
+        return None;
+    }
+    Some(((1.0 - sum_p2) / var_true - 1.0).max(1.0))
+}
+
+/// Estimate [`EmpiricalPrior`] from within-cluster dispersion across `models`.
+fn estimate_empirical_prior(models: &[TrainedModel]) -> Option<EmpiricalPrior> {
+    if models.len() < 2 {
+        return None;
+    }
+    let m = models.len() as f64;
+    let mean_n_genes = (models.iter().map(|x| x.n_genes() as f64).sum::<f64>() / m).max(1.0);
+    let mean_n_starts = (models.iter().map(|x| x.starts.n_chosen() as f64).sum::<f64>() / m).max(1.0);
+
+    // 1. Coding Markov chain: sum per-row Dirichlet-multinomial concentrations
+    // across all 64 first-codon transition rows (capped per row at mean member row count).
+    let mut hex_transitions = 0.0;
+    for c in 0..64 {
+        let rows: Vec<Vec<f64>> = models
+            .iter()
+            .map(|x| x.hexamers.coding_counts()[c * 64..(c + 1) * 64].iter().map(|&v| v as f64).collect())
+            .collect();
+        let mean_row = rows.iter().map(|r| r.iter().sum::<f64>()).sum::<f64>() / m;
+        if mean_row <= 1.0 {
+            continue;
+        }
+        // Account for seed_coding double-counting when capping at single-pass genome counts.
+        let cap = if models[0].features.seed_coding { 0.5 * mean_row } else { mean_row };
+        let a = dm_concentration(&rows).map_or(cap, |v| v.min(cap));
+        hex_transitions += a;
+    }
+    hex_transitions = hex_transitions.max(1.0);
+
+    // 2. Start-codon frequencies [ATG, GTG, TTG].
+    let start_rows: Vec<Vec<f64>> = models
+        .iter()
+        .map(|x| x.starts.raw().0.iter().map(|&v| v as f64).collect())
+        .collect();
+    let starts_genes = dm_concentration(&start_rows).map_or(mean_n_starts, |v| v.min(mean_n_starts));
+
+    // 3. Upstream 30-slot start context: variance-weighted pooled Dirichlet-multinomial
+    // concentration across all 30 upstream positions (automatically emphasizing informative
+    // motif positions with no hardcoded slot window).
+    let ctx_models: Vec<&ContextStats> = models.iter().filter_map(|x| x.context.as_ref()).collect();
+    let context_genes = if ctx_models.len() >= 2 {
+        let mc = ctx_models.len() as f64;
+        let mean_ctx_n = (ctx_models.iter().map(|c| c.n_chosen as f64).sum::<f64>() / mc).max(1.0);
+        let mut tot_num = 0.0;
+        let mut tot_vtrue = 0.0;
+        for pos in 0..CTX_UP {
+            let valid: Vec<([f64; 4], f64)> = ctx_models
+                .iter()
+                .filter_map(|c| {
+                    let row = c.chosen[pos].map(|v| v as f64);
+                    let s: f64 = row.iter().sum();
+                    (s > 1.0).then_some((row, s))
+                })
+                .collect();
+            if valid.len() < 2 {
+                continue;
+            }
+            let vm = valid.len() as f64;
+            let mut p_bar = [0.0f64; 4];
+            let mut inv_n = 0.0;
+            for &(r, s) in &valid {
+                inv_n += 1.0 / s;
+                for b in 0..4 {
+                    p_bar[b] += r[b] / s;
+                }
+            }
+            for p in &mut p_bar {
+                *p /= vm;
+            }
+            let mean_inv = inv_n / vm;
+            let mut v_obs = 0.0;
+            let mut v_samp = 0.0;
+            let mut sum_p2 = 0.0;
+            for b in 0..4 {
+                let ss: f64 = valid.iter().map(|&(r, s)| (r[b] / s - p_bar[b]).powi(2)).sum();
+                v_obs += ss / (vm - 1.0);
+                v_samp += p_bar[b] * (1.0 - p_bar[b]) * mean_inv;
+                sum_p2 += p_bar[b] * p_bar[b];
+            }
+            tot_num += 1.0 - sum_p2;
+            tot_vtrue += (v_obs - v_samp).max(0.0);
+        }
+        if tot_vtrue > 1e-12 {
+            (tot_num / tot_vtrue - 1.0).clamp(1.0, mean_ctx_n)
+        } else {
+            mean_ctx_n
+        }
+    } else {
+        mean_n_genes
+    };
+
+    // 4. Gene length / structure: Normal-Normal Empirical Bayes effective sample size
+    // `n_0 = mean(sigma_m^2) / max(eps, Var(mu_m) - mean(sigma_m^2 / n_m))`.
+    let len_stats: Vec<(f64, f64, f64)> = models
+        .iter()
+        .filter_map(|x| {
+            let (ln, lsum, lsq) = x.length.raw();
+            if ln < 2 {
+                return None;
+            }
+            let nf = ln as f64;
+            let mu = lsum / nf;
+            let var = (lsq / nf - mu * mu).max(1e-4);
+            Some((mu, var, nf))
+        })
+        .collect();
+    let structure_genes = if len_stats.len() >= 2 {
+        let ml = len_stats.len() as f64;
+        let mu_bar = len_stats.iter().map(|&(mu, _, _)| mu).sum::<f64>() / ml;
+        let var_mu = len_stats.iter().map(|&(mu, _, _)| (mu - mu_bar).powi(2)).sum::<f64>() / (ml - 1.0);
+        let mean_var = len_stats.iter().map(|&(_, v, _)| v).sum::<f64>() / ml;
+        let mean_samp = len_stats.iter().map(|&(_, v, nf)| v / nf).sum::<f64>() / ml;
+        let tau2 = var_mu - mean_samp;
+        if tau2 > 1e-12 {
+            (mean_var / tau2).clamp(1.0, mean_n_genes)
+        } else {
+            mean_n_genes
+        }
+    } else {
+        mean_n_genes
+    };
+
+    Some(EmpiricalPrior {
+        hexamer_transitions: hex_transitions,
+        starts_genes,
+        context_genes,
+        structure_genes,
+    })
 }
 
 fn strip_key<'a>(line: &'a str, key: &str) -> Result<&'a str> {

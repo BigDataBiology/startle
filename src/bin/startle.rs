@@ -121,9 +121,8 @@ struct Args {
     #[arg(long)]
     load_model: Option<PathBuf>,
     /// Metagenomic mode: enable default metagenomic bank settings (GC
-    /// pre-filtering window 0.12 and MAP adaptation with 100 prior genes) on
-    /// the bank given by `--load-bank` or the `STARTLE_BANK` environment
-    /// variable.
+    /// pre-filtering window 0.12 and Empirical Bayes MAP-EM adaptation) on the
+    /// bank given by `--load-bank` or the `STARTLE_BANK` environment variable.
     #[arg(long)]
     meta: bool,
     /// Metagenomic model bank file (plain or gzipped `startle-bank v1`),
@@ -135,9 +134,9 @@ struct Args {
     /// translation table).
     #[arg(long)]
     bank_gc_window: Option<f64>,
-    /// With `--meta` or `--load-bank`: adapt the winning bank model to each
-    /// contig (with at least 10 initial genes) via MAP-EM using the bank model
-    /// scaled to this many effective prior genes (pass 0 to disable).
+    /// With `--meta` or `--load-bank`: override MAP-EM prior strength in
+    /// effective genes (`0` disables adaptation; omitted under `--meta` uses
+    /// each bank model's data-driven Empirical Bayes prior).
     #[arg(long)]
     adapt_prior: Option<f64>,
 }
@@ -183,13 +182,14 @@ fn main() -> Result<()> {
         };
         let bank = startle::load_bank(&bank_path)?;
         let defaults = if args.meta { predict::BankOptions::meta_default() } else { predict::BankOptions { adapt_rounds: 3, ..Default::default() } };
-        let adapt_prior_genes = match args.adapt_prior {
-            Some(p) if p <= 0.0 => None,
-            Some(p) => Some(p),
-            None => defaults.adapt_prior_genes,
+        let (adapt, adapt_prior_genes) = match args.adapt_prior {
+            Some(p) if p <= 0.0 => (false, None),
+            Some(p) => (true, Some(p)),
+            None => (defaults.adapt, defaults.adapt_prior_genes),
         };
         let opts = predict::BankOptions {
             gc_window: args.bank_gc_window.or(defaults.gc_window),
+            adapt,
             adapt_prior_genes,
             adapt_rounds: defaults.adapt_rounds,
         };

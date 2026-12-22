@@ -252,6 +252,89 @@ impl HexamerCounts {
             ln_1m_pi: f64::NEG_INFINITY,
         }
     }
+
+    /// Conjugate Dirichlet posterior coding model combining `self` (the crisp
+    /// pooled cluster distribution) weighted by `prior_coding_transitions` with
+    /// newly observed contig counts `obs`.
+    ///
+    /// Unlike scaling integer counts down and adding `+1` per hexamer (which
+    /// dilutes a small prior with 4,096 uniform pseudocounts), this shrinks
+    /// `obs` directly towards `self`'s pooled distribution, so `obs == 0`
+    /// reproduces [`Self::model`] identically. Also returns posterior
+    /// `(bg_stop_probs, coding_start_mass)` for generative mode.
+    pub fn model_adapted(&self, obs: &HexamerCounts, prior_coding_transitions: f64, code: &GeneticCode) -> (CodingModel, [f64; 64], f64) {
+        let tc_p = self.n_coding() as f64 + N_HEXAMERS as f64;
+        let tb_p = self.background.iter().sum::<u64>() as f64 + N_HEXAMERS as f64;
+        let alpha_c = prior_coding_transitions.max(1.0);
+        // Preserve the prior's coding-to-background mass ratio.
+        let alpha_b = (alpha_c * (tb_p / tc_p)).max(1.0);
+        let tc = alpha_c + obs.n_coding() as f64;
+        let tb = alpha_b + obs.background.iter().sum::<u64>() as f64;
+
+        let mut first_c = [0.0f64; 64];
+        let mut first_b = [0.0f64; 64];
+        let mut hex_llr = vec![0.0f64; N_HEXAMERS];
+        let inv_tc_p = 1.0 / tc_p;
+        let inv_tb_p = 1.0 / tb_p;
+        let ratio_scale = tb / tc;
+        for h in 0..N_HEXAMERS {
+            let c_num = alpha_c * ((self.coding[h] as f64 + 1.0) * inv_tc_p) + obs.coding[h] as f64;
+            let b_num = alpha_b * ((self.background[h] as f64 + 1.0) * inv_tb_p) + obs.background[h] as f64;
+            first_c[h >> 6] += c_num;
+            first_b[h >> 6] += b_num;
+            hex_llr[h] = (c_num / b_num * ratio_scale).ln();
+        }
+        let inv_tc = 1.0 / tc;
+        let inv_tb = 1.0 / tb;
+        let codon_llr: Vec<f64> = (0..64)
+            .map(|c| {
+                first_c[c] *= inv_tc;
+                first_b[c] *= inv_tb;
+                (first_c[c] / first_b[c]).ln()
+            })
+            .collect();
+        let transition_llr: Vec<f64> = (0..N_HEXAMERS)
+            .map(|h| hex_llr[h] - codon_llr[h >> 6])
+            .collect();
+
+        let mut bg_stops = [0.0f64; 64];
+        let mut start_mass = 0.0;
+        for c in 0..64 {
+            if code.is_stop(c) {
+                bg_stops[c] = first_b[c];
+            }
+            if code.is_start(c) {
+                start_mass += first_c[c];
+            }
+        }
+
+        // Conjugate update for background base and dinucleotide distributions.
+        let bt_p = self.bg_bases.iter().sum::<u64>() as f64 + 4.0;
+        let alpha_bases = (alpha_b * 1.5).max(4.0);
+        let bt = alpha_bases + obs.bg_bases.iter().sum::<u64>() as f64;
+        let bg_bases = std::array::from_fn(|b| {
+            (alpha_bases * ((self.bg_bases[b] as f64 + 1.0) / bt_p) + obs.bg_bases[b] as f64) / bt
+        });
+        let bg_dinucs = std::array::from_fn(|a| {
+            let rp = self.bg_dinucs[a].iter().sum::<u64>() as f64 + 4.0;
+            let ar = alpha_bases * ((self.bg_bases[a] as f64 + 1.0) / bt_p);
+            let rt = ar + obs.bg_dinucs[a].iter().sum::<u64>() as f64;
+            std::array::from_fn(|b| {
+                (ar * ((self.bg_dinucs[a][b] as f64 + 1.0) / rp) + obs.bg_dinucs[a][b] as f64) / rt
+            })
+        });
+
+        let model = CodingModel {
+            codon_llr: codon_llr.try_into().expect("64 codons"),
+            transition_llr: transition_llr.try_into().expect("4096 hexamers"),
+            bg_bases,
+            bg_dinucs,
+            stops: [false; 64],
+            ln_pi: 0.0,
+            ln_1m_pi: f64::NEG_INFINITY,
+        };
+        (model, bg_stops, start_mass)
+    }
 }
 
 /// `ln(e^a + e^b)`, handling `-∞`.
@@ -881,5 +964,17 @@ mod tests {
         let (r_c, p_c) = m.local_stopfree_from_counts(&lc, &stops11);
         assert_eq!(r_c.to_bits(), r_at2.to_bits());
         assert_eq!(p_c.to_bits(), p_taa_at.to_bits());
+
+        // Conjugate model_adapted with zero observations matches model() identically.
+        let empty = HexamerCounts::new();
+        let (m_ad, stops_ad, sm_ad) = c.model_adapted(&empty, 15_000.0, &t11);
+        let m_base = c.model();
+        let stops_base = c.bg_stop_probs(&t11);
+        let sm_base = c.coding_start_mass(&t11);
+        for k in 0..64 {
+            assert!((m_ad.codon_llr(k) - m_base.codon_llr(k)).abs() < 1e-12);
+            assert!((stops_ad[k] - stops_base[k]).abs() < 1e-12);
+        }
+        assert!((sm_ad - sm_base).abs() < 1e-12);
     }
 }

@@ -75,8 +75,8 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   `--load-model`, `--meta`, `--load-bank`, `--bank-gc-window`, `--adapt-prior`,
   `-v` diagnostics on stderr). Keep it thin; logic belongs in the library.
   `--meta` enables `BankOptions::meta_default()` (`gc_window = 0.12`,
-  `adapt_prior_genes = 100.0`, `adapt_rounds = 3`) on the bank from
-  `--load-bank` or `STARTLE_BANK` (plain or gzipped `startle-bank v1`).
+  threshold-free Empirical Bayes MAP-EM adaptation for 3 rounds) on the bank
+  from `--load-bank` or `STARTLE_BANK` (plain or gzipped `startle-bank v1`).
   `-g 11,4` (not with `--stops`, `--load-model`, `--meta` or `--load-bank`; it
   was `-g auto`) runs the chosen model under table 11, lets
   `recoding::choose_11_or_4` choose from that call, runs it under table 4 only

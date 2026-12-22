@@ -1211,16 +1211,24 @@ in Hyatt et al. 2012, *Bioinformatics*, not in the 2010 paper):
    sparse 6-frame background counts (`BgContigCounts`) and per-ORF dinucleotide
    counts (`OrfLocalCounts`) are precomputed once per contig rather than once
    per bank model.
-4. **MAP adaptation replaces hard single-contig self-training**
-   (`adapt_contig`, `ContextStats::adapt_with`): single-contig pure
-   self-training still lagged even at 100–200 kb (e.g. 100 kb: 97.3% sens /
-   91.1% prec / 85.8% ver) because 4,096 hexamers + 2-class context are too
-   data-hungry for ~100–200 genes. Instead, on contigs with ≥ 10 initial genes,
-   `--meta` scales the winning bank model to a 100-gene conjugate prior and
-   runs 3 rounds of MAP-EM (iterating `ContextStats::adapt_with` to convergence
-   on the 2-class upstream mixture). At 100–200 kb this matches or beats the
-   oracle full-genome model on 3′ F1 while smoothly regularizing 10–50 kb
-   contigs.
+4. **Empirical Bayes MAP adaptation replaces hard single-contig self-training**
+   (`adapt_contig`, `HexamerCounts::model_adapted`, `ContextStats::adapt_with`):
+   single-contig pure self-training still lagged even at 100–200 kb (e.g.
+   100 kb: 97.3% sens / 91.1% prec / 85.8% ver) because 4,096 hexamers +
+   2-class context are too data-hungry for ~100–200 genes. Instead,
+   `TrainedModel::pool` estimates per-cluster Empirical Bayes conjugate prior
+   strengths (`EmpiricalPrior`: per-row Dirichlet-multinomial concentration
+   summed across the 64 coding transition rows, start-codon concentration,
+   variance-weighted 30-slot upstream context concentration, and Normal–Normal
+   length concentration) directly from within-cluster member dispersion — with
+   no fixed gene-count cutoff or manual prior strength. On any contig with at
+   least one complete gene (0 complete genes is a no-op for starts/lengths),
+   `adapt_contig` runs up to 3 MAP-EM rounds counting all predicted genes'
+   coding bodies (including partials), updating the coding chain directly
+   against the un-diluted pooled cluster distribution (`model_adapted`) and
+   iterating `ContextStats::adapt_with` to convergence. At 100–200 kb this
+   matches or beats the oracle full-genome model on 3′ F1 while staying smooth
+   down to 500 bp.
 5. **Deterministic 50-model clade-held-out bank & GC pre-filter**
    (`bench/bank.py` in startle-benchmarks): 1,120 HQ SPIRE genomes (all 23
    benchmark GTDB families strictly excluded) clustered separately by
@@ -1233,20 +1241,24 @@ in Hyatt et al. 2012, *Bioinformatics*, not in the 2010 paper):
    `.bank.gz` files are kept out of git (`*.bank`, `*.bank.gz` gitignored);
    `--meta` loads the bank from `--load-bank PATH` or `STARTLE_BANK`.
 
-**23-genome out-of-family fragment benchmark (`86606a4`, `startle --meta` vs
-`pyrodigal -p meta`; all 23 benchmark GTDB families held out from startle's
-bank):**
+**23-genome out-of-family fragment benchmark (`startle --meta` with Empirical
+Bayes adaptation vs `pyrodigal -p meta`; all 23 benchmark GTDB families held
+out from startle's bank):**
 
-| Length | `startle --meta` (sens / prec / F1) | `pyrodigal -p meta` (sens / prec / F1) | `ver%` (st / pr) | `sil%` (st / pr) | Table Acc | Speedup |
-|---:|---|---|---|---:|---:|---:|
-| 500 bp | 96.04 / 95.20 / **95.62** | 96.73 / 91.71 / 94.15 | 93.21 / 94.51 | **94.84** / 92.92 | 98.62% | **2.0×** |
-| 2 kb | 96.59 / 96.29 / **96.44** | 97.23 / 94.33 / 95.76 | 91.69 / 93.38 | **94.87** / 92.73 | 99.71% | **3.4×** |
-| 10 kb | 97.37 / 96.65 / **97.01** | 97.77 / 95.18 / 96.46 | 91.23 / 93.45 | **94.87** / 92.86 | 99.99% | **2.8×** |
-| 50 kb | 97.70 / 96.68 / **97.19** | 97.88 / 95.75 / 96.80 | 93.04 / 93.29 | **95.23** / 93.00 | 100.00% | **3.8×** |
-| 200 kb | 97.94 / 96.77 / **97.35** | 97.89 / 95.91 / 96.89 | **94.54** / 93.41 | **95.65** / 93.16 | 100.00% | **4.4×** |
+| Length | `k=50` EB (F1 / ver / sil) | `k=100` EB (F1 / ver / sil) | `pyrodigal -p meta` (F1 / ver / sil) |
+|---:|---|---|---|
+| 500 bp | **95.62** / 93.21 / **94.84** | **95.72** / **94.57** / **94.74** | 94.15 / 94.51 / 92.92 |
+| 2 kb | **96.43** / 91.72 / **94.91** | **96.51** / **93.94** / **94.86** | 95.76 / 93.38 / 92.73 |
+| 10 kb | **97.01** / 91.33 / **94.96** | **97.08** / **94.18** / **94.91** | 96.46 / 93.45 / 92.86 |
+| 50 kb | **97.18** / 92.68 / **95.35** | **97.21** / **94.65** / **95.22** | 96.80 / 93.29 / 93.00 |
+| 200 kb | **97.36** / **94.50** / **95.66** | **97.35** / **95.10** / **95.70** | 96.89 / 93.41 / 93.16 |
 
-Single-thread throughput on 4.64 Mb *E. coli* is 2.76 Mb/s at 2 kb and 2.26 Mb/s
-at 50 kb (vs `pyrodigal -p meta` 0.42 Mb/s at 50 kb).
+Sweeping `k = 15, 25, 35, 50, 75, 100, 150` across all 23 genomes showed 3′ F1
+saturating quickly (95.53% at `k=15` to 95.72% at `k=100` at 500 bp), while
+`k=100` (2.39 MB, 1.55 Mb/s single-thread on 50 kb *E. coli* vs `pyrodigal -p
+meta` 0.42 Mb/s) beat `pyrodigal -p meta` on every metric at every length. A
+larger held-out MAG sweep on HPC is planned to choose the final default `k`
+without single-genome cluster-boundary variance.
 
 **Open items for metagenomic mode:**
 
@@ -1277,7 +1289,7 @@ at 50 kb (vs `pyrodigal -p meta` 0.42 Mb/s at 50 kb).
 | Non-canonical start codons | 5 | |
 | Leaderless / non-SD initiation | 3, 5 | "no RBS" state in α |
 | rRNA/tRNA regions producing false ORFs | 5 | measure first; masking is optional |
-| Metagenomic mode (no per-genome training) | 5 | implemented (`--meta`, `--load-bank`, `STARTLE_BANK`): 50-model deterministic bank, joint semi-Markov log-likelihood selection, GC pre-filter (0.12), MAP-EM adaptation (100-gene prior on ≥ 10-gene contigs) |
+| Metagenomic mode (no per-genome training) | 5 | implemented (`--meta`, `--load-bank`, `STARTLE_BANK`): deterministic bank, joint semi-Markov log-likelihood selection, GC pre-filter (0.12), threshold-free Empirical Bayes MAP-EM adaptation |
 | Posteriors / confidence output | 6 | |
 | Protein FASTA with Prodigal-compatible headers | `--fast` | needed by CheckM2/GUNC/RGI/eggNOG-mapper |
 | Prodigal-compatible CLI (drop-in on `PATH`) | `--fast` | lets tools run unmodified; with subcommands, select it when invoked as `prodigal` (busybox-style) |

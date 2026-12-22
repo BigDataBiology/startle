@@ -715,6 +715,7 @@ fn train(
         adjacency: pairs,
         overlap_limit: limit,
         typical_share,
+        eb_prior: None,
     };
     let mut model = build_model(&trained, code, max_codons);
     // Keep the exact fitted ContextModel (avoids +1/-1 float round-trip drift).
@@ -725,6 +726,23 @@ fn train(
 /// Build an executable [`Model`] from exported [`TrainedModel`] sufficient
 /// statistics.
 fn build_model(trained: &TrainedModel, code: &GeneticCode, max_orf_codons: usize) -> Model {
+    let coding = trained.hexamers.model();
+    let bg_stops = trained.hexamers.bg_stop_probs(code);
+    let coding_start_mass = trained.hexamers.coding_start_mass(code);
+    build_model_with_coding(trained, code, max_orf_codons, coding, bg_stops, coding_start_mass)
+}
+
+/// As [`build_model`], using an already-constructed [`CodingModel`] and its
+/// matching `(bg_stops, coding_start_mass)` (for conjugate MAP adaptation
+/// without `+1` uniform-pseudocount dilution).
+fn build_model_with_coding(
+    trained: &TrainedModel,
+    code: &GeneticCode,
+    max_orf_codons: usize,
+    mut coding: CodingModel,
+    bg_stops: [f64; 64],
+    coding_start_mass: f64,
+) -> Model {
     let features = trained.features;
     let learn = trained.learned;
     let start = if features.start_prior && learn {
@@ -738,7 +756,6 @@ fn build_model(trained: &TrainedModel, code: &GeneticCode, max_orf_codons: usize
     let context = trained.context.as_ref().map_or_else(ContextModel::flat, crate::context::ContextStats::model);
     let mut stop_w = [0.0f64; 64];
     let (gene_prior, saved_ig_per_bp, start_presence) = if generative_active {
-        let bg_stops = trained.hexamers.bg_stop_probs(code);
         let n_stops = (0..64).filter(|&c| code.is_stop(c)).count() as f64;
         let tot_g = trained.stop_counts.iter().sum::<u64>() as f64;
         if tot_g > 0.0 && n_stops > 0.0 {
@@ -750,7 +767,7 @@ fn build_model(trained: &TrainedModel, code: &GeneticCode, max_orf_codons: usize
             }
         }
         let q = 1.0 / (1.0 + trained.adjacency.mean_apart());
-        let sp = -(trained.hexamers.coding_start_mass(code).max(1e-9)).ln();
+        let sp = -(coding_start_mass.max(1e-9)).ln();
         ((0.5 * q).ln(), -(1.0 - q).ln(), sp)
     } else {
         (0.0, 0.0, 0.0)
@@ -760,7 +777,6 @@ fn build_model(trained: &TrainedModel, code: &GeneticCode, max_orf_codons: usize
         (true, false) => trained.adjacency.model(),
         (true, true) => trained.adjacency.model_any_overlap(trained.overlap_limit),
     });
-    let mut coding = trained.hexamers.model();
     if let Some(pi) = trained.typical_share {
         coding.set_stopfree(code, pi);
     }
@@ -1054,30 +1070,32 @@ pub struct BankOptions {
     /// If `Some(w)`, evaluate only bank models whose GC is within `w` of the
     /// contig's GC (always keeping the closest model per translation table).
     pub gc_window: Option<f64>,
-    /// If `Some(prior_genes)`, adapt the winning bank model to each contig
-    /// (with at least `MIN_ADAPT_GENES` initial predicted genes) by MAP
-    /// updating the bank model scaled to `prior_genes` effective genes.
+    /// Adapt the winning bank model to each contig (with at least one complete
+    /// gene) via MAP-EM.
+    pub adapt: bool,
+    /// Optional manual override for MAP adaptation prior strength in effective
+    /// genes. When `None` (and `adapt` is true), each bank model uses its own
+    /// data-driven [`crate::model::EmpiricalPrior`] estimated from within-cluster
+    /// dispersion during pooling.
     pub adapt_prior_genes: Option<f64>,
-    /// Number of MAP adaptation EM rounds (default 3 when `adapt_prior_genes`
-    /// is set).
+    /// Number of MAP adaptation EM rounds (default 3 when `adapt` is true).
     pub adapt_rounds: usize,
 }
 
 impl BankOptions {
     /// Default metagenomic mode settings: GC pre-filter window of 0.12 (always
-    /// retaining the closest model per translation table) and MAP adaptation on
-    /// contigs with >= 10 genes using a 100-gene prior for 3 rounds.
+    /// retaining the closest model per translation table) and threshold-free
+    /// Empirical Bayes MAP adaptation for 3 rounds on any contig with at least
+    /// one complete gene.
     pub fn meta_default() -> Self {
         BankOptions {
             gc_window: Some(0.12),
-            adapt_prior_genes: Some(100.0),
+            adapt: true,
+            adapt_prior_genes: None,
             adapt_rounds: 3,
         }
     }
 }
-
-/// Minimum initial predicted genes on a contig before MAP adaptation runs.
-const MIN_ADAPT_GENES: usize = 10;
 
 /// Per-contig summary returned by [`predict_with_bank`].
 #[derive(Clone, Debug)]
@@ -1161,25 +1179,32 @@ fn prepare_one<'a>(seq: &'a [u8], enc: [Encoded; 2], code: &GeneticCode) -> Prep
     p
 }
 
-/// Adapt `prior` (already scaled to the desired prior strength) to a single
-/// prepared contig `p`, starting from initial call `init_genes`, for `rounds`
-/// MAP-EM rounds.
-fn adapt_contig(p: &mut Prepared, prior: &TrainedModel, code: &GeneticCode, mut genes: Vec<Scored>, rounds: usize) -> Vec<Scored> {
+/// Adapt `winner` to a single prepared contig `p`, starting from initial call
+/// `genes` and `init_start_scores` under the unadapted winning model, for
+/// `rounds` MAP-EM rounds. Uses conjugate Empirical Bayes prior strengths (or a
+/// manual `override_genes` prior if provided) without `+1` uniform-pseudocount
+/// dilution of the 4,096-hexamer chain.
+#[allow(clippy::too_many_arguments)]
+fn adapt_contig(
+    p: &mut Prepared,
+    local_counts: &[crate::coding::OrfLocalCounts],
+    winner: &BankEntry,
+    override_genes: Option<f64>,
+    mut genes: Vec<Scored>,
+    mut prev_scores: StartScores,
+    rounds: usize,
+) -> Vec<Scored> {
     let max_codons = p.orfs.iter().map(|o| (o.end - o.begin) / 3).max().unwrap_or(0);
-    let mut start_scores = Vec::new();
-    // Initial start scores under the unadapted prior model (for confident-gene selection).
-    let init_model = build_model(prior, code, max_codons);
-    if prior.features.stopfree {
-        populate_sf_rates(std::slice::from_mut(p), &prior.hexamers, code);
-    }
-    let _ = predict_contig(p, &init_model, &mut start_scores);
-    let mut prev_scores = start_scores;
+    let (prior, prior_hex_trans) = winner.trained.prior_for_adaptation(override_genes);
+    let code = &winner.code;
     let mut scores = Vec::new();
+    // Contig background hexamers are invariant across adaptation rounds.
+    let mut bg_obs = HexamerCounts::new();
+    bg_obs.add_background_encoded(&p.enc[0]);
+    bg_obs.add_background_encoded(&p.enc[1]);
 
     for _ in 0..rounds.max(1) {
-        let mut counts = prior.hexamers.clone();
-        counts.add_background_encoded(&p.enc[0]);
-        counts.add_background_encoded(&p.enc[1]);
+        let mut obs_hex = bg_obs.clone();
         let mut stop_counts = prior.stop_counts;
         let mut starts = prior.starts.clone();
         let mut all_starts = prior.all_starts.clone();
@@ -1189,25 +1214,32 @@ fn adapt_contig(p: &mut Prepared, prior: &TrainedModel, code: &GeneticCode, mut 
 
         let n = p.seq.len();
         pairs.add_contig(&genes.iter().map(|s| s.gene.clone()).collect::<Vec<_>>());
-        for g in genes.iter().map(|s| &s.gene).filter(|g| !g.partial_5p && !g.partial_3p) {
+        for g in genes.iter().map(|s| &s.gene) {
             let (a, b) = strand_span(g, n);
             let seq = p.strand_seq(g.strand);
-            counts.add_coding_encoded(seq, a, b - 3);
-            if let Some(sc) = seq.codon(b - 3) {
-                if code.is_stop(sc) {
-                    stop_counts[sc] += 1;
-                }
+            // Count every called gene's coding body (partials included) so
+            // partial genes on short contigs are not treated solely as
+            // background in `obs_hex`.
+            let body_b = if g.partial_3p { b } else { b - 3 };
+            obs_hex.add_coding_encoded(seq, a, body_b);
+            if !g.partial_3p
+                && let Some(sc) = seq.codon(b - 3)
+                && code.is_stop(sc)
+            {
+                stop_counts[sc] += 1;
             }
-            lengths.add((b - 3 - a) / 3);
-            if let Some(&k) = p.orf_at_end.get(&(g.strand, b)) {
+            if !g.partial_5p && !g.partial_3p {
+                lengths.add((b - 3 - a) / 3);
+            }
+            if !g.partial_5p
+                && let Some(&k) = p.orf_at_end.get(&(g.strand, b))
+            {
                 let o = &p.orfs[k];
                 let chosen = g.start_codon.map(|_| a);
                 let sure = chosen.is_some_and(|c| confident(o, p.orf_start_scores(&prev_scores, k), c));
                 all_starts.add(o, chosen, p.min_len);
                 if sure {
                     starts.add(o, chosen, p.min_len);
-                }
-                if sure {
                     let windows = p.orf_start_windows(k);
                     if let Some(j) = chosen.and_then(|c| o.starts[..windows.len()].iter().position(|s| s.pos == c)) {
                         obs_ctx.add_windows(windows, j);
@@ -1215,12 +1247,13 @@ fn adapt_contig(p: &mut Prepared, prior: &TrainedModel, code: &GeneticCode, mut 
                 }
             }
         }
+        let (coding, bg_stops, start_mass) = winner.trained.hexamers.model_adapted(&obs_hex, prior_hex_trans, code);
         let context = prior.context.as_ref().map(|c| c.adapt_with(&obs_ctx));
         let adapted = TrainedModel {
             table: prior.table,
             features: prior.features,
             learned: true,
-            hexamers: counts,
+            hexamers: prior.hexamers.clone(),
             stop_counts,
             starts,
             all_starts,
@@ -1229,11 +1262,20 @@ fn adapt_contig(p: &mut Prepared, prior: &TrainedModel, code: &GeneticCode, mut 
             adjacency: pairs,
             overlap_limit: prior.overlap_limit,
             typical_share: prior.typical_share,
+            eb_prior: prior.eb_prior,
         };
         if adapted.features.stopfree {
-            populate_sf_rates(std::slice::from_mut(p), &adapted.hexamers, code);
+            p.sf_rates.clear();
+            p.sf_rates.extend(local_counts.iter().map(|lc| {
+                let (rate, p_loc) = coding.local_stopfree_from_counts(lc, &winner.stops);
+                let adj = match lc.stop_codon() {
+                    Some(c) if p_loc > 0.0 && bg_stops[c] > 0.0 => (bg_stops[c] / p_loc).ln(),
+                    _ => 0.0,
+                };
+                (rate, adj)
+            }));
         }
-        let model = build_model(&adapted, code, max_codons);
+        let model = build_model_with_coding(&adapted, code, max_codons, coding, bg_stops, start_mass);
         scores.clear();
         let next = predict_contig(p, &model, &mut scores);
         let same = next.len() == genes.len()
@@ -1349,6 +1391,8 @@ pub fn predict_with_bank(
         let mut best_ll = f64::NEG_INFINITY;
         let mut best_idx = selected[0];
         let mut best_genes = Vec::new();
+        let mut best_start_scores = Vec::new();
+        let do_adapt = opts.adapt || opts.adapt_prior_genes.is_some();
 
         for &idx in &selected {
             let e = &entries[idx];
@@ -1374,17 +1418,20 @@ pub fn predict_with_bank(
                 best_ll = ll;
                 best_idx = idx;
                 best_genes = genes;
+                if do_adapt {
+                    std::mem::swap(&mut best_start_scores, &mut start_scores);
+                }
             }
         }
 
         let winner = &entries[best_idx];
-        if let Some(prior_genes) = opts.adapt_prior_genes
-            && best_genes.len() >= MIN_ADAPT_GENES
-        {
-            let (p, _) = by_table.get_mut(&winner.trained.table).expect("prepared table");
-            let prior = winner.trained.scaled_to_genes(prior_genes);
+        // Complete genes are the only observations counted by `adapt_contig`, so
+        // 0 complete genes is an exact no-op (no arbitrary gene-count threshold).
+        let has_complete = best_genes.iter().any(|s| !s.gene.partial_5p && !s.gene.partial_3p);
+        if do_adapt && has_complete {
+            let (p, local_counts) = by_table.get_mut(&winner.trained.table).expect("prepared table");
             let rounds = if opts.adapt_rounds == 0 { 3 } else { opts.adapt_rounds };
-            best_genes = adapt_contig(p, &prior, &winner.code, best_genes, rounds);
+            best_genes = adapt_contig(p, local_counts, winner, opts.adapt_prior_genes, best_genes, best_start_scores, rounds);
         }
 
         all_genes.push(best_genes);
@@ -1828,10 +1875,17 @@ mod tests {
         let (gs_ad, _) = predict_with_bank(
             &[&seq1],
             &loaded,
-            BankOptions { gc_window: Some(0.1), adapt_prior_genes: Some(50.0), adapt_rounds: 2 },
+            BankOptions { gc_window: Some(0.1), adapt: true, adapt_prior_genes: Some(50.0), adapt_rounds: 2 },
         )
         .unwrap();
         assert!(!gs_ad[0].is_empty());
+
+        // Pooling populates EmpiricalPrior, round-trips cleanly through the bank
+        // format, and adapts under `BankOptions::meta_default()`.
+        let eb = loaded.models[1].1.eb_prior.expect("pooled model should carry EmpiricalPrior");
+        assert!(eb.hexamer_transitions > 0.0 && eb.starts_genes > 0.0 && eb.context_genes > 0.0 && eb.structure_genes > 0.0);
+        let (gs_eb, _) = predict_with_bank(&[&seq1], &loaded, BankOptions::meta_default()).unwrap();
+        assert!(!gs_eb[0].is_empty());
     }
 
     #[test]

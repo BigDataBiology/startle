@@ -48,10 +48,10 @@ startle -i genome.fna[.gz] -o genes.gff -g 11
 | `--max-rounds` | `coding` models: most rounds of self-training (default 20, at least 1); it stops earlier once a round predicts the same genes as the one before |
 | `--save-model` | save the trained model's additive sufficient statistics (`startle-model v1`) to a file (`coding` models only) |
 | `--load-model` | predict directly using a saved `startle-model v1` file (skips self-training; uses the saved table and features) |
-| `--meta` | metagenomic mode: enable default bank settings (GC pre-filter window `0.12`, MAP adaptation prior `100` genes for 3 rounds on contigs with ≥ 10 genes) on the bank from `--load-bank` or `STARTLE_BANK` |
+| `--meta` | metagenomic mode: enable default bank settings (GC pre-filter window `0.12`, threshold-free Empirical Bayes MAP-EM adaptation) on the bank from `--load-bank` or `STARTLE_BANK` |
 | `--load-bank` | metagenomic model bank file (plain or gzipped `startle-bank v1`): score each contig independently and select the model maximizing joint semi-Markov log-likelihood |
 | `--bank-gc-window` | with `--meta` / `--load-bank`: evaluate only bank models within this GC distance of each contig (always retaining the closest model per translation table) |
-| `--adapt-prior` | with `--meta` / `--load-bank`: MAP-EM adaptation prior strength in effective genes on contigs with ≥ 10 initial genes (`0` disables adaptation) |
+| `--adapt-prior` | with `--meta` / `--load-bank`: override MAP-EM prior strength in effective genes (`0` disables adaptation; omitted under `--meta` uses each bank model's data-driven Empirical Bayes prior) |
 | `-v`, `--verbose` | print per-round self-training diagnostics (single mode) or per-contig winning bank model and log-likelihood (`--meta` / `--load-bank`) to stderr |
 
 Output: GFF3 with `CDS` features in 1-based inclusive coordinates that
