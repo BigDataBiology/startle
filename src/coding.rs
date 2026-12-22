@@ -336,6 +336,120 @@ impl OrfSuffixScores {
     }
 }
 
+/// Precomputed 6-frame background codon/hexamer counts of a contig, so
+/// [`Self::log_lik`] can score many bank models in `O(unique_hexamers)` time
+/// instead of re-scanning all 6 reading frames per model.
+#[derive(Clone, Debug)]
+pub struct BgContigCounts {
+    first_codons: [u32; 64],
+    /// Non-zero `(hexamer_idx, count)` pairs across all 6 reading frames.
+    transitions: Vec<(u16, u32)>,
+    codons_scored: usize,
+    seq_len: usize,
+}
+
+impl BgContigCounts {
+    /// Count 6-frame codons and transitions from `(fwd, rev)` using a caller-owned
+    /// 4096-entry scratch buffer (zeroed on return).
+    pub fn from_encoded(fwd: &Encoded, rev: &Encoded, scratch: &mut [u32; N_HEXAMERS]) -> Self {
+        let mut first_codons = [0u32; 64];
+        let mut touched: Vec<u16> = Vec::new();
+        let mut codons_scored = 0usize;
+        for seq in [fwd, rev] {
+            let n = seq.len();
+            if n < 3 {
+                continue;
+            }
+            for frame in 0..3 {
+                let mut i = frame;
+                let mut prev: Option<usize> = None;
+                while i + 3 <= n {
+                    let c = seq.codons[i];
+                    if c != crate::code::NO_CODON {
+                        let cu = c as usize;
+                        match prev {
+                            None => first_codons[cu] += 1,
+                            Some(p) => {
+                                let h = (p << 6) | cu;
+                                if scratch[h] == 0 {
+                                    touched.push(h as u16);
+                                }
+                                scratch[h] += 1;
+                            }
+                        }
+                        codons_scored += 1;
+                        prev = Some(cu);
+                    } else {
+                        prev = None;
+                    }
+                    i += 3;
+                }
+            }
+        }
+        let mut transitions = Vec::with_capacity(touched.len());
+        for h in touched {
+            let cnt = scratch[h as usize];
+            scratch[h as usize] = 0;
+            transitions.push((h, cnt));
+        }
+        BgContigCounts { first_codons, transitions, codons_scored, seq_len: fwd.len() }
+    }
+
+    /// Exact background codon-chain log-likelihood (matching
+    /// [`bg_log_lik_encoded`]).
+    #[inline]
+    pub fn log_lik(&self, codon_lp: &[f64; 64], trans_lp: &[f64; N_HEXAMERS]) -> f64 {
+        if self.codons_scored == 0 {
+            return 0.0;
+        }
+        let mut ll = 0.0;
+        for (c, &cnt) in self.first_codons.iter().enumerate() {
+            if cnt > 0 {
+                ll += cnt as f64 * codon_lp[c];
+            }
+        }
+        for &(h, cnt) in &self.transitions {
+            ll += cnt as f64 * trans_lp[h as usize];
+        }
+        ll / (3.0 * self.codons_scored as f64) * self.seq_len as f64
+    }
+}
+
+/// Precomputed per-ORF base and dinucleotide counts (plus optional stop codon)
+/// for fast repeated stop-free rate evaluation across many bank models.
+#[derive(Clone, Copy, Debug)]
+pub struct OrfLocalCounts {
+    cnt: [u32; 4],
+    di: [[u32; 4]; 4],
+    stop_codon: Option<u8>,
+}
+
+impl OrfLocalCounts {
+    pub fn from_span(seq: &Encoded, begin: usize, body_end: usize, stop_codon: Option<usize>) -> Self {
+        let mut cnt = [0u32; 4];
+        let mut di = [[0u32; 4]; 4];
+        let mut prev: Option<usize> = None;
+        for &bc in &seq.bases[begin..body_end] {
+            if bc != NO_BASE {
+                let u = bc as usize;
+                cnt[u] += 1;
+                if let Some(p) = prev {
+                    di[p][u] += 1;
+                }
+                prev = Some(u);
+            } else {
+                prev = None;
+            }
+        }
+        OrfLocalCounts { cnt, di, stop_codon: stop_codon.map(|c| c as u8) }
+    }
+
+    #[inline]
+    pub fn stop_codon(&self) -> Option<usize> {
+        self.stop_codon.map(usize::from)
+    }
+}
+
 /// Background codon-chain log-likelihood of a contig (both strands, averaged
 /// across all six reading frames and normalized to `fwd.len()` bases).
 ///
@@ -467,27 +581,16 @@ impl CodingModel {
         self.local_stopfree_stats(seq, begin, body_end, stops, None).0
     }
 
-    fn local_stopfree_stats(&self, seq: &Encoded, begin: usize, body_end: usize, stops: &[bool; 64], stop_codon: Option<usize>) -> (f64, f64) {
-        let mut cnt = [0.0f64; 4];
-        let mut di = [[0.0f64; 4]; 4];
-        let mut prev: Option<usize> = None;
-        for &bc in &seq.bases[begin..body_end] {
-            if bc != NO_BASE {
-                let u = bc as usize;
-                cnt[u] += 1.0;
-                if let Some(p) = prev {
-                    di[p][u] += 1.0;
-                }
-                prev = Some(u);
-            } else {
-                prev = None;
-            }
-        }
-        let tot = cnt.iter().sum::<f64>() + LOCAL_PRIOR;
-        let p: [f64; 4] = std::array::from_fn(|b| (cnt[b] + LOCAL_PRIOR * self.bg_bases[b]) / tot);
+    /// As [`Self::local_stopfree_and_stop_prob`], from precomputed
+    /// [`OrfLocalCounts`] and stop-codon table (for evaluating many bank models
+    /// without re-scanning ORF bases).
+    #[inline]
+    pub fn local_stopfree_from_counts(&self, lc: &OrfLocalCounts, stops: &[bool; 64]) -> (f64, f64) {
+        let tot = (lc.cnt[0] + lc.cnt[1] + lc.cnt[2] + lc.cnt[3]) as f64 + LOCAL_PRIOR;
+        let p: [f64; 4] = std::array::from_fn(|b| (lc.cnt[b] as f64 + LOCAL_PRIOR * self.bg_bases[b]) / tot);
         let trans: [[f64; 4]; 4] = std::array::from_fn(|a| {
-            let row_t = di[a].iter().sum::<f64>() + LOCAL_PRIOR;
-            std::array::from_fn(|b| (di[a][b] + LOCAL_PRIOR * self.bg_dinucs[a][b]) / row_t)
+            let row_t = (lc.di[a][0] + lc.di[a][1] + lc.di[a][2] + lc.di[a][3]) as f64 + LOCAL_PRIOR;
+            std::array::from_fn(|b| (lc.di[a][b] as f64 + LOCAL_PRIOR * self.bg_dinucs[a][b]) / row_t)
         });
         let mut p_stop = 0.0;
         for (c, &is_stop) in stops.iter().enumerate() {
@@ -496,11 +599,17 @@ impl CodingModel {
                 p_stop += p[b0] * trans[b0][b1] * trans[b1][b2];
             }
         }
-        let p_this_stop = stop_codon.map_or(0.0, |c| {
+        let p_this_stop = lc.stop_codon.map_or(0.0, |c| {
+            let c = c as usize;
             let (b0, b1, b2) = (c >> 4, (c >> 2) & 3, c & 3);
             p[b0] * trans[b0][b1] * trans[b1][b2]
         });
         (-((1.0 - p_stop).max(1e-12)).ln(), p_this_stop)
+    }
+
+    fn local_stopfree_stats(&self, seq: &Encoded, begin: usize, body_end: usize, stops: &[bool; 64], stop_codon: Option<usize>) -> (f64, f64) {
+        let lc = OrfLocalCounts::from_span(seq, begin, body_end, stop_codon);
+        self.local_stopfree_from_counts(&lc, stops)
     }
 
     /// Per-ORF suffix scores: typical chain plus (when enabled) local
@@ -755,5 +864,22 @@ mod tests {
         // sf_stop_adj shifts the stop-free branch only.
         let oss_adj = OrfSuffixScores { sf_stop_adj: -2.0, ..oss.clone() };
         assert!((oss_adj.score_at(0) - (0.05f64.ln() + 0.4 - 2.0)).abs() < 1e-5);
+
+        // BgContigCounts and OrfLocalCounts match direct paths.
+        let fwd = Encoded::new(&at_rich);
+        let rev = Encoded::new(&gc_rich);
+        let (clp, tlp) = c.bg_chain();
+        let mut scratch = Box::new([0u32; N_HEXAMERS]);
+        let bgc = BgContigCounts::from_encoded(&fwd, &rev, &mut scratch);
+        assert!(scratch.iter().all(|&x| x == 0), "scratch must be zeroed");
+        let ll_direct = bg_log_lik_encoded(&fwd, &rev, &clp, &tlp);
+        let ll_cached = bgc.log_lik(&clp, &tlp);
+        assert!((ll_direct - ll_cached).abs() < 1e-11, "{ll_direct} vs {ll_cached}");
+
+        let lc = OrfLocalCounts::from_span(&fwd, 0, at_rich.len(), Some(taa));
+        let stops11 = std::array::from_fn(|k| t11.is_stop(k));
+        let (r_c, p_c) = m.local_stopfree_from_counts(&lc, &stops11);
+        assert_eq!(r_c.to_bits(), r_at2.to_bits());
+        assert_eq!(p_c.to_bits(), p_taa_at.to_bits());
     }
 }

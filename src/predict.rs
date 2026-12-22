@@ -1094,6 +1094,7 @@ struct BankEntry<'a> {
     bg_trans_lp: Box<[f64; crate::coding::N_HEXAMERS]>,
     bg_model: CodingModel,
     bg_stops: [f64; 64],
+    stops: [bool; 64],
     /// Stationary log-probability `ln(I / (G + I))` of starting in intergenic DNA.
     ln_pi_ig: f64,
     /// Per-bp intergenic log-probability `ln(1 - q)`.
@@ -1107,6 +1108,7 @@ impl<'a> BankEntry<'a> {
         let (bg_codon_lp, bg_trans_lp) = trained.hexamers.bg_chain();
         let bg_model = trained.hexamers.model();
         let bg_stops = trained.hexamers.bg_stop_probs(&code);
+        let stops = std::array::from_fn(|c| code.is_stop(c));
         let mean_ig = trained.adjacency.mean_apart();
         let mean_gene_bp = model.length.params().map_or(900.0, |(mu, sigma)| 3.0 * (mu + 0.5 * sigma * sigma).exp() + 3.0);
         let q = 1.0 / (1.0 + mean_ig);
@@ -1122,6 +1124,7 @@ impl<'a> BankEntry<'a> {
             bg_trans_lp,
             bg_model,
             bg_stops,
+            stops,
             ln_pi_ig,
             ln_1m_q,
         })
@@ -1259,10 +1262,12 @@ pub fn predict_with_bank(
     let mut all_genes = Vec::with_capacity(contigs.len());
     let mut choices = Vec::with_capacity(contigs.len());
     let mut start_scores = Vec::new();
+    let mut bg_scratch = Box::new([0u32; crate::coding::N_HEXAMERS]);
 
     for &seq in contigs {
         let enc_fwd = Encoded::new(seq);
         let enc_rev = Encoded::new(&reverse_complement(seq));
+        let bg_counts = crate::coding::BgContigCounts::from_encoded(&enc_fwd, &enc_rev, &mut bg_scratch);
         let (mut gc_n, mut acgt_n) = (0usize, 0usize);
         for &b in &enc_fwd.bases {
             if b != crate::code::NO_BASE {
@@ -1302,11 +1307,30 @@ pub fn predict_with_bank(
         };
         selected.dedup();
 
-        // Prepare one `Prepared` per distinct translation table needed for this contig.
-        let mut by_table: HashMap<u8, Prepared> = HashMap::new();
+        // Prepare one `(Prepared, Vec<OrfLocalCounts>)` per distinct
+        // translation table needed for this contig, so per-ORF dinucleotide
+        // counts are scanned once rather than once per bank model.
+        let mut by_table: HashMap<u8, (Prepared, Vec<crate::coding::OrfLocalCounts>)> = HashMap::new();
         for &idx in &selected {
             let t = entries[idx].trained.table;
-            by_table.entry(t).or_insert_with(|| prepare_one(seq, [enc_fwd.clone(), enc_rev.clone()], &entries[idx].code));
+            let need_sf = entries[idx].trained.features.stopfree;
+            let entry = by_table.entry(t).or_insert_with(|| {
+                let p = prepare_one(seq, [enc_fwd.clone(), enc_rev.clone()], &entries[idx].code);
+                (p, Vec::new())
+            });
+            if need_sf && entry.1.is_empty() && !entry.0.orfs.is_empty() {
+                entry.1 = entry
+                    .0
+                    .orfs
+                    .iter()
+                    .map(|o| {
+                        let s = entry.0.strand_seq(o.strand);
+                        let be = body_end(o);
+                        let sc = (!o.open_3p).then(|| s.codon(o.end - 3)).flatten();
+                        crate::coding::OrfLocalCounts::from_span(s, o.begin, be, sc)
+                    })
+                    .collect();
+            }
         }
 
         let mut best_ll = f64::NEG_INFINITY;
@@ -1315,29 +1339,23 @@ pub fn predict_with_bank(
 
         for &idx in &selected {
             let e = &entries[idx];
-            let p = by_table.get_mut(&e.trained.table).expect("prepared table");
+            let (p, local_counts) = by_table.get_mut(&e.trained.table).expect("prepared table");
             if e.trained.features.stopfree {
-                p.sf_rates = p
-                    .orfs
-                    .iter()
-                    .map(|o| {
-                        let s = p.strand_seq(o.strand);
-                        let be = body_end(o);
-                        let sc = (!o.open_3p).then(|| s.codon(o.end - 3)).flatten();
-                        let (rate, p_loc) = e.bg_model.local_stopfree_and_stop_prob(s, o.begin, be, &e.code, sc);
-                        let adj = match sc {
-                            Some(c) if p_loc > 0.0 && e.bg_stops[c] > 0.0 => (e.bg_stops[c] / p_loc).ln(),
-                            _ => 0.0,
-                        };
-                        (rate, adj)
-                    })
-                    .collect();
+                p.sf_rates.clear();
+                p.sf_rates.extend(local_counts.iter().map(|lc| {
+                    let (rate, p_loc) = e.bg_model.local_stopfree_from_counts(lc, &e.stops);
+                    let adj = match lc.stop_codon() {
+                        Some(c) if p_loc > 0.0 && e.bg_stops[c] > 0.0 => (e.bg_stops[c] / p_loc).ln(),
+                        _ => 0.0,
+                    };
+                    (rate, adj)
+                }));
             } else {
                 p.sf_rates.clear();
             }
             start_scores.clear();
             let (genes, dp_score) = predict_contig_with_score(p, &e.model, &mut start_scores);
-            let bg_ll = crate::coding::bg_log_lik_encoded(&p.enc[0], &p.enc[1], &e.bg_codon_lp, &e.bg_trans_lp);
+            let bg_ll = bg_counts.log_lik(&e.bg_codon_lp, &e.bg_trans_lp);
             let ll = e.ln_pi_ig + seq.len() as f64 * e.ln_1m_q + bg_ll + dp_score;
             if ll > best_ll {
                 best_ll = ll;
@@ -1350,7 +1368,7 @@ pub fn predict_with_bank(
         if let Some(prior_genes) = opts.adapt_prior_genes
             && best_genes.len() >= MIN_ADAPT_GENES
         {
-            let p = by_table.get_mut(&winner.trained.table).expect("prepared table");
+            let (p, _) = by_table.get_mut(&winner.trained.table).expect("prepared table");
             let prior = winner.trained.scaled_to_genes(prior_genes);
             let rounds = if opts.adapt_rounds == 0 { 3 } else { opts.adapt_rounds };
             best_genes = adapt_contig(p, &prior, &winner.code, best_genes, rounds);
