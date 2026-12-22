@@ -52,6 +52,8 @@ startle -i genome.fna[.gz] -o genes.gff -g 11
 | `--load-bank` | metagenomic model bank file (plain or gzipped `startle-bank v1`): score each contig independently and select the model maximizing joint semi-Markov log-likelihood |
 | `--bank-gc-window` | with `--meta` / `--load-bank`: evaluate only bank models within this GC distance of each contig (always retaining the closest model per translation table) |
 | `--adapt-prior` | with `--meta` / `--load-bank`: override MAP-EM prior strength in effective genes (`0` disables adaptation; omitted under `--meta` uses each bank model's data-driven Empirical Bayes prior) |
+| `--no-contig-adapt` | in genomics mode on multi-contig inputs: disable default per-contig heterogeneity detection, host refitting, and James-Stein Empirical Bayes adaptation on discordant contigs |
+| `--contig-stats` | in genomics mode on multi-contig inputs: write per-contig fit and heterogeneity diagnostics (Bayes factors, posterior discordance probability) to a TSV file |
 | `-v`, `--verbose` | print per-round self-training diagnostics (single mode) or per-contig winning bank model and log-likelihood (`--meta` / `--load-bank`) to stderr |
 
 Output: GFF3 with `CDS` features in 1-based inclusive coordinates that
@@ -91,10 +93,15 @@ line after the GFF header gives the table chosen and its evidence as
 - `density_11`, `density_4`: coding densities (`NA` if table 4 was not called).
 
 Flags are further comment lines, `# startle: flag <name>: <message>`, also
-written to stderr as warnings (so far only `mixed_code`). The evidence needs a
-coding model trained on a whole genome's genes, so use `-g 11,4` with one of
-the `coding` models. Table 25 has the same stop codons as table 4, and so the
-same genes: it differs only in the amino acid TGA codes for.
+written to stderr as warnings: `mixed_code` (from `-g 11,4`) and
+`heterogeneous_contigs` (on multi-contig genomics inputs when contigs do not
+match the bulk genome model, e.g. divergent plasmids or MAG contamination;
+discordant contigs are automatically excluded from a clean host refit and
+adapted via James-Stein Empirical Bayes MAP-EM unless `--no-contig-adapt` is
+set). The evidence needs a coding model trained on a whole genome's genes, so
+use `-g 11,4` with one of the `coding` models. Table 25 has the same stop
+codons as table 4, and so the same genes: it differs only in the amino acid TGA
+codes for.
 
 ## Documentation
 

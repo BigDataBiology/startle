@@ -1272,6 +1272,33 @@ without single-genome cluster-boundary variance.
 - Stretch goal: habitat-restricted banks (gut, soil, marine…) if benchmarks
   show a gain.
 
+### Multi-contig heterogeneity detection and per-contig adaptation (genomics mode)
+
+In genomics mode on multi-contig inputs (`M >= 2`, on by default; disable with
+`--no-contig-adapt`, inspect per-contig Bayes factors with `--contig-stats`),
+`src/heterogeneity.rs` detects contigs that do not match the bulk genome model
+(divergent plasmids/chromids or MAG contamination), refits the host model on
+concordant contigs, and adapts discordant contigs via James-Stein Empirical
+Bayes MAP-EM (`adapt_contig_core`). Scale-matched intra-contig dispersion
+(Kleinman weighted Dirichlet-multinomial MoM) avoids flagging normal bacterial
+operons/GC skew, and exact DM log-Bayes-factors across canonical 4-mers, coding
+sense codons, and confident start/upstream context are combined by equal-prior
+model averaging with hierarchical mixture posteriors over `pi in (0, 1)`.
+
+Benchmarked across three suites:
+- **23 complete reference genomes**: 0/16 single-contig genomes changed; −25
+  total errors (`3,743 → 3,718`, F1 `97.20 → 97.22%`), led by `hsal_r1`
+  (+0.26 F1, −16 ERR, verified starts `96.0 → 96.4%`, all 4 lower-GC plasmids
+  detected) and `synech_6803` (+0.10 F1, −7 ERR).
+- **Clean fragmented MAGs (23 chromosomes at 20 kb and 50 kb)**: only 2.73%
+  (20 kb) / 1.77% (50 kb) of contigs flagged (genomic islands/prophages), with
+  −40 ERR (20 kb, F1 `97.36 → 97.39%`) and −21 ERR (50 kb, F1 `97.39 → 97.40%`).
+- **11 synthetic contaminated MAGs** (10–20% contamination, 20–50 kb, covering
+  different-GC, same-GC different-phylum, same-phylum, and table-11+table-4):
+  **0.962–1.000 AUROC** (100% contaminant recall on 9/11 scenarios), up to
+  **+4.78 F1** on divergent contaminant contigs (`mtb_h37rv + saur_502a`, 50 kb)
+  and **+0.17–0.26 F1** on the cleaned host.
+
 ## Complexity to handle, and when
 
 | Issue | Phase | Notes |

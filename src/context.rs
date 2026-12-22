@@ -468,6 +468,10 @@ impl ContextCounts {
         Self::default()
     }
 
+    pub(crate) fn chosen_counts(&self) -> &[[u64; 4]] {
+        &self.chosen
+    }
+
     /// Count one training gene on `seq` (its strand's sequence): the context
     /// of its start codon at `chosen` (strand coordinates), and those of the
     /// other starts of its ORF that give a gene at least `min_len` bp long

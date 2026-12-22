@@ -13,6 +13,7 @@ pub mod baseline;
 pub mod code;
 pub mod coding;
 pub mod context;
+pub mod heterogeneity;
 pub mod length;
 pub mod model;
 pub mod orfs;

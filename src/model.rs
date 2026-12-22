@@ -196,6 +196,11 @@ impl TrainedModel {
         let f_st = starts_g / self.starts.n_chosen().max(1) as f64;
         let f_ctx = self.context.as_ref().map_or(1.0, |c| ctx_g / c.n_chosen.max(1) as f64);
         let f_str = struct_g / n;
+        let f_adj = if self.adjacency.apart_pairs() >= crate::adjacency::MIN_PAIRS {
+            f_str.max(crate::adjacency::MIN_PAIRS as f64 / self.adjacency.apart_pairs() as f64).min(1.0)
+        } else {
+            f_str
+        };
         let f_stop = struct_g / self.stop_counts.iter().sum::<u64>().max(1) as f64;
         let mut stop_counts = [0u64; 64];
         for (o, &v) in stop_counts.iter_mut().zip(&self.stop_counts) {
@@ -211,7 +216,7 @@ impl TrainedModel {
             all_starts: self.all_starts.scaled(f_st),
             context: self.context.as_ref().map(|c| c.scaled(f_ctx)),
             length: self.length.scaled(f_str),
-            adjacency: self.adjacency.scaled(f_str),
+            adjacency: self.adjacency.scaled(f_adj),
             overlap_limit: self.overlap_limit,
             typical_share: self.typical_share,
             eb_prior: self.eb_prior,

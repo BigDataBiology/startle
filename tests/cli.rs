@@ -364,3 +364,86 @@ fn meta_mode_runs_and_checks_conflicts() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn contig_adapt_and_stats_flag_foreign_contig() {
+    // Build two GC-rich host contigs and one AT-rich foreign contig with real ORFs.
+    fn biased_genes(n_genes: usize, high_gc: bool, mut seed: u64) -> String {
+        let codons: &[&str] = if high_gc {
+            &["GCC", "GCG", "GGC", "GGG", "CTG", "CTC", "CCG", "CCC", "ACG", "ACC", "GAC", "GAG", "CGC", "CGG"]
+        } else {
+            &["AAT", "AAA", "ATT", "ATA", "TTT", "TTA", "TAT", "TAA", "GAA", "GAT", "CAA", "CAT", "AGT", "ACT"]
+        };
+        let sense: Vec<&str> = codons.iter().copied().filter(|&c| c != "TAA" && c != "TAG" && c != "TGA").collect();
+        let pad = if high_gc { "GCGCGCGCGCGCGCGCGCGC" } else { "ATATATATATATATATATAT" };
+        let mut s = String::new();
+        for _ in 0..n_genes {
+            s.push_str(pad);
+            s.push_str("ATG");
+            for _ in 0..180 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s.push_str(sense[((seed >> 33) as usize) % sense.len()]);
+            }
+            s.push_str(if high_gc { "TGA" } else { "TAA" });
+        }
+        s.push_str(pad);
+        s
+    }
+    let dir = std::env::temp_dir().join(format!("startle-test-contig-adapt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fasta = dir.join("mix.fa");
+    let gff1 = dir.join("out1.gff");
+    let gff2 = dir.join("out2.gff");
+    let stats = dir.join("stats.tsv");
+    let fa_txt = format!(
+        ">host1\n{}\n>host2\n{}\n>foreign\n{}\n",
+        biased_genes(45, true, 1),
+        biased_genes(45, true, 2),
+        biased_genes(20, false, 3),
+    );
+    std::fs::write(&fasta, fa_txt).unwrap();
+
+    for (out, with_stats) in [(&gff1, true), (&gff2, false)] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_startle"));
+        cmd.args([
+            "-i", fasta.to_str().unwrap(),
+            "-o", out.to_str().unwrap(),
+            "-g", "11",
+            "--model", "coding-start-context-mix-length-beta-seed-overlap-gen-stopfree",
+        ]);
+        if with_stats {
+            cmd.args(["--contig-stats", stats.to_str().unwrap()]);
+        }
+        assert!(cmd.status().unwrap().success());
+    }
+    let g1 = std::fs::read_to_string(&gff1).unwrap();
+    let g2 = std::fs::read_to_string(&gff2).unwrap();
+    assert_eq!(g1, g2, "multi-contig adaptation must be deterministic");
+    assert!(g1.contains("# startle: flag heterogeneous_contigs:"), "expected heterogeneity flag in GFF:\n{g1}");
+
+    // --no-contig-adapt disables flagging and adaptation.
+    let gff3 = dir.join("out3.gff");
+    let s3 = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args([
+            "-i", fasta.to_str().unwrap(),
+            "-o", gff3.to_str().unwrap(),
+            "-g", "11",
+            "--model", "coding-start-context-mix-length-beta-seed-overlap-gen-stopfree",
+            "--no-contig-adapt",
+        ])
+        .status()
+        .unwrap();
+    assert!(s3.success());
+    assert!(!std::fs::read_to_string(&gff3).unwrap().contains("heterogeneous_contigs"));
+
+    let tsv = std::fs::read_to_string(&stats).unwrap();
+    let rows: Vec<Vec<&str>> = tsv.lines().skip(1).map(|l| l.split('\t').collect()).collect();
+    assert_eq!(rows.len(), 3, "expected 3 contig rows:\n{tsv}");
+    let p_h1: f64 = rows[0][9].parse().unwrap();
+    let p_h2: f64 = rows[1][9].parse().unwrap();
+    let p_for: f64 = rows[2][9].parse().unwrap();
+    assert!(p_h1 < 0.5 && p_h2 < 0.5, "host contigs should be concordant: {tsv}");
+    assert!(p_for > 0.5, "foreign contig should be flagged discordant: {tsv}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

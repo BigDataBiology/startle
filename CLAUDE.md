@@ -73,7 +73,8 @@ Model variants are selected by CLI flags in one binary, not separate programs.
 - `src/bin/startle.rs`: clap CLI (`-i`, `-o`, `-g` table, `--model`, `--stops`
   oracle-stop file, `--max-rounds` of self-training, `--save-model`,
   `--load-model`, `--meta`, `--load-bank`, `--bank-gc-window`, `--adapt-prior`,
-  `-v` diagnostics on stderr). Keep it thin; logic belongs in the library.
+  `--no-contig-adapt`, `--contig-stats`, `-v` diagnostics on stderr). Keep it
+  thin; logic belongs in the library.
   `--meta` enables `BankOptions::meta_default()` (`gc_window = 0.12`,
   threshold-free Empirical Bayes MAP-EM adaptation for 3 rounds) on the bank
   from `--load-bank` or `STARTLE_BANK` (plain or gzipped `startle-bank v1`).
@@ -83,8 +84,15 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   if table 4 is chosen, and records the choice and its evidence in a
   `# startle:` comment line after the GFF header (`key=value` fields, parsed by
   startle-benchmarks). Flags (`flag()` in the CLI: `# startle: flag <name>:
-  <message>` lines plus a warning on stderr) mark results to look at; so far
-  only `mixed_code`.
+  <message>` lines plus a warning on stderr) mark results to look at:
+  `mixed_code` (from `-g 11,4`) and `heterogeneous_contigs` (from multi-contig
+  genomics heterogeneity detection, on by default unless `--no-contig-adapt`).
+- `src/heterogeneity.rs`: scale-matched multi-contig heterogeneity detection
+  (Kleinman weighted Dirichlet-multinomial intra-contig dispersion + exact
+  DM log-Bayes-factors across canonical 4-mers, coding sense codons, and
+  confident start/upstream context, with hierarchical mixture posterior and
+  host-majority re-anchoring) and per-contig James-Stein `EmpiricalPrior`
+  estimation for adapting discordant plasmids or MAG contaminant contigs.
 - `src/lib.rs`: FASTA reading (needletail; sequences upper-cased, ID = first
   header word), stop-list reading, model/bank file I/O (`save_model`,
   `load_model`, `save_bank`, `load_bank` with transparent gzip detection via

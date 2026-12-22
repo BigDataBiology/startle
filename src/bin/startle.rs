@@ -139,6 +139,17 @@ struct Args {
     /// each bank model's data-driven Empirical Bayes prior).
     #[arg(long)]
     adapt_prior: Option<f64>,
+    /// In genomics mode on multi-contig inputs: disable per-contig
+    /// heterogeneity detection, host refitting, and James-Stein Empirical Bayes
+    /// adaptation on discordant contigs (use a single pooled model for all
+    /// contigs).
+    #[arg(long)]
+    no_contig_adapt: bool,
+    /// In genomics mode on multi-contig inputs: write per-contig fit and
+    /// heterogeneity diagnostics (Bayes factors, posterior discordance
+    /// probability) to this TSV file.
+    #[arg(long)]
+    contig_stats: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -155,6 +166,9 @@ fn main() -> Result<()> {
     }
     if matches!(args.table, Table::Choose11Or4) && args.stops.is_some() {
         bail!("-g 11,4 cannot be combined with --stops: give the translation table");
+    }
+    if args.contig_stats.is_some() && (bank_mode || args.load_model.is_some() || args.stops.is_some()) {
+        bail!("--contig-stats is only supported in genomics self-training mode");
     }
     let mut stops = match &args.stops {
         Some(p) => {
@@ -173,7 +187,7 @@ fn main() -> Result<()> {
     let given: Option<Vec<Vec<StopSite>>> =
         stops.as_mut().map(|s| contigs.iter().map(|c| s.remove(&c.id).unwrap_or_default()).collect());
     let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
-    let (table, Calls { genes, missing, rounds, model }) = if bank_mode {
+    let (table, Calls { genes, missing, rounds, model, heterogeneity }) = if bank_mode {
         let bank_path = match &args.load_bank {
             Some(p) => p.clone(),
             None => std::env::var_os("STARTLE_BANK")
@@ -209,7 +223,7 @@ fn main() -> Result<()> {
                 );
             }
         }
-        (0u8, Calls { genes: pred_genes.into_iter().map(unscored).collect(), missing: vec![], rounds: vec![], model: None })
+        (0u8, Calls { genes: pred_genes.into_iter().map(unscored).collect(), missing: vec![], rounds: vec![], model: None, heterogeneity: None })
     } else if let Some(path) = &args.load_model {
         let loaded = startle::load_model(path)?;
         let table = loaded.table;
@@ -217,7 +231,7 @@ fn main() -> Result<()> {
             None => (predict::predict_with_model(&seqs, &loaded)?, vec![]),
             Some(given) => predict::predict_at_stops_with_model(&seqs, given, &loaded)?,
         };
-        (table, Calls { genes: prediction.genes.into_iter().map(unscored).collect(), missing, rounds: vec![], model: None })
+        (table, Calls { genes: prediction.genes.into_iter().map(unscored).collect(), missing, rounds: vec![], model: None, heterogeneity: None })
     } else {
         match args.table {
             Table::Fixed(id) => (id, call_genes(&args, &GeneticCode::new(id)?, &seqs, given.as_deref())),
@@ -257,6 +271,62 @@ fn main() -> Result<()> {
             }
         }
     };
+    if let Some(het) = &heterogeneity {
+        let n_disc = het.contigs.iter().filter(|c| c.p_discordant > 0.5).count();
+        let n_adapt = het.contigs.iter().filter(|c| c.adapted).count();
+        if het.genome_log_bf > 0.0 && n_disc > 0 {
+            flag(
+                &mut out,
+                "heterogeneous_contigs",
+                &format!(
+                    "{n_disc}/{} contigs ({:.1}% of bases) do not match the bulk genome model \
+                     (genome log-BF {:+.1}, {n_adapt} adapted)",
+                    het.contigs.len(),
+                    100.0 * het.discordant_base_share,
+                    het.genome_log_bf,
+                ),
+            )?;
+        }
+        if args.verbose {
+            eprintln!(
+                "startle: heterogeneity: genome_log_bf={:+.1} discordant={n_disc}/{} ({:.1}% of bases, {n_adapt} adapted)",
+                het.genome_log_bf,
+                het.contigs.len(),
+                100.0 * het.discordant_base_share,
+            );
+            for (c, f) in contigs.iter().zip(&het.contigs) {
+                if f.p_discordant > 0.5 {
+                    eprintln!(
+                        "startle: discordant contig={} len={} gc={:.3} genes={} bf_comp={:+.1} bf_coding={:+.1} bf_start={:+.1} log_bf={:+.1} p={:.3} adapted={}",
+                        c.id, f.len, f.gc, f.genes, f.bf_comp, f.bf_coding, f.bf_start, f.log_bf, f.p_discordant, f.adapted
+                    );
+                }
+            }
+        }
+        if let Some(path) = &args.contig_stats {
+            let f = File::create(path).with_context(|| format!("cannot create {}", path.display()))?;
+            let mut w = BufWriter::new(f);
+            writeln!(w, "contig\tlen\tgc\tgenes\tcoding_density\tbf_comp\tbf_coding\tbf_start\tlog_bf\tp_discordant\tadapted")?;
+            for (c, fit) in contigs.iter().zip(&het.contigs) {
+                writeln!(
+                    w,
+                    "{}\t{}\t{:.4}\t{}\t{:.4}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.4}\t{}",
+                    c.id,
+                    fit.len,
+                    fit.gc,
+                    fit.genes,
+                    fit.coding_density,
+                    fit.bf_comp,
+                    fit.bf_coding,
+                    fit.bf_start,
+                    fit.log_bf,
+                    fit.p_discordant,
+                    u8::from(fit.adapted),
+                )?;
+            }
+            w.flush()?;
+        }
+    }
     if let Some(path) = &args.save_model {
         let trained = model.as_ref().ok_or_else(|| anyhow::anyhow!("--save-model requires a self-trained coding model"))?;
         startle::save_model(trained, path)?;
@@ -303,6 +373,7 @@ struct Calls {
     missing: Vec<Vec<StopSite>>,
     rounds: Vec<predict::Round>,
     model: Option<startle::TrainedModel>,
+    heterogeneity: Option<startle::heterogeneity::Heterogeneity>,
 }
 
 /// Call genes with the model chosen on the command line, in full mode or,
@@ -340,8 +411,12 @@ fn call_genes(args: &Args, code: &GeneticCode, seqs: &[&[u8]], given: Option<&[V
                 stopfree,
             };
             let max_rounds = args.max_rounds as usize;
+            let gopts = predict::GenomicsOptions {
+                check_contigs: !args.no_contig_adapt || args.contig_stats.is_some(),
+                adapt_contigs: !args.no_contig_adapt,
+            };
             let (prediction, missing) = match given {
-                None => (predict::predict(seqs, code, features, max_rounds), vec![]),
+                None => (predict::predict_with_options(seqs, code, features, max_rounds, gopts), vec![]),
                 Some(given) => predict::predict_at_stops(seqs, code, given, features, max_rounds),
             };
             Calls {
@@ -349,6 +424,7 @@ fn call_genes(args: &Args, code: &GeneticCode, seqs: &[&[u8]], given: Option<&[V
                 missing,
                 rounds: prediction.rounds,
                 model: prediction.model,
+                heterogeneity: prediction.heterogeneity,
             }
         }
         Model::Longest | Model::Atg => {
@@ -359,7 +435,7 @@ fn call_genes(args: &Args, code: &GeneticCode, seqs: &[&[u8]], given: Option<&[V
                     seqs.iter().zip(given).map(|(s, g)| baseline::predict_at_stops(s, code, rule, g)).unzip()
                 }
             };
-            Calls { genes, missing, rounds: vec![], model: None }
+            Calls { genes, missing, rounds: vec![], model: None, heterogeneity: None }
         }
     }
 }

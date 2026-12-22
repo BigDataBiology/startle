@@ -265,7 +265,7 @@ fn decide(e: &Evidence) -> (u8, bool) {
 
 /// `ln Γ(x)` for `x > 0`: shifted to `x ≥ 10` by `Γ(x + 1) = x Γ(x)`, then
 /// Stirling's series (error below 1e-12).
-fn ln_gamma(mut x: f64) -> f64 {
+pub(crate) fn ln_gamma(mut x: f64) -> f64 {
     let mut shift = 0.0;
     while x < 10.0 {
         shift -= x.ln();
