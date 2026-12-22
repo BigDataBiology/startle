@@ -978,7 +978,18 @@ properly under the mixture, then benchmark.
     406 MAGs get > 1.2× Prodigal's gene count and 228 lose > 10 points of
     CheckM2 completeness with startle's genes. A Phase 3/4 problem, not a
     recoding one: the coding chain's training (seed, background) on
-    extreme-GC genomes.
+    extreme-GC genomes. *Fixed (2026-12-22, `f4cee7d`):* replacing the greedy
+    `longest` seed with exact weighted-interval DP over ORFs ≥ 300 bp scored by
+    a universal codon-position frame score (`codon_frame_seed_score`, using
+    each ORF's own GC) resolved 40/40 of the worst shadow-locked high-GC SPIRE
+    MAGs (mean 3′ recall 40.5% → 96.9%, min 93.3%, prec 98.5%, gene-count ratio
+    1.54× → 0.98×) without regressing table-4 or normal table-11 MAGs. Together
+    with balanced upstream/downstream rival starts (`starts.rs`) and local
+    dinucleotide stop probability in `-gen-stopfree`, the 23-genome pooled
+    result moved to 3′ sens 97.52%, prec 96.88% (FN 1,650, FP 2,091, total
+    errors 3,741 vs Prodigal 4,190 and deeprok 3,727), verified starts 95.46%
+    (Prodigal 94.87%), silver starts 96.16% (Prodigal 93.73%), in 17.9 s
+    single-thread wall time across all 23 genomes (pyrodigal 32.8 s).
   - *Future:* `-g 11,25`, the same choice with 25 for 4. They give the
     same genes (same stops and starts), so the only difference is in
     proteins (TGA: W in 4, G in 25): add it together with protein output.
@@ -1146,9 +1157,9 @@ Output requirements this adds:
 
 ## Metagenomic mode
 
-*Phase 5; plan written 2026-12-20, not started. The benchmark that decides
-it is in startle-benchmarks (`PLAN.md`, "Metagenomic mode: fragment
-benchmark").*
+*Phase 5; plan written 2026-12-20; implemented and benchmarked 2026-12-23
+(`0243f29`..`86606a4`). The fragment benchmark and deterministic bank builder
+live in startle-benchmarks (`PLAN.md`, "Metagenomic mode: fragment benchmark").*
 
 Short contigs carry too little sequence to self-train on. Inputs that are one
 genome, MAGs included, stay in the normal mode: a MAG is a genome.
@@ -1174,51 +1185,80 @@ in Hyatt et al. 2012, *Bioinformatics*, not in the 2010 paper):
 - Many users self-train Prodigal on long contigs (often > 100 kb) and use
   `-p meta` only on the rest; CheckM2 uses `-p meta` on genomes under 100 kb.
 
-**Plan:**
+**Implemented design (2026-12-23):**
 
-1. **Long contigs are self-trained by default.** A contig at or above a
-   length threshold is trained on itself, as in single mode; only shorter
-   contigs use the model bank. The threshold comes from the benchmark
-   (~100 kb is the common manual choice). In between, adapting the chosen
-   bank model to the contig, with its counts as a Dirichlet prior, is worth
-   testing.
-2. **Model export and import.** Export the training counts (`HexamerCounts`,
-   `ContextCounts`, `StartCounts`, `LengthCounts`, `AdjacencyCounts`) and the
-   background chain, not only the parameters. Counts add up, so a cluster's
-   model can be retrained from its members' pooled counts and used as a
-   prior; log ratios do not average.
-3. **The bank comes from self-trained models of high-quality genomes,
-   sampled over clades** (one or a few per GTDB genus, archaea included),
-   not over MAGs, which would over-represent a few common lineages.
-4. **Cluster within each translation table**, so that a table-4 model never
-   wins on a table-11 contig (as CheckM2's density rule does on some MAGs).
-   Candidate distances: smoothed KL or Jensen–Shannon divergence between
-   coding chains (blind to the start, context and length models), or a
-   cross-application matrix (model *i* run on genome *j*, scored against
-   *j*'s self-trained calls), which measures what the benchmark scores. Pick
-   *k* representatives by k-medoids or greedy facility location, then
-   retrain each from its cluster's pooled counts. A k-means centroid of log
-   ratios is not a model.
-5. **Choose the model by likelihood, not by raw score.** Each coding model is
-   a ratio against its own genome's background, so best-path scores cannot be
-   compared across models: Prodigal's rule favours sharper models and models
-   that call more genes. Use `log P_bg,k(seq)` plus the parse score or,
-   better, the forward sum over parses, `P(seq | k)`, which also gives a
-   posterior over models per contig (to average when two are close).
-6. **A GC pre-filter**, as in Prodigal: decode a contig only with the bank
-   models trained on genomes whose GC is within a threshold of the contig's.
-   The expectation is that a model more than that far off is never chosen
-   anyway; the benchmark checks it, and finds the threshold, as a function of
-   fragment length (a short fragment's GC is noisier, so its window may need
-   to be wider). Keep it if it cuts the cost with almost no change in the
-   calls. A cheaper likelihood (the background chain alone) is the
-   alternative if GC is not selective enough.
-7. **Short-fragment rules**, as in Prodigal, measured apart from the choice of
-   model (the benchmark's oracle-model condition).
-8. ***k*** is chosen on held-out fragment accuracy against running time.
+1. **Additive sufficient-statistics export, pooling and compression**
+   (`model.rs`, `examples/build_bank.rs`): `startle-model v1` / `startle-bank v1`
+   export raw counts (`HexamerCounts`, `stop_counts`, `StartCounts`,
+   `ContextStats`, `LengthCounts`, `AdjacencyCounts`) rather than log ratios,
+   with transparent `.bank.gz` support via pure-Rust `flate2`. `TrainedModel::pool`
+   scales each cluster member to equal weight (1,000 genes) and aligns 2-class
+   upstream context mixtures by cross log-likelihood. `OverlapDist` (`overlap.rs`)
+   clamps `(n − 1).max(0)` and evaluates tail terms in log space so fractional
+   pooled/scaled counts stay finite.
+2. **Exact semi-Markov partial-gene boundaries** (`length.rs`, `predict.rs`):
+   single-edge partials (`open_5p` or `open_3p`) score `ln P(L ≥ codons)`
+   instead of `ln(P(L ≥ codons) / E[L])` (removing a ~5.6-nat over-penalty),
+   and contig-spanning partials (`open_5p && open_3p`) score
+   `ln E[(L − codons)_+]`. On the oracle-model fragment condition (Condition 2),
+   this lifted 500 bp partial sensitivity from 87.8% to 96.0% with no change on
+   complete genomes.
+3. **Joint semi-Markov log-likelihood model selection** (`predict_with_bank`):
+   for each contig, every candidate model scores
+   `ln_pi_ig + seq.len() * ln(1 − q) + bg_log_lik + dp_score`, where
+   `bg_log_lik` is the reverse-complement-invariant 6-frame average codon-chain
+   background log-likelihood matching `CodingModel`'s denominator. Per-contig
+   sparse 6-frame background counts (`BgContigCounts`) and per-ORF dinucleotide
+   counts (`OrfLocalCounts`) are precomputed once per contig rather than once
+   per bank model.
+4. **MAP adaptation replaces hard single-contig self-training**
+   (`adapt_contig`, `ContextStats::adapt_with`): single-contig pure
+   self-training still lagged even at 100–200 kb (e.g. 100 kb: 97.3% sens /
+   91.1% prec / 85.8% ver) because 4,096 hexamers + 2-class context are too
+   data-hungry for ~100–200 genes. Instead, on contigs with ≥ 10 initial genes,
+   `--meta` scales the winning bank model to a 100-gene conjugate prior and
+   runs 3 rounds of MAP-EM (iterating `ContextStats::adapt_with` to convergence
+   on the 2-class upstream mixture). At 100–200 kb this matches or beats the
+   oracle full-genome model on 3′ F1 while smoothly regularizing 10–50 kb
+   contigs.
+5. **Deterministic 50-model clade-held-out bank & GC pre-filter**
+   (`bench/bank.py` in startle-benchmarks): 1,120 HQ SPIRE genomes (all 23
+   benchmark GTDB families strictly excluded) clustered separately by
+   domain/code (`34` Bacteria t11 + `10` Archaea t11 + `3` Mollicutes t4 +
+   `3` Patescibacteria t25 = 50 models) via deterministic PAM BUILD on coding
+   hexamer JSD + GC-orthogonal upstream motif PWM distance + start JSD. Across
+   23 genomes, 99% of winners lie within `|model_gc − contig_gc| ≤ 0.094` even
+   at 500 bp (`≤ 0.074` at 10 kb), so `--meta` defaults to `--bank-gc-window
+   0.12` (always retaining the closest model per translation table). Binary
+   `.bank.gz` files are kept out of git (`*.bank`, `*.bank.gz` gitignored);
+   `--meta` loads the bank from `--load-bank PATH` or `STARTLE_BANK`.
 
-Stretch goal: an option to restrict the bank to a few habitats (gut, soil,
-marine…), kept only if the benchmark shows it helps.
+**23-genome out-of-family fragment benchmark (`86606a4`, `startle --meta` vs
+`pyrodigal -p meta`; all 23 benchmark GTDB families held out from startle's
+bank):**
+
+| Length | `startle --meta` (sens / prec / F1) | `pyrodigal -p meta` (sens / prec / F1) | `ver%` (st / pr) | `sil%` (st / pr) | Table Acc | Speedup |
+|---:|---|---|---|---:|---:|---:|
+| 500 bp | 96.04 / 95.20 / **95.62** | 96.73 / 91.71 / 94.15 | 93.21 / 94.51 | **94.84** / 92.92 | 98.62% | **2.0×** |
+| 2 kb | 96.59 / 96.29 / **96.44** | 97.23 / 94.33 / 95.76 | 91.69 / 93.38 | **94.87** / 92.73 | 99.71% | **3.4×** |
+| 10 kb | 97.37 / 96.65 / **97.01** | 97.77 / 95.18 / 96.46 | 91.23 / 93.45 | **94.87** / 92.86 | 99.99% | **2.8×** |
+| 50 kb | 97.70 / 96.68 / **97.19** | 97.88 / 95.75 / 96.80 | 93.04 / 93.29 | **95.23** / 93.00 | 100.00% | **3.8×** |
+| 200 kb | 97.94 / 96.77 / **97.35** | 97.89 / 95.91 / 96.89 | **94.54** / 93.41 | **95.65** / 93.16 | 100.00% | **4.4×** |
+
+Single-thread throughput on 4.64 Mb *E. coli* is 2.76 Mb/s at 2 kb and 2.26 Mb/s
+at 50 kb (vs `pyrodigal -p meta` 0.42 Mb/s at 50 kb).
+
+**Open items for metagenomic mode:**
+
+- Distribution of a versioned default bank (release artifact or build-time
+  embedding once the bank recipe is frozen; kept out of git during iteration).
+- Realistic assembly contig-length distributions, mixed-community/phage stress
+  tests, and Table-25 fragment evaluation.
+- Closing the remaining ~1.3–2.2 pt verified-start gap on 0.5–10 kb fragments
+  (mostly non-SD mid-GC `synech_6803` and >65% GC haloarchaeal `hsal_r1`, where
+  the SPIRE-only held-out pool is sparse).
+- Stretch goal: habitat-restricted banks (gut, soil, marine…) if benchmarks
+  show a gain.
 
 ## Complexity to handle, and when
 
@@ -1237,7 +1277,7 @@ marine…), kept only if the benchmark shows it helps.
 | Non-canonical start codons | 5 | |
 | Leaderless / non-SD initiation | 3, 5 | "no RBS" state in α |
 | rRNA/tRNA regions producing false ORFs | 5 | measure first; masking is optional |
-| Metagenomic mode (no per-genome training) | 5 | long contigs self-trained, a clustered model bank for short ones ("Metagenomic mode") |
+| Metagenomic mode (no per-genome training) | 5 | implemented (`--meta`, `--load-bank`, `STARTLE_BANK`): 50-model deterministic bank, joint semi-Markov log-likelihood selection, GC pre-filter (0.12), MAP-EM adaptation (100-gene prior on ≥ 10-gene contigs) |
 | Posteriors / confidence output | 6 | |
 | Protein FASTA with Prodigal-compatible headers | `--fast` | needed by CheckM2/GUNC/RGI/eggNOG-mapper |
 | Prodigal-compatible CLI (drop-in on `PATH`) | `--fast` | lets tools run unmodified; with subcommands, select it when invoked as `prodigal` (busybox-style) |

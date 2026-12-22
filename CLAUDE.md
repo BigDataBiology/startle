@@ -17,17 +17,19 @@ coding-start-context-mix`), and that with a learned gene-length prior
 that with learned interactions between consecutive genes (β; `--model
 coding-start-context-mix-length-beta`), and that with the coding chain
 also trained on the seed in every round (`--model
-coding-start-context-mix-length-beta-seed`), and that with overlaps of
-any length after the first round, scored by a learned overlap-length
-distribution (`--model coding-start-context-mix-length-beta-seed-overlap`,
-the best so far).
+coding-start-context-mix-length-beta-seed`), and that with overlaps of any length after the first round, scored by a learned
+overlap-length distribution (`--model
+coding-start-context-mix-length-beta-seed-overlap`), uncentred semi-Markov
+generative accounting (`-gen`), and a local-dinucleotide stop-free atypical
+coding class (`-gen-stopfree`, the best single-genome model so far). It also
+supports model serialization (`--save-model` / `--load-model`) and metagenomic
+mode (`--meta` with `--load-bank` / `STARTLE_BANK`).
 
-`docs/roadmap.md` has the phased plan (the current phase is Phase 3: the α-only
-model, one feature at a time), the results so far, what was tried and the ideas
-not tried yet; `docs/design-notes.md` the modelling background (start selection
-as a chain DP rather than the general QUBO sketched in `GOALS.md`, and what
-Prodigal's source does). Results come from startle-benchmarks, which includes
-this repository as its `startle/` submodule.
+`docs/roadmap.md` has the phased plan, the results so far, what was tried and
+the ideas not tried yet; `docs/design-notes.md` the modelling background (start
+selection as a chain DP rather than the general QUBO sketched in `GOALS.md`,
+and what Prodigal's source does). Results come from startle-benchmarks, which
+includes this repository as its `startle/` submodule.
 
 ## Commands
 
@@ -69,17 +71,28 @@ Model variants are selected by CLI flags in one binary, not separate programs.
 ## Architecture
 
 - `src/bin/startle.rs`: clap CLI (`-i`, `-o`, `-g` table, `--model`, `--stops`
-  oracle-stop file, `--max-rounds` of self-training, `-v` per-round training
-  diagnostics on stderr). Keep it thin; logic belongs in the library.
-  `-g 11,4` (not with `--stops`; it was `-g auto`) runs the chosen model
-  under table 11, lets `recoding::choose_11_or_4` choose from that call,
-  runs it under table 4 only if table 4 is chosen, and records the choice
-  and its evidence in a `# startle:` comment line after the GFF header
-  (`key=value` fields, parsed by startle-benchmarks). Flags (`flag()` in the
-  CLI: `# startle: flag <name>: <message>` lines plus a warning on stderr)
-  mark results to look at; so far only `mixed_code`.
+  oracle-stop file, `--max-rounds` of self-training, `--save-model`,
+  `--load-model`, `--meta`, `--load-bank`, `--bank-gc-window`, `--adapt-prior`,
+  `-v` diagnostics on stderr). Keep it thin; logic belongs in the library.
+  `--meta` enables `BankOptions::meta_default()` (`gc_window = 0.12`,
+  `adapt_prior_genes = 100.0`, `adapt_rounds = 3`) on the bank from
+  `--load-bank` or `STARTLE_BANK` (plain or gzipped `startle-bank v1`).
+  `-g 11,4` (not with `--stops`, `--load-model`, `--meta` or `--load-bank`; it
+  was `-g auto`) runs the chosen model under table 11, lets
+  `recoding::choose_11_or_4` choose from that call, runs it under table 4 only
+  if table 4 is chosen, and records the choice and its evidence in a
+  `# startle:` comment line after the GFF header (`key=value` fields, parsed by
+  startle-benchmarks). Flags (`flag()` in the CLI: `# startle: flag <name>:
+  <message>` lines plus a warning on stderr) mark results to look at; so far
+  only `mixed_code`.
 - `src/lib.rs`: FASTA reading (needletail; sequences upper-cased, ID = first
-  header word), stop-list reading and GFF writing.
+  header word), stop-list reading, model/bank file I/O (`save_model`,
+  `load_model`, `save_bank`, `load_bank` with transparent gzip detection via
+  `flate2` pure-Rust backend), and GFF writing.
+- `src/model.rs`: `TrainedModel` and `TrainedBank` serialization
+  (`startle-model v1` / `startle-bank v1`), equal-weight cluster pooling
+  (`TrainedModel::pool`), and prior scaling (`scaled_to_genes`).
+  `examples/build_bank.rs` pools clusters of saved models into a bank file.
 - Oracle-stop mode (`--stops`): a stop is a `StopSite` (`orfs.rs`): strand
   plus the 1-based contig coordinate of the stop codon's last base on its
   strand, i.e. the GFF `end` on `+` and the GFF `start` on `-`. The file is a
@@ -113,10 +126,15 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   codon-aligned hexamers of training genes; background: all hexamers of both
   strands). Not the plain hexamer ratio, which counts every codon twice and
   so outweighs the start-codon weights. `suffix_scores` gives the score of every start
-  of an ORF in one pass.
+  of an ORF in one pass; with `-stopfree`, `OrfSuffixScores` mixes the typical
+  chain with a local-dinucleotide stop-free atypical coding class (plus local
+  stop probability adjustment under `-gen`). `BgContigCounts` and
+  `OrfLocalCounts` cache per-contig 6-frame background hexamers and per-ORF
+  dinucleotide counts for fast multi-model bank evaluation.
 - `src/starts.rs`: start-codon priors, one weight per ATG/GTG/TTG: the log
   ratio of its frequency among gene starts to that among the other
-  (not chosen) candidate starts of the genes' ORFs.
+  (not chosen) candidate starts of the genes' ORFs, balanced equally between
+  upstream and downstream rivals.
 - `src/context.rs`: start context, a position-specific base model of the 30
   bp before and the 15 bp after the start codon: per offset, the log ratio of
   base frequencies at gene starts to those at the other candidate starts of
@@ -157,12 +175,19 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   then called table 4 or mixed on table-11 genomes (3 + 15 of 1,438).
 - `src/length.rs`: gene length prior, `ln P(L | gene)` for a log-normal
   fitted to the training genes' lengths in codons, centred (mean over them
-  subtracted). Not a stop-free reward: the coding score has that already,
-  as its background chain emits stops and the coding chain none. Partial
-  genes score their visible length's density, `P(length ≥ L) / E[length]`.
-- `src/predict.rs`: the Phase 3 model (`--model coding`, `coding-start`,
-  `coding-start-context`, `coding-start-context-mix`,
-  `coding-start-context-mix-length`).
+  subtracted), or uncentred under `-gen`. Not a stop-free reward: the coding
+  score has that already, as its background chain emits stops and the coding
+  chain none. Partial genes score their visible length's density,
+  `P(length ≥ L) / E[length]`, or under `-gen` the exact semi-Markov boundary
+  terms `ln P(L ≥ codons)` (`ln_prob_ge`) for single-edge partials and
+  `ln E[(L − codons)_+]` (`ln_expected_excess`) for contig-spanning partials.
+- `src/predict.rs`: self-training (`predict`, `predict_at_stops`), frozen
+  single-model prediction (`predict_with_model`, `predict_at_stops_with_model`),
+  and metagenomic bank prediction (`predict_with_bank`, with optional GC
+  pre-filter and per-contig MAP-EM adaptation `adapt_contig`). Self-training
+  seeds from a universal codon-position frame score (`codon_frame_seed_score`)
+  over ORFs ≥ 300 bp via exact weighted-interval DP (falling back to `longest`
+  if too few genes), preventing high-GC antisense shadow lock-in.
   Which features are on is a `Features` value; each feature is its own
   `--model` variant, so the ablation can show what it adds. Every (start, stop)
   candidate ≥ 90 bp with a positive score; full mode takes the best-scoring

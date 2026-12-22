@@ -3,18 +3,17 @@
 A gene predictor for microbial genomes that aims to improve on Prodigal,
 especially in the choice of translation start sites.
 
-**Status: early development.** So far there are trivial baselines
-(`--model longest` and `--model atg`) and a self-trained model built up one
-feature at a time: coding potential only (`--model coding`), with learned
-start-codon priors (`--model coding-start`), with a learned model of the bases
-around the start (`--model coding-start-context`), and with that model's
-upstream part split into two learned classes, such as genes with and without
-a Shine-Dalgarno site (`--model coding-start-context-mix`), and with a
-learned prior on gene length on top of that
-(`--model coding-start-context-mix-length`, the best so far).
-It finds genes nearly as well as Prodigal; its starts are better than
-Prodigal's on some benchmark genomes and still worse on others. See
-`docs/roadmap.md` for results and what comes next.
+**Status: active development.** Alongside the baselines (`--model longest`
+and `--model atg`), startle implements a self-trained microbial gene model
+built up one feature at a time up to
+`--model coding-start-context-mix-length-beta-seed-overlap-gen-stopfree`
+(codon Markov chain, balanced start-codon and 2-class upstream start-context
+models, log-normal gene length prior, arbitrary-length learned adjacency/overlap
+model, uncentred semi-Markov generative accounting, and a local-dinucleotide
+stop-free atypical coding class), automatic translation-table selection
+(`-g 11,4`), model export/import (`--save-model` / `--load-model`), and
+metagenomic mode (`--meta` with `--load-bank` / `STARTLE_BANK`). See
+`docs/roadmap.md` for benchmark results and next steps.
 
 ## Install
 
@@ -44,10 +43,16 @@ startle -i genome.fna[.gz] -o genes.gff -g 11
 | `-i`, `--input` | FASTA, optionally gzipped: one genome, possibly several contigs |
 | `-o`, `--output` | output GFF3 |
 | `-g`, `--table` | translation table: 11 (default), 4 or 25, or `11,4` to choose between 11 and 4 (see below) |
-| `--model` | `longest` (default; most upstream start of each ORF) or `atg` (most upstream ATG, else GTG/TTG): baselines that keep genes ≥ 90 bp and resolve overlaps greedily by length. `coding`: genes ≥ 90 bp scored by a self-trained coding log-likelihood ratio (a first-order Markov chain on codons); the non-overlapping set with the best total score. `coding-start`: as `coding`, plus per-genome learned ATG/GTG/TTG weights. `coding-start-context`: as `coding-start`, plus learned weights for the bases around the start codon (30 bp upstream, 15 downstream). `coding-start-context-mix`: as `coding-start-context`, but the upstream bases are scored by a mixture of two learned classes. `coding-start-context-mix-length`: as `coding-start-context-mix`, plus the log-probability of the gene's length under a learned log-normal distribution (short genes are less likely) |
+| `--model` | `longest` (default) or `atg` (baselines); or self-trained models adding one feature at a time: `coding`, `coding-start`, `coding-start-context`, `coding-start-context-mix`, `coding-start-context-mix-length`, `coding-start-context-mix-length-beta`, `...-seed`, `...-overlap`, `...-gen`, `...-gen-stopfree` (see `docs/roadmap.md`) |
 | `--stops` | oracle-stop mode: one gene per stop in this file, with only its start chosen by `--model` (no length limit, no overlap resolution). Tab-separated: sequence ID, strand (`+`/`-`), 1-based coordinate of the stop codon's last base on its strand (the GFF end on `+`, the GFF start on `-`); `#` lines are comments. Stops that give no gene are reported on stderr |
 | `--max-rounds` | `coding` models: most rounds of self-training (default 20, at least 1); it stops earlier once a round predicts the same genes as the one before |
-| `-v`, `--verbose` | `coding` models: print what each self-training round did to stderr (start-codon weights, genes predicted and how many are new, start codons used, and how far starts are downstream of their ORF's most upstream start) |
+| `--save-model` | save the trained model's additive sufficient statistics (`startle-model v1`) to a file (`coding` models only) |
+| `--load-model` | predict directly using a saved `startle-model v1` file (skips self-training; uses the saved table and features) |
+| `--meta` | metagenomic mode: enable default bank settings (GC pre-filter window `0.12`, MAP adaptation prior `100` genes for 3 rounds on contigs with ≥ 10 genes) on the bank from `--load-bank` or `STARTLE_BANK` |
+| `--load-bank` | metagenomic model bank file (plain or gzipped `startle-bank v1`): score each contig independently and select the model maximizing joint semi-Markov log-likelihood |
+| `--bank-gc-window` | with `--meta` / `--load-bank`: evaluate only bank models within this GC distance of each contig (always retaining the closest model per translation table) |
+| `--adapt-prior` | with `--meta` / `--load-bank`: MAP-EM adaptation prior strength in effective genes on contigs with ≥ 10 initial genes (`0` disables adaptation) |
+| `-v`, `--verbose` | print per-round self-training diagnostics (single mode) or per-contig winning bank model and log-likelihood (`--meta` / `--load-bank`) to stderr |
 
 Output: GFF3 with `CDS` features in 1-based inclusive coordinates that
 **include the stop codon**, with Prodigal-style `partial=XY` (the gene runs off
