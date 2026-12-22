@@ -291,6 +291,9 @@ struct Prepared<'a> {
     start_offsets: Vec<usize>,
     /// The start context windows of those starts, laid out the same way.
     start_windows: Vec<Window>,
+    /// Precomputed per-ORF `(sf_rate, sf_stop_adj)` (populated once before EM
+    /// when `Features::stopfree` is enabled).
+    sf_rates: Vec<(f64, f64)>,
 }
 
 /// The scores of the candidate starts of a contig's ORFs (laid out by
@@ -361,6 +364,7 @@ fn prepare<'a>(contigs: &[&'a [u8]], code: &GeneticCode, min_len: usize) -> Vec<
                 orf_at_end: HashMap::new(),
                 start_offsets: Vec::new(),
                 start_windows: Vec::new(),
+                sf_rates: Vec::new(),
             };
             p.index();
             p
@@ -379,8 +383,11 @@ fn body_end(o: &Orf) -> usize {
 /// bp long, given the context weights of those starts (in order). The scores
 /// of the candidates with a start codon are also appended to `start_scores`.
 #[allow(clippy::too_many_arguments)]
-fn orf_candidates(o: &Orf, seq: &Encoded, model: &Model, n: usize, min_len: usize, context: &[f64], start_scores: &mut StartScores) -> Vec<Scored> {
-    let scores = model.coding.orf_suffix_scores_encoded(seq, o.begin, body_end(o));
+fn orf_candidates(o: &Orf, seq: &Encoded, model: &Model, n: usize, min_len: usize, sf_rate: Option<(f64, f64)>, context: &[f64], start_scores: &mut StartScores) -> Vec<Scored> {
+    let scores = match sf_rate {
+        Some((r, adj)) => model.coding.orf_suffix_scores_with_rate(seq, o.begin, body_end(o), r, if model.generative_active { adj } else { 0.0 }, Vec::new()),
+        None => model.coding.orf_suffix_scores_encoded(seq, o.begin, body_end(o)),
+    };
     let mut out = Vec::new();
     orf_candidates_scored(o, seq, model, n, min_len, &scores, context, start_scores, &mut out);
     out
@@ -554,7 +561,7 @@ fn estimate_typical_share(coding: &CodingModel, code: &GeneticCode, prepared: &[
                 continue;
             }
             let seq = p.strand_seq(g.strand);
-            let typ = coding.suffix_scores_encoded(seq, a, b - 3)[0];
+            let typ = coding.score_span_encoded(seq, a, b - 3);
             let sf = codons as f64 * coding.local_stopfree_rate_encoded(seq, a, b - 3, code);
             pairs.push((typ, sf));
         }
@@ -736,7 +743,17 @@ fn predict_contig(p: &Prepared, model: &Model, start_scores: &mut StartScores) -
             let mut buf = Vec::new();
             let mut spare = Vec::new();
             for (k, o) in p.orfs.iter().enumerate() {
-                let suffix = model.coding.orf_suffix_scores_in(p.strand_seq(o.strand), o.begin, body_end(o), std::mem::take(&mut spare));
+                let suffix = match p.sf_rates.get(k) {
+                    Some(&(r, adj)) => model.coding.orf_suffix_scores_with_rate(
+                        p.strand_seq(o.strand),
+                        o.begin,
+                        body_end(o),
+                        r,
+                        if model.generative_active { adj } else { 0.0 },
+                        std::mem::take(&mut spare),
+                    ),
+                    None => model.coding.orf_suffix_scores_in(p.strand_seq(o.strand), o.begin, body_end(o), std::mem::take(&mut spare)),
+                };
                 let before = cands.len();
                 let ctx = &context[p.start_offsets[k]..p.start_offsets[k + 1]];
                 buf.clear();
@@ -776,7 +793,17 @@ fn candidates(p: &Prepared, model: &Model, context: &[f64], start_scores: &mut S
     let mut spare = Vec::new();
     for (k, o) in p.orfs.iter().enumerate() {
         let ctx = &context[p.start_offsets[k]..p.start_offsets[k + 1]];
-        let suffix = model.coding.orf_suffix_scores_in(p.strand_seq(o.strand), o.begin, body_end(o), std::mem::take(&mut spare));
+        let suffix = match p.sf_rates.get(k) {
+            Some(&(r, adj)) => model.coding.orf_suffix_scores_with_rate(
+                p.strand_seq(o.strand),
+                o.begin,
+                body_end(o),
+                r,
+                if model.generative_active { adj } else { 0.0 },
+                std::mem::take(&mut spare),
+            ),
+            None => model.coding.orf_suffix_scores_in(p.strand_seq(o.strand), o.begin, body_end(o), std::mem::take(&mut spare)),
+        };
         let before = out.len();
         orf_candidates_scored(o, p.strand_seq(o.strand), model, n, MIN_GENE_LEN, &suffix, ctx, start_scores, &mut out);
         // Only those scoring above zero, in order.
@@ -800,12 +827,33 @@ fn candidates(p: &Prepared, model: &Model, context: &[f64], start_scores: &mut S
 /// round's coding chain is trained on the seed too. `predict` must append
 /// the scores of every ORF's starts to the [`StartScores`] it is given (laid
 /// out by [`Prepared::start_offsets`]).
-fn self_train<F>(prepared: &[Prepared], code: &GeneticCode, seed: Vec<Vec<Scored>>, features: Features, max_rounds: usize, predict: F) -> Prediction
+fn self_train<F>(prepared: &mut [Prepared], code: &GeneticCode, seed: Vec<Vec<Scored>>, features: Features, max_rounds: usize, predict: F) -> Prediction
 where
     F: Fn(&Prepared, &Model, &mut StartScores) -> Vec<Scored>,
 {
     assert!(max_rounds >= 1, "at least one training round is needed");
     let mut bg = background(prepared);
+    if features.stopfree {
+        let bg_model = bg.model();
+        let bg_stops = bg.bg_stop_probs(code);
+        for p in prepared.iter_mut() {
+            p.sf_rates = p
+                .orfs
+                .iter()
+                .map(|o| {
+                    let seq = p.strand_seq(o.strand);
+                    let be = body_end(o);
+                    let sc = (!o.open_3p).then(|| seq.codon(o.end - 3)).flatten();
+                    let (rate, p_loc) = bg_model.local_stopfree_and_stop_prob(seq, o.begin, be, code, sc);
+                    let adj = match sc {
+                        Some(c) if p_loc > 0.0 && bg_stops[c] > 0.0 => (bg_stops[c] / p_loc).ln(),
+                        _ => 0.0,
+                    };
+                    (rate, adj)
+                })
+                .collect();
+        }
+    }
     // The seed's coding counts, the same every round (a gene in both counts
     // twice), are counted once, with the background.
     if features.seed_coding {
@@ -849,23 +897,86 @@ where
     Prediction { genes, rounds }
 }
 
+/// Universal codon-position frame score for seeding self-training.
+///
+/// In GC-rich genomes (≥ 68% GC), real genes have very high GC3 so their
+/// in-phase antisense (−1) shadow ORFs have very high GC1 (almost no `T`,
+/// where all stop codons begin) and are often longer than the real genes:
+/// seeding by raw ORF length then locks EM onto the shadow strand. This
+/// score uses two universal properties of prokaryotic coding sequences across
+/// all GC contents:
+/// - `sym = max(0, (GC1 + GC3) / 2 − GC2)`: symmetric between the real frame
+///   and antisense −1, while penalizing the four other frames where GC2 is
+///   elevated;
+/// - `antisym = (R1 − Y1 + R3 − Y3) / 2 + (2·GC − 1)·(GC3 − GC1)`: flips sign
+///   under antisense −1 (which swaps positions 1 and 3 and complements bases),
+///   using the ORF's own GC so AT-rich islands/plasmids are not penalized by
+///   the host's GC.
+fn codon_frame_seed_score(seq: &Encoded, begin: usize, body_end: usize) -> f64 {
+    let mut cnt = [[0u32; 4]; 3];
+    let mut i = begin;
+    while i + 3 <= body_end {
+        let (b0, b1, b2) = (seq.bases[i], seq.bases[i + 1], seq.bases[i + 2]);
+        if (b0 | b1 | b2) & crate::code::NO_BASE == 0 {
+            cnt[0][b0 as usize] += 1;
+            cnt[1][b1 as usize] += 1;
+            cnt[2][b2 as usize] += 1;
+        }
+        i += 3;
+    }
+    let n = (cnt[0][0] + cnt[0][1] + cnt[0][2] + cnt[0][3]) as f64;
+    if n == 0.0 {
+        return 0.0;
+    }
+    let gc1 = (cnt[0][1] + cnt[0][2]) as f64 / n;
+    let gc2 = (cnt[1][1] + cnt[1][2]) as f64 / n;
+    let gc3 = (cnt[2][1] + cnt[2][2]) as f64 / n;
+    let gc = (gc1 + gc2 + gc3) / 3.0;
+    let r1_y1 = ((cnt[0][0] + cnt[0][2]) as f64 - (cnt[0][1] + cnt[0][3]) as f64) / n;
+    let r3_y3 = ((cnt[2][0] + cnt[2][2]) as f64 - (cnt[2][1] + cnt[2][3]) as f64) / n;
+    let antisym = 0.5 * (r1_y1 + r3_y3) + (2.0 * gc - 1.0) * (gc3 - gc1);
+    let sym = (0.5 * (gc1 + gc3) - gc2).max(0.0);
+    n * (sym + antisym)
+}
+
 /// Predict the genes of a genome (one or more contigs, trained together),
 /// with at most `max_rounds` (≥ 1) rounds of self-training.
 pub fn predict(contigs: &[&[u8]], code: &GeneticCode, features: Features, max_rounds: usize) -> Prediction {
-    let prepared = prepare(contigs, code, MIN_GENE_LEN);
-    // The `longest` baseline, from the ORFs just enumerated (the same as its
-    // own, as `prepare` used its minimum length).
-    let seed = prepared
+    let mut prepared = prepare(contigs, code, MIN_GENE_LEN);
+    // Seed from ORFs >= MIN_SEED_LEN resolved by universal codon-position
+    // frame score (falling back to the `longest` baseline if too few ORFs
+    // score positive, e.g. on tiny or artificial sequences).
+    let frame_seed: Vec<Vec<Scored>> = prepared
         .iter()
         .map(|p| {
-            baseline::predict_from_orfs(&p.orfs, p.seq.len(), StartRule::Longest)
+            let cands: Vec<Scored> = baseline::candidates_from_orfs(&p.orfs, p.seq.len(), StartRule::Longest)
                 .into_iter()
                 .filter(|g| g.len() >= MIN_SEED_LEN)
-                .map(|gene| Scored { gene, score: 0.0 })
-                .collect()
+                .filter_map(|gene| {
+                    let (a, b) = strand_span(&gene, p.seq.len());
+                    let be = if gene.partial_3p { b } else { b - 3 };
+                    let sc = codon_frame_seed_score(p.strand_seq(gene.strand), a, be);
+                    (sc > 0.0).then_some(Scored { gene, score: sc })
+                })
+                .collect();
+            decode(cands)
         })
         .collect();
-    self_train(&prepared, code, seed, features, max_rounds, predict_contig)
+    let seed = if frame_seed.iter().map(Vec::len).sum::<usize>() >= crate::length::MIN_GENES {
+        frame_seed
+    } else {
+        prepared
+            .iter()
+            .map(|p| {
+                baseline::predict_from_orfs(&p.orfs, p.seq.len(), StartRule::Longest)
+                    .into_iter()
+                    .filter(|g| g.len() >= MIN_SEED_LEN)
+                    .map(|gene| Scored { gene, score: 0.0 })
+                    .collect()
+            })
+            .collect()
+    };
+    self_train(&mut prepared, code, seed, features, max_rounds, predict_contig)
 }
 
 /// Oracle-stop mode: one gene per given stop (`stops[i]` for `contigs[i]`),
@@ -909,7 +1020,7 @@ pub fn predict_at_stops(
         .collect();
     // The seed is the given stops' genes: no call to narrow.
     let features = Features { seed_coding: false, ..features };
-    let genes = self_train(&prepared, code, seed, features, max_rounds, |p, model, start_scores| {
+    let genes = self_train(&mut prepared, code, seed, features, max_rounds, |p, model, start_scores| {
         let n = p.seq.len();
         let context = p.context_weights(model);
         let mut genes: Vec<Scored> = p
@@ -919,7 +1030,7 @@ pub fn predict_at_stops(
             .filter_map(|(k, o)| {
                 // The first of the best: ties go to the most upstream start.
                 let ctx = &context[p.start_offsets[k]..p.start_offsets[k + 1]];
-                orf_candidates(o, p.strand_seq(o.strand), model, n, 0, ctx, start_scores)
+                orf_candidates(o, p.strand_seq(o.strand), model, n, 0, p.sf_rates.get(k).copied(), ctx, start_scores)
                     .into_iter()
                     .reduce(|best, c| if c.score > best.score { c } else { best })
             })
@@ -1172,6 +1283,24 @@ mod tests {
         let scores = |m: &Model| m.coding.suffix_scores(&seq, 0, seq.len() / 3 * 3);
         assert_eq!(scores(&with), scores(&both));
         assert_ne!(scores(&with), scores(&alone));
+    }
+
+    #[test]
+    fn codon_frame_seed_prefers_real_over_high_gc_antisense_shadow() {
+        // High-GC coding stretch with typical prokaryotic GC3 > GC1 > GC2 and
+        // purine-rich position 1 (GCC/GTC/GGC/GAC/GAG/ATC/ACC/CTG/CCG):
+        // its in-phase antisense (-1) shadow swaps pos 1 <-> pos 3 and has
+        // GC1 > GC3, so the seed score must strongly prefer the real strand.
+        let gene = b"GCCGTCGGCGACGAGATCACCCTGCCGGAG".repeat(20);
+        let rc = reverse_complement(&gene);
+        let s_real = codon_frame_seed_score(&Encoded::new(&gene), 0, gene.len());
+        let s_shadow = codon_frame_seed_score(&Encoded::new(&rc), 0, rc.len());
+        assert!(s_real > 0.0 && s_real > s_shadow * 2.0, "real={s_real} shadow={s_shadow}");
+        // Sense +1 and +2 frames also score far below the real frame.
+        let enc = Encoded::new(&gene);
+        let s_p1 = codon_frame_seed_score(&enc, 1, gene.len() - 2);
+        let s_p2 = codon_frame_seed_score(&enc, 2, gene.len() - 1);
+        assert!(s_real > s_p1 && s_real > s_p2, "real={s_real} +1={s_p1} +2={s_p2}");
     }
 
     #[test]

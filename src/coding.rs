@@ -187,7 +187,11 @@ pub fn log_sum_exp2(a: f64, b: f64) -> f64 {
         return b;
     }
     let m = a.max(b);
-    m + ((a - m).exp() + (b - m).exp()).ln()
+    let d = (a - b).abs();
+    if d >= 37.0 {
+        return m;
+    }
+    m + (1.0 + (-d).exp()).ln()
 }
 
 /// Per-ORF suffix scores for the typical coding chain and, when a stop-free
@@ -199,6 +203,9 @@ pub struct OrfSuffixScores {
     pub typical: Vec<f64>,
     /// Per-codon local-dinucleotide stop-free LLR (`0.0` when disabled).
     pub sf_rate: f64,
+    /// Stop-codon background adjustment `ln(P_bg_global(stop) / P_local_dinuc(stop))`
+    /// for the stop-free branch (`0.0` outside generative mode or for 3'-open ORFs).
+    pub sf_stop_adj: f64,
     /// `ln(pi)` for the typical class (`0.0` when disabled).
     pub ln_pi: f64,
     /// `ln(1 - pi)` for the stop-free class (`-∞` when disabled).
@@ -208,7 +215,7 @@ pub struct OrfSuffixScores {
 impl OrfSuffixScores {
     /// Wrap plain typical-chain suffix scores without a stop-free class.
     pub fn plain(typical: Vec<f64>) -> Self {
-        OrfSuffixScores { typical, sf_rate: 0.0, ln_pi: 0.0, ln_1m_pi: f64::NEG_INFINITY }
+        OrfSuffixScores { typical, sf_rate: 0.0, sf_stop_adj: 0.0, ln_pi: 0.0, ln_1m_pi: f64::NEG_INFINITY }
     }
 
     #[inline]
@@ -223,7 +230,7 @@ impl OrfSuffixScores {
             return self.typical[k];
         }
         let n = self.typical.len() - 1;
-        let sf = (n - k) as f64 * self.sf_rate;
+        let sf = (n - k) as f64 * self.sf_rate + self.sf_stop_adj;
         log_sum_exp2(self.ln_pi + self.typical[k], self.ln_1m_pi + sf)
     }
 
@@ -244,7 +251,7 @@ impl OrfSuffixScores {
             return typ_sh;
         }
         let typ_all = self.typical[first];
-        let sf_all = (n - first) as f64 * self.sf_rate;
+        let sf_all = (n - first) as f64 * self.sf_rate + self.sf_stop_adj;
         let sf_sh = m as f64 * self.sf_rate;
         let mix_all = log_sum_exp2(self.ln_pi + typ_all, self.ln_1m_pi + sf_all);
         let mix_un = log_sum_exp2(self.ln_pi + (typ_all - typ_sh), self.ln_1m_pi + (sf_all - sf_sh));
@@ -328,7 +335,20 @@ impl CodingModel {
         self.local_stopfree_rate_with_stops(seq, begin, body_end, &stops)
     }
 
+    /// As [`Self::local_stopfree_rate_encoded`], also returning the local
+    /// dinucleotide probability of `stop_codon` (if `Some`), so the stop-free
+    /// branch in generative mode scores its stop against the same local
+    /// background rather than the genome-wide one.
+    pub fn local_stopfree_and_stop_prob(&self, seq: &Encoded, begin: usize, body_end: usize, code: &GeneticCode, stop_codon: Option<usize>) -> (f64, f64) {
+        let stops = std::array::from_fn(|c| code.is_stop(c));
+        self.local_stopfree_stats(seq, begin, body_end, &stops, stop_codon)
+    }
+
     fn local_stopfree_rate_with_stops(&self, seq: &Encoded, begin: usize, body_end: usize, stops: &[bool; 64]) -> f64 {
+        self.local_stopfree_stats(seq, begin, body_end, stops, None).0
+    }
+
+    fn local_stopfree_stats(&self, seq: &Encoded, begin: usize, body_end: usize, stops: &[bool; 64], stop_codon: Option<usize>) -> (f64, f64) {
         let mut cnt = [0.0f64; 4];
         let mut di = [[0.0f64; 4]; 4];
         let mut prev: Option<usize> = None;
@@ -357,7 +377,11 @@ impl CodingModel {
                 p_stop += p[b0] * trans[b0][b1] * trans[b1][b2];
             }
         }
-        -((1.0 - p_stop).max(1e-12)).ln()
+        let p_this_stop = stop_codon.map_or(0.0, |c| {
+            let (b0, b1, b2) = (c >> 4, (c >> 2) & 3, c & 3);
+            p[b0] * trans[b0][b1] * trans[b1][b2]
+        });
+        (-((1.0 - p_stop).max(1e-12)).ln(), p_this_stop)
     }
 
     /// Per-ORF suffix scores: typical chain plus (when enabled) local
@@ -379,7 +403,39 @@ impl CodingModel {
             return OrfSuffixScores::plain(typical);
         }
         let sf_rate = self.local_stopfree_rate_with_stops(seq, begin, body_end, &self.stops);
-        OrfSuffixScores { typical, sf_rate, ln_pi: self.ln_pi, ln_1m_pi: self.ln_1m_pi }
+        OrfSuffixScores { typical, sf_rate, sf_stop_adj: 0.0, ln_pi: self.ln_pi, ln_1m_pi: self.ln_1m_pi }
+    }
+
+    /// As [`Self::orf_suffix_scores_in`], using a precomputed local stop-free
+    /// rate `sf_rate` and optional stop-codon background adjustment
+    /// `sf_stop_adj` (both invariant across EM rounds).
+    pub fn orf_suffix_scores_with_rate(&self, seq: &Encoded, begin: usize, body_end: usize, sf_rate: f64, sf_stop_adj: f64, mut typical: Vec<f64>) -> OrfSuffixScores {
+        self.suffix_scores_into(seq, begin, body_end, &mut typical);
+        if !self.ln_1m_pi.is_finite() {
+            return OrfSuffixScores::plain(typical);
+        }
+        OrfSuffixScores { typical, sf_rate, sf_stop_adj, ln_pi: self.ln_pi, ln_1m_pi: self.ln_1m_pi }
+    }
+
+    /// Typical-chain coding score of `seq[begin..body_end]` (equal to
+    /// `suffix_scores_encoded(seq, begin, body_end)[0]`), without allocating.
+    pub fn score_span_encoded(&self, seq: &Encoded, begin: usize, body_end: usize) -> f64 {
+        debug_assert_eq!((body_end - begin) % 3, 0);
+        let n = (body_end - begin) / 3;
+        if n == 0 {
+            return 0.0;
+        }
+        let codons = &seq.codons[begin..body_end - 2];
+        let (codon_llr, transition_llr) = (&*self.codon_llr, &*self.transition_llr);
+        let mut transitions = 0.0;
+        for k in (0..n - 1).rev() {
+            let (a, b) = (codons[3 * k], codons[3 * k + 3]);
+            if (a | b) & crate::code::NO_CODON == 0 {
+                transitions += transition_llr[((a as usize & 63) << 6) | (b as usize & 63)];
+            }
+        }
+        let first = codons[0];
+        transitions + if first == crate::code::NO_CODON { 0.0 } else { codon_llr[first as usize & 63] }
     }
 
     /// Coding scores of the genes ending at `body_end` and starting at each
@@ -537,6 +593,7 @@ mod tests {
         let oss = OrfSuffixScores {
             typical: vec![-20.0, -15.0, -10.0, -5.0, 0.0],
             sf_rate: 0.1,
+            sf_stop_adj: 0.0,
             ln_pi: 0.95f64.ln(),
             ln_1m_pi: 0.05f64.ln(),
         };
@@ -553,5 +610,31 @@ mod tests {
         let plain = OrfSuffixScores::plain(vec![10.0, 7.0, 3.0, 1.0, 0.0]);
         assert!((plain.shared_drop(1, 2, true) - 3.0).abs() < 1e-12);
         assert!((plain.shared_drop(1, 2, false) - 6.0).abs() < 1e-12);
+
+        // score_span_encoded matches suffix_scores_encoded[0], and log_sum_exp2
+        // short-circuit at d >= 37 is exact in f64.
+        let enc = Encoded::new(b"ATGAAAGGGCCCTTT");
+        assert_eq!(m.score_span_encoded(&enc, 0, 15).to_bits(), m.suffix_scores_encoded(&enc, 0, 15)[0].to_bits());
+        assert_eq!(m.score_span_encoded(&enc, 0, 0), 0.0);
+        for (a, b) in [(0.0, 0.0), (10.0, -30.0), (-30.0, 10.0), (10.0, 10.0 - 37.0), (10.0, 10.0 - 36.9), (5.0, f64::NEG_INFINITY), (f64::NEG_INFINITY, 5.0)] {
+            let direct = if b == f64::NEG_INFINITY {
+                a
+            } else if a == f64::NEG_INFINITY {
+                b
+            } else {
+                let mx = a.max(b);
+                mx + ((a - mx).exp() + (b - mx).exp()).ln()
+            };
+            assert_eq!(log_sum_exp2(a, b).to_bits(), direct.to_bits(), "{a} {b}");
+        }
+        // local_stopfree_and_stop_prob: TAA is much rarer in GC-rich than AT-rich sequence.
+        let taa = codon_index(b"TAA", 0).unwrap();
+        let (r_at2, p_taa_at) = m.local_stopfree_and_stop_prob(&Encoded::new(&at_rich), 0, at_rich.len(), &t11, Some(taa));
+        let (r_gc2, p_taa_gc) = m.local_stopfree_and_stop_prob(&Encoded::new(&gc_rich), 0, gc_rich.len(), &t11, Some(taa));
+        assert!((r_at2 - r_at_11).abs() < 1e-12 && (r_gc2 - r_gc_11).abs() < 1e-12);
+        assert!(p_taa_at > p_taa_gc * 10.0, "{p_taa_at} vs {p_taa_gc}");
+        // sf_stop_adj shifts the stop-free branch only.
+        let oss_adj = OrfSuffixScores { sf_stop_adj: -2.0, ..oss.clone() };
+        assert!((oss_adj.score_at(0) - (0.05f64.ln() + 0.4 - 2.0)).abs() < 1e-5);
     }
 }

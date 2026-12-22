@@ -4,13 +4,19 @@
 //! The weight of a start codon type comes from a log ratio: how often genes
 //! use it, against how often it is among the other candidate starts of those
 //! genes' ORFs (the ones not chosen),
-//! `ln P(type | chosen start) - ln P(type | candidate start not chosen)`. So
+//! `ln P(type | chosen start) - ln Q(type | candidate start not chosen)`. So
 //! a codon type that genes pick more often than chance (ATG, in most genomes)
 //! gets a positive log ratio and one they avoid a negative one; with no
 //! preference all are zero. This is the naive-Bayes likelihood ratio of a
 //! start against a non-start. Counting the chosen starts among the candidates
 //! too, as at first, mixes the two distributions and so shrinks every ratio
 //! towards zero (by about 8% in *M. tuberculosis*).
+//!
+//! **Balanced alternatives:** as in the [start context](crate::context), `Q`
+//! is the mean of two distributions, one from the rival starts *upstream* of
+//! the chosen start and one from those *downstream* of it (inside the gene,
+//! where codon frequencies reflect interior amino acids rather than upstream
+//! non-coding sequence): `Q = ½ P(type | upstream) + ½ P(type | downstream)`.
 //!
 //! The weights are **centred**, like the [start context](crate::context): the
 //! mean log ratio of the training genes' starts is subtracted, so a typical
@@ -38,7 +44,10 @@ pub(crate) fn index(c: StartCodon) -> usize {
 #[derive(Clone, Debug, Default)]
 pub struct StartCounts {
     chosen: [u64; 3],
-    available: [u64; 3],
+    /// Other candidate starts upstream of the chosen start.
+    upstream: [u64; 3],
+    /// Other candidate starts downstream of the chosen start.
+    downstream: [u64; 3],
 }
 
 impl StartCounts {
@@ -49,8 +58,8 @@ impl StartCounts {
     /// Count one training gene: the start codon at `chosen` (strand
     /// coordinates; one of the ORF's starts), and the other starts of its ORF
     /// that give a gene at least `min_len` bp long (the candidates it was
-    /// chosen over). A gene without a start codon (`None`, 5' partial) is not
-    /// counted.
+    /// chosen over), split into upstream and downstream rivals. A gene
+    /// without a start codon (`None`, 5' partial) is not counted.
     ///
     /// # Panics
     ///
@@ -60,7 +69,8 @@ impl StartCounts {
         let codon = orf.starts.iter().find(|s| s.pos == chosen).expect("chosen start is not a start of the ORF").codon;
         self.chosen[index(codon)] += 1;
         for s in orf.starts.iter().filter(|s| s.pos != chosen && orf.end - s.pos >= min_len) {
-            self.available[index(s.codon)] += 1;
+            let side = if s.pos < chosen { &mut self.upstream } else { &mut self.downstream };
+            side[index(s.codon)] += 1;
         }
     }
 
@@ -80,10 +90,12 @@ impl StartCounts {
     /// subset of the genes, centred on all of them).
     pub fn prior_centred_on(&self, centre: &StartCounts) -> StartPrior {
         let tc = self.n_chosen() as f64 + 3.0;
-        let ta = self.available.iter().sum::<u64>() as f64 + 3.0;
+        let tu = self.upstream.iter().sum::<u64>() as f64 + 3.0;
+        let td = self.downstream.iter().sum::<u64>() as f64 + 3.0;
         let mut w = [0.0; 3];
         for (i, w) in w.iter_mut().enumerate() {
-            *w = ((self.chosen[i] as f64 + 1.0) / tc).ln() - ((self.available[i] as f64 + 1.0) / ta).ln();
+            let q = 0.5 * (self.upstream[i] as f64 + 1.0) / tu + 0.5 * (self.downstream[i] as f64 + 1.0) / td;
+            *w = ((self.chosen[i] as f64 + 1.0) / tc).ln() - q.ln();
         }
         let n = centre.n_chosen();
         let offset = if n == 0 { 0.0 } else { (0..3).map(|i| centre.chosen[i] as f64 * w[i]).sum::<f64>() / n as f64 };
@@ -171,11 +183,20 @@ mod tests {
         c.add(&o, None, 90);
         assert_eq!(c.n_chosen(), 3);
         let p = c.prior();
-        // chosen: ATG 2, GTG 1, TTG 0 (+1 each, total 6); the candidates not
-        // chosen: TTG and GTG twice, TTG and ATG once, so ATG 1, GTG 2, TTG 3
-        // (+1 each, total 9).
-        let ratios = [(3.0f64 / 6.0).ln() - (2.0f64 / 9.0).ln(), (2.0f64 / 6.0).ln() - (3.0f64 / 9.0).ln(), (1.0f64 / 6.0).ln() - (4.0f64 / 9.0).ln()];
-        assert_eq!(p.weights(), ratios);
+        // chosen: ATG 2, GTG 1, TTG 0 (+1 each, total 6).
+        // upstream rivals: for chosen 60 (twice): TTG, GTG; for chosen 30 (once): TTG
+        //   -> ATG 0, GTG 2, TTG 3 (+1 each, total 8).
+        // downstream rivals: for chosen 60: none; for chosen 30: ATG
+        //   -> ATG 1, GTG 0, TTG 0 (+1 each, total 4).
+        let q = |u: f64, d: f64| 0.5 * (u + 1.0) / 8.0 + 0.5 * (d + 1.0) / 4.0;
+        let ratios = [
+            (3.0f64 / 6.0).ln() - q(0.0, 1.0).ln(),
+            (2.0f64 / 6.0).ln() - q(2.0, 0.0).ln(),
+            (1.0f64 / 6.0).ln() - q(3.0, 0.0).ln(),
+        ];
+        for (got, exp) in p.weights().into_iter().zip(ratios) {
+            assert!((got - exp).abs() < 1e-12, "{got} vs {exp}");
+        }
         // Centred on the chosen starts' mean log ratio (two ATG, one GTG).
         let offset = (2.0 * ratios[0] + ratios[1]) / 3.0;
         for (c, r) in [Atg, Gtg, Ttg].into_iter().zip(ratios) {
@@ -207,6 +228,26 @@ mod tests {
             assert!((p.weight(Some(c)) - (r - offset)).abs() < 1e-12);
         }
         assert_eq!(some.prior_centred_on(&some), some.prior());
+    }
+
+    #[test]
+    fn upstream_and_downstream_rivals_weigh_the_same() {
+        // One upstream rival (GTG) and nine downstream rivals (TTG) for an
+        // ATG start: balanced, each side contributes half to Q.
+        let mut starts = vec![Start { pos: 0, codon: Gtg }, Start { pos: 30, codon: Atg }];
+        for i in 0..9 {
+            starts.push(Start { pos: 60 + 3 * i, codon: Ttg });
+        }
+        let o = orf(&starts.iter().map(|s| (s.pos, s.codon)).collect::<Vec<_>>(), 300);
+        let mut c = StartCounts::new();
+        c.add(&o, Some(30), 90);
+        let p = c.prior();
+        // upstream: ATG 0, GTG 1, TTG 0 (+1 each -> /4); downstream: ATG 0, GTG 0, TTG 9 (+1 each -> /12).
+        let q_gtg: f64 = 0.5 * (2.0 / 4.0) + 0.5 * (1.0 / 12.0);
+        let q_ttg: f64 = 0.5 * (1.0 / 4.0) + 0.5 * (10.0 / 12.0);
+        let w = p.weights();
+        assert!((w[1] - ((1.0f64 / 4.0).ln() - q_gtg.ln())).abs() < 1e-12);
+        assert!((w[2] - ((1.0f64 / 4.0).ln() - q_ttg.ln())).abs() < 1e-12);
     }
 
     #[test]
