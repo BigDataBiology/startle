@@ -77,14 +77,17 @@ impl Geometrics {
             let mut wo = [0.0; 2];
             for (i, &h) in hist.iter().enumerate().filter(|(_, h)| **h > 0.0) {
                 let o = i + 1;
-                let t = [0, 1].map(|k| g.pi[k] * (1.0 - g.s[k]) * g.s[k].powi(o as i32 - 1));
-                let sum = t[0] + t[1];
-                if sum <= 0.0 {
+                let lt = [0, 1].map(|k| g.pi[k].ln() + (1.0 - g.s[k]).ln() + (o - 1) as f64 * g.s[k].ln());
+                let m = lt[0].max(lt[1]);
+                if !m.is_finite() {
                     continue;
                 }
+                let e = [0, 1].map(|k| (lt[k] - m).exp());
+                let sum = e[0] + e[1];
                 for k in 0..2 {
-                    w[k] += h * t[k] / sum;
-                    wo[k] += h * t[k] / sum * o as f64;
+                    let r = e[k] / sum;
+                    w[k] += h * r;
+                    wo[k] += h * r * o as f64;
                 }
             }
             // The unseen lengths (> limit): per seen one, component k has
@@ -165,7 +168,12 @@ impl OverlapDist {
         let n = (self.counts.get(o - 1).copied().unwrap_or(0.0) - 1.0).max(0.0);
         let c = self.concentration;
         // Within the seen range, the counts describe P(o | o ≤ limit).
-        self.seen_mass.ln() + (n + c * (g.exp() / self.seen_mass)).ln() - ((self.total - 1.0).max(0.0) + c).ln()
+        // Evaluate `ln(n + c * exp(g) / seen_mass)` in log space so long tails
+        // cannot underflow `exp(g)` to 0 and produce `-inf`.
+        let ln_seen = self.seen_mass.ln();
+        let ln_cg = c.ln() + g - ln_seen;
+        let ln_num = if n > 0.0 { log_sum_exp([n.ln(), ln_cg]) } else { ln_cg };
+        ln_seen + ln_num - ((self.total - 1.0).max(0.0) + c).ln()
     }
 
     /// `P(o ≤ limit)` under the shape: the share of overlaps the counts
@@ -190,10 +198,25 @@ fn best_concentration(counts: &[f64], total: f64, shape: &Geometrics, seen_mass:
     if total < 2.0 {
         return (200.0f64 * 0.1).exp();
     }
-    let g: Vec<(f64, f64)> =
-        counts.iter().enumerate().filter(|(_, n)| **n > 0.0).map(|(i, &n)| (n, shape.ln_p(i + 1).exp() / seen_mass)).collect();
-    let loo = |c: f64| g.iter().map(|&(n, g)| n * ((n - 1.0 + c * g).ln() - (total - 1.0 + c).ln())).sum::<f64>();
-    let mut best = (f64::NEG_INFINITY, 0.0);
+    let ln_seen = seen_mass.ln();
+    let g: Vec<(f64, f64, f64)> = counts
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| **n > 0.0)
+        .map(|(i, &n)| (n, (n - 1.0).max(0.0), shape.ln_p(i + 1) - ln_seen))
+        .collect();
+    let loo = |c: f64| {
+        let ln_c = c.ln();
+        let ln_den = ((total - 1.0).max(0.0) + c).ln();
+        g.iter()
+            .map(|&(n, n_loo, ln_g)| {
+                let ln_cg = ln_c + ln_g;
+                let ln_num = if n_loo > 0.0 { log_sum_exp([n_loo.ln(), ln_cg]) } else { ln_cg };
+                n * (ln_num - ln_den)
+            })
+            .sum::<f64>()
+    };
+    let mut best = (f64::NEG_INFINITY, (200.0f64 * 0.1).exp());
     for c in grid {
         let v = loo(c);
         if v > best.0 {
@@ -336,5 +359,25 @@ mod tests {
         let spiky: Vec<usize> = (0..5000).map(|_| if rng.uniform() < 0.5 { 4 } else { rng.geometric(20.0) }).collect();
         let spiky = fit(histogram(&spiky));
         assert!(spiky.concentration < 5000.0, "{}", spiky.concentration);
+    }
+
+    #[test]
+    fn fractional_scaled_counts_and_long_tails_stay_finite() {
+        // Scaled counts (as produced by model pooling / MAP prior scaling) have
+        // fractional entries < 1.0, and very long overlaps can have shape
+        // probabilities below f64::MIN_POSITIVE. Both must give finite
+        // positive concentration and finite log-probabilities.
+        let mut h = vec![0.0; 2500];
+        h[0] = 50.0;
+        h[3] = 200.0;
+        h[196] = 0.45;
+        h[2499] = 0.25;
+        let shape = Geometrics::fit(&h, None);
+        let dist = OverlapDist::fit(&h, shape, None);
+        assert!(dist.concentration.is_finite() && dist.concentration > 0.0, "c={}", dist.concentration);
+        for o in [1, 4, 197, 2500, 10_000] {
+            let lp = dist.ln_p(o);
+            assert!(lp.is_finite(), "o={o}: lp={lp}");
+        }
     }
 }
