@@ -948,6 +948,27 @@ properly under the mixture, then benchmark.
     little less often than their TGG codons (≈0.91 vs 0.96: spurious
     TGA-ended genes in the table-11 call), which the mixed model absorbs
     (margins 0.1–10), and table-11 bins at margins below 3.
+    *Revised again (same day), after the 51d1cfa run on all SPIRE MAGs
+    (calls as before but for spire_mag_00173773, flags 324 → 220):* κ by
+    moments had no prior, so it was noisy where a control has few counts
+    (κ ≈ 0 for a table-4 MAG with 85 TGG codons over its contigs), and on
+    P. abyssi (a plasmid with one TAA/TAG end, which continues) it was
+    exactly 0, and the Bayes factors NaN. Now a contig's rate is
+    `Beta(1 + κ r, 1 + κ (1 − r))`, uniform prior plus κ pseudo-counts at
+    the pooled rate, updated by the contig's own control counts, with κ
+    integrated over its posterior (prior uniform on `2 / (2 + κ)`). The
+    own counts matter: integrating κ over a genome-wide Beta alone took
+    complete genomes to |ln BF| ≈ 6 (one contig cannot show a spread, so
+    the prior's dominates), and the `Beta(mean κ, (1 − mean) κ)` family
+    turns U-shaped at small κ (the CLI test's synthetic table-4 genome,
+    41/41 TGG, then went to 11). On the 3,451 validation genomes (3,239
+    SPIRE, the 220 flagged, the reference genomes, the 7 flagged dog
+    MAGs): no false table 4; firm table 4 604/604; table 25 170 → 172/174
+    to 4 (spire_mag_00173773 back to 4); flags of the 220 → 178 (101 still
+    with margins below 3), of the firm table-4 genomes 25 → 17; reference
+    genomes with several replicons far more decisive (e.g. *S. aureus*
+    502a ln BF −12 → −387, *C. glutamicum* −26 → −911). Cost: within run
+    noise on the most fragmented MAGs (10,169 contigs: 22.1 vs 22.6–23.3 s).
     *Found on the way:* on GC-rich genomes the self-trained call can lock
     onto shadow frames. spire_mag_00907233 (GC 0.75, 97.8% complete):
     4,484 genes, of which only 1,190 share a 3' end with Prodigal's 3,360;

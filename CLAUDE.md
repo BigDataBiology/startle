@@ -139,13 +139,16 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   ends, and for two controls: after TAA/TAG ends (what a stop does) and
   after internal TGG codons, to the gene's own stop (what Trp, TGA's
   table-4 reading, does; to the next TAA/TAG it ran past TGA-ended genes
-  into non-coding DNA in GC-rich genomes). Each control's rate across
-  contigs is a Beta with the pooled posterior mean (uniform prior) and a
-  concentration κ from the moment estimate of the beta-binomial
-  overdispersion, at most the pooled posterior's `n + 2` (`spread`; the
-  likelihood with the mean held fixed sends κ to 0 on one contig with
-  all-continuing counts); each contig's TGA ends are beta-binomial under
-  one of the two. Models: table 11 (all contigs like TAA/TAG), table 4 (all
+  into non-coding DNA in GC-rich genomes). A contig's rate for a control
+  is `Beta(1 + κ r, 1 + κ (1 - r))`: uniform prior plus κ pseudo-counts at
+  the pooled rate `r` (`spread`: posterior of κ on a log grid from the
+  contigs' counts, prior uniform on `2 / (2 + κ)`). Each contig's TGA ends
+  are beta-binomial under that Beta updated by the contig's own control
+  counts, κ integrated (`ln_predictive`), so one-contig genomes keep their
+  pooled evidence. Replaced: a genome-wide Beta(mean κ, (1 - mean) κ) with
+  κ by moments (NaN on P. abyssi, whose plasmid has one TAA/TAG end: κ =
+  0), and the same integrated with no own counts (complete genomes then
+  got |ln BF| ≈ 6). Models: table 11 (all contigs like TAA/TAG), table 4 (all
   like TGG), mixed (each contig table 4 with probability `π`, uniform,
   integrated on a grid). The best
   marginal likelihood wins (ties to 11); a mixed genome takes the majority

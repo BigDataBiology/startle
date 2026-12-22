@@ -61,8 +61,11 @@ startle scores the in-frame stretch after it (up to the next TAA or TAG) with
 the genome's own coding model, and asks whether coding continues past TGA as
 it does past TAA and TAG, which are stops in both tables, or as it does past
 internal TGG codons (Trp, which TGA codes for in table 4; scored up to the
-gene's own stop). Both controls are counted per contig, so that the models
-allow for rates that vary between contigs as much as the controls'. Three models are
+gene's own stop). Both controls are counted per contig: each contig's TGA
+ends are compared with its own controls' counts, plus pseudo-counts at the
+genome's rates (as many as the controls' spread across contigs allows), so
+that the models allow for rates that vary between contigs as much as the
+controls'. Three models are
 compared by Bayes factors: TGA is a stop (table 11), TGA is read through on
 every contig (table 4), or on some contigs only (mixed). Genes are called under table 4 only if it is chosen, so on most
 genomes `-g 11,4` costs no more than `-g 11`. A mixed genome, such as a bin
@@ -77,8 +80,9 @@ line after the GFF header gives the table chosen and its evidence as
 - `ln_bf_4`, `ln_bf_mixed`: natural-log Bayes factors of the table-4 and the
   mixed model against table 11;
 - `mixed_share_4`: under the mixed model, the share of bases on table-4 contigs;
-- `taa_tag_kappa`, `tgg_kappa`: the concentrations of the two controls' rates
-  across contigs (the smaller, the more they vary; at most `n + 2`);
+- `taa_tag_kappa`, `tgg_kappa`: for each control, the pseudo-counts at the
+  genome's rate that a contig's rate gets (posterior median; the smaller, the
+  more the rate varies between contigs);
 - `density_11`, `density_4`: coding densities (`NA` if table 4 was not called).
 
 Flags are further comment lines, `# startle: flag <name>: <message>`, also
