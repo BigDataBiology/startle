@@ -7,7 +7,7 @@ fn run(name: &str, fasta_text: &str, extra: &[&str]) -> (bool, String) {
     let gff = dir.join("out.gff");
     std::fs::write(&fasta, fasta_text).unwrap();
     let status = Command::new(env!("CARGO_BIN_EXE_startle"))
-        .args(["-i", fasta.to_str().unwrap(), "-o", gff.to_str().unwrap()])
+        .args(["predict", "-i", fasta.to_str().unwrap(), "-o", gff.to_str().unwrap()])
         .args(extra)
         .status()
         .unwrap();
@@ -108,7 +108,7 @@ fn verbose_prints_rounds() {
     std::fs::write(&fasta, format!(">c\n{seq}\n")).unwrap();
     std::fs::write(&stops, "c\t+\t201\n").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_startle"))
-        .args(["-i", fasta.to_str().unwrap(), "-o", gff.to_str().unwrap(), "--model", "coding-start", "-v"])
+        .args(["predict", "-i", fasta.to_str().unwrap(), "-o", gff.to_str().unwrap(), "--model", "coding-start", "-v"])
         .args(["--stops", stops.to_str().unwrap()])
         .output()
         .unwrap();
@@ -130,7 +130,7 @@ fn max_rounds() {
     std::fs::write(&stops, "c\t+\t201\n").unwrap();
     let run = |rounds: &str| {
         Command::new(env!("CARGO_BIN_EXE_startle"))
-            .args(["-i", fasta.to_str().unwrap(), "-o", gff.to_str().unwrap(), "--model", "coding-start", "-v"])
+            .args(["predict", "-i", fasta.to_str().unwrap(), "-o", gff.to_str().unwrap(), "--model", "coding-start", "-v"])
             .args(["--stops", stops.to_str().unwrap(), "--max-rounds", rounds])
             .output()
             .unwrap()
@@ -262,7 +262,7 @@ fn save_and_load_model() {
     std::fs::write(&fasta, format!(">c\n{}\n", random_genome(40, false))).unwrap();
 
     let s1 = Command::new(env!("CARGO_BIN_EXE_startle"))
-        .args(["-i", fasta.to_str().unwrap(), "-o", gff1.to_str().unwrap(), "-g", "11",
+        .args(["predict", "-i", fasta.to_str().unwrap(), "-o", gff1.to_str().unwrap(), "-g", "11",
                "--model", "coding-start-context-mix-length-beta-seed-overlap-gen-stopfree",
                "--save-model", model.to_str().unwrap()])
         .status()
@@ -270,7 +270,7 @@ fn save_and_load_model() {
     assert!(s1.success());
 
     let s2 = Command::new(env!("CARGO_BIN_EXE_startle"))
-        .args(["-i", fasta.to_str().unwrap(), "-o", gff2.to_str().unwrap(),
+        .args(["predict", "-i", fasta.to_str().unwrap(), "-o", gff2.to_str().unwrap(),
                "--load-model", model.to_str().unwrap()])
         .status()
         .unwrap();
@@ -279,13 +279,13 @@ fn save_and_load_model() {
 
     // Error cases: combining save and load, or saving a baseline model.
     let bad1 = Command::new(env!("CARGO_BIN_EXE_startle"))
-        .args(["-i", fasta.to_str().unwrap(), "-o", gff2.to_str().unwrap(),
+        .args(["predict", "-i", fasta.to_str().unwrap(), "-o", gff2.to_str().unwrap(),
                "--save-model", model.to_str().unwrap(), "--load-model", model.to_str().unwrap()])
         .status()
         .unwrap();
     assert!(!bad1.success());
     let bad2 = Command::new(env!("CARGO_BIN_EXE_startle"))
-        .args(["-i", fasta.to_str().unwrap(), "-o", gff2.to_str().unwrap(),
+        .args(["predict", "-i", fasta.to_str().unwrap(), "-o", gff2.to_str().unwrap(),
                "--model", "longest", "--save-model", model.to_str().unwrap()])
         .status()
         .unwrap();
@@ -311,8 +311,7 @@ fn meta_mode_runs_and_checks_conflicts() {
 
     // Train a tiny model and pack it into a gzipped startle-bank v1 file.
     let s_tr = Command::new(env!("CARGO_BIN_EXE_startle"))
-        .args(["-i", train_fa.to_str().unwrap(), "-o", out1.to_str().unwrap(), "-g", "11",
-               "--model", "coding-start-context-mix-length-beta-seed-overlap-gen-stopfree",
+        .args(["predict", "-i", train_fa.to_str().unwrap(), "-o", out1.to_str().unwrap(), "-g", "11",
                "--save-model", model_path.to_str().unwrap()])
         .status()
         .unwrap();
@@ -328,13 +327,13 @@ fn meta_mode_runs_and_checks_conflicts() {
 
     // --meta --load-bank bank.gz and STARTLE_BANK=bank.gz --meta must match.
     let s1 = Command::new(env!("CARGO_BIN_EXE_startle"))
-        .args(["-i", query_fa.to_str().unwrap(), "-o", out1.to_str().unwrap(), "--meta", "--load-bank", bank_gz.to_str().unwrap()])
+        .args(["predict", "-i", query_fa.to_str().unwrap(), "-o", out1.to_str().unwrap(), "--meta", "--load-bank", bank_gz.to_str().unwrap()])
         .status()
         .unwrap();
     assert!(s1.success());
     let s2 = Command::new(env!("CARGO_BIN_EXE_startle"))
         .env("STARTLE_BANK", &bank_gz)
-        .args(["-i", query_fa.to_str().unwrap(), "-o", out2.to_str().unwrap(), "--meta"])
+        .args(["predict", "-i", query_fa.to_str().unwrap(), "-o", out2.to_str().unwrap(), "--meta"])
         .status()
         .unwrap();
     assert!(s2.success());
@@ -344,7 +343,7 @@ fn meta_mode_runs_and_checks_conflicts() {
 
     // --meta with --adapt-prior 0 runs cleanly without adaptation.
     let s3 = Command::new(env!("CARGO_BIN_EXE_startle"))
-        .args(["-i", query_fa.to_str().unwrap(), "-o", out3.to_str().unwrap(),
+        .args(["predict", "-i", query_fa.to_str().unwrap(), "-o", out3.to_str().unwrap(),
                "--meta", "--load-bank", bank_gz.to_str().unwrap(), "--adapt-prior", "0"])
         .status()
         .unwrap();
@@ -353,7 +352,7 @@ fn meta_mode_runs_and_checks_conflicts() {
     // Error cases: --meta without a bank, or combined with --stops / -g 11,4.
     let bad_nobank = Command::new(env!("CARGO_BIN_EXE_startle"))
         .env_remove("STARTLE_BANK")
-        .args(["-i", query_fa.to_str().unwrap(), "-o", out3.to_str().unwrap(), "--meta"])
+        .args(["predict", "-i", query_fa.to_str().unwrap(), "-o", out3.to_str().unwrap(), "--meta"])
         .status()
         .unwrap();
     assert!(!bad_nobank.success());
@@ -406,10 +405,10 @@ fn contig_adapt_and_stats_flag_foreign_contig() {
     for (out, with_stats) in [(&gff1, true), (&gff2, false)] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_startle"));
         cmd.args([
+            "predict",
             "-i", fasta.to_str().unwrap(),
             "-o", out.to_str().unwrap(),
             "-g", "11",
-            "--model", "coding-start-context-mix-length-beta-seed-overlap-gen-stopfree",
         ]);
         if with_stats {
             cmd.args(["--contig-stats", stats.to_str().unwrap()]);
@@ -425,10 +424,10 @@ fn contig_adapt_and_stats_flag_foreign_contig() {
     let gff3 = dir.join("out3.gff");
     let s3 = Command::new(env!("CARGO_BIN_EXE_startle"))
         .args([
+            "predict",
             "-i", fasta.to_str().unwrap(),
             "-o", gff3.to_str().unwrap(),
             "-g", "11",
-            "--model", "coding-start-context-mix-length-beta-seed-overlap-gen-stopfree",
             "--no-contig-adapt",
         ])
         .status()
@@ -444,6 +443,159 @@ fn contig_adapt_and_stats_flag_foreign_contig() {
     let p_for: f64 = rows[2][9].parse().unwrap();
     assert!(p_h1 < 0.5 && p_h2 < 0.5, "host contigs should be concordant: {tsv}");
     assert!(p_for > 0.5, "foreign contig should be flagged discordant: {tsv}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn predict_defaults_outputs_and_closed_ends() {
+    let dir = std::env::temp_dir().join(format!("startle-test-predict-defaults-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fa = dir.join("t4.fa");
+    let faa = dir.join("out.faa");
+    let fna = dir.join("out.fna.gz");
+    // Table-4 genome: `startle predict` defaults to `-g 11,4` and full model!
+    std::fs::write(&fa, format!(">c1\n{}\n", random_genome(30, true))).unwrap();
+
+    // Default stdout GFF with positional input and no `-o` or `-g`.
+    let out = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["predict", fa.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("# startle: translation table 4 chosen from 11,4:"), "{stdout}");
+    assert!(stdout.lines().any(|l| !l.starts_with('#')));
+
+    // `-a`/`--faa` and gzipped `-d`/`--fna` without `-o` should not emit GFF to stdout.
+    let out2 = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["predict", "-i", fa.to_str().unwrap(), "-a", faa.to_str().unwrap(), "-d", fna.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    assert!(out2.stdout.is_empty(), "stdout should be empty when only -a/-d given");
+    let faa_txt = std::fs::read_to_string(&faa).unwrap();
+    assert!(faa_txt.starts_with(">c1_1 # "), "{faa_txt}");
+    assert!(faa_txt.contains("partial=00;start_type="), "{faa_txt}");
+    // Table 4 translates internal TGA as W!
+    assert!(faa_txt.lines().any(|l| !l.starts_with('>') && l.contains('W')), "expected W from table 4 TGA");
+    let gz_bytes = std::fs::read(&fna).unwrap();
+    assert!(gz_bytes.starts_with(&[0x1f, 0x8b]), "expected gzip header for .fna.gz");
+
+    // Closed ends (`-c`): partial edge gene must not be called.
+    let edge_fa = dir.join("edge.fa");
+    std::fs::write(&edge_fa, format!(">e\n{}\n", "GCC".repeat(60))).unwrap();
+    let open = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["predict", "-i", edge_fa.to_str().unwrap(), "--model", "longest"])
+        .output()
+        .unwrap();
+    let closed = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["predict", "-i", edge_fa.to_str().unwrap(), "--model", "longest", "-c"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8(open.stdout).unwrap().lines().any(|l| !l.starts_with('#')));
+    assert!(!String::from_utf8(closed.stdout).unwrap().lines().any(|l| !l.starts_with('#')));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn prodigal_subcommand_busybox_and_bank_cli() {
+    let dir = std::env::temp_dir().join(format!("startle-test-prodigal-bank-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fa = dir.join("g.fa");
+    std::fs::write(&fa, format!(">g1\n{}\n", random_genome(35, false))).unwrap();
+
+    // 1. `startle prodigal` default format is `gbk` on stdout; `-f sco` and `-f gff` work.
+    let gbk_out = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["prodigal", "-q", "-i", fa.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(gbk_out.status.success());
+    assert!(gbk_out.stderr.is_empty(), "expected empty stderr under -q");
+    let gbk = String::from_utf8(gbk_out.stdout).unwrap();
+    assert!(gbk.starts_with("DEFINITION  seqnum=1;"), "{gbk}");
+    assert!(gbk.contains("FEATURES             Location/Qualifiers"), "{gbk}");
+    assert!(gbk.trim_end().ends_with("//"), "{gbk}");
+
+    let sco_path = dir.join("out.sco");
+    let faa_path = dir.join("out.faa");
+    let fna_path = dir.join("out.fna");
+    let trn_path = dir.join("model.trn");
+    let gff_path = dir.join("out.gff");
+    assert!(Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args([
+            "prodigal", "-q", "-i", fa.to_str().unwrap(),
+            "-f", "sco", "-o", sco_path.to_str().unwrap(),
+            "-a", faa_path.to_str().unwrap(), "-d", fna_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let sco = std::fs::read_to_string(&sco_path).unwrap();
+    assert!(sco.contains(">1_"), "{sco}");
+    assert!(std::fs::read_to_string(&faa_path).unwrap().contains(">g1_1 # "));
+    assert!(std::fs::read_to_string(&fna_path).unwrap().contains(">g1_1 # "));
+
+    // 2. Prodigal `-t` train-then-predict workflow.
+    assert!(Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["prodigal", "-q", "-i", fa.to_str().unwrap(), "-t", trn_path.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(trn_path.exists());
+    assert!(Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["prodigal", "-q", "-i", fa.to_str().unwrap(), "-t", trn_path.to_str().unwrap(), "-f", "gff", "-o", gff_path.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::fs::read_to_string(&gff_path).unwrap().contains("\tCDS\t"));
+
+    // 3. `startle bank build` (deterministic `.bank.gz`) + `startle bank info` + `startle prodigal -p meta`.
+    let bank1 = dir.join("b1.bank.gz");
+    let bank2 = dir.join("b2.bank.gz");
+    let spec = dir.join("spec.tsv");
+    std::fs::write(&spec, format!("cl0\t{}\n", trn_path.display())).unwrap();
+    for b in [&bank1, &bank2] {
+        assert!(Command::new(env!("CARGO_BIN_EXE_startle"))
+            .args(["bank", "build", "-o", b.to_str().unwrap(), "--spec", spec.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success());
+    }
+    assert_eq!(std::fs::read(&bank1).unwrap(), std::fs::read(&bank2).unwrap(), "bank build .gz must be deterministic");
+    let info = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["bank", "info", bank1.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(info.status.success());
+    assert!(String::from_utf8(info.stdout).unwrap().contains("cl0\t11\t"));
+
+    let meta_gff = dir.join("meta.gff");
+    assert!(Command::new(env!("CARGO_BIN_EXE_startle"))
+        .env("STARTLE_BANK", &bank1)
+        .args(["prodigal", "-q", "-p", "meta", "-i", fa.to_str().unwrap(), "-f", "gff", "-o", meta_gff.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::fs::read_to_string(&meta_gff).unwrap().contains("\tCDS\t"));
+
+    // 4. Busybox argv[0] == "prodigal" symlink dispatch (including `-v`).
+    #[cfg(unix)]
+    {
+        let link = dir.join("prodigal");
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_startle"), &link).unwrap();
+        let ver = Command::new(&link).arg("-v").output().unwrap();
+        assert!(ver.status.success());
+        assert!(String::from_utf8(ver.stdout).unwrap().contains(env!("CARGO_PKG_VERSION")));
+        let busy_gff = dir.join("busy.gff");
+        let st = Command::new(&link)
+            .args(["-q", "-i", fa.to_str().unwrap(), "-f", "gff", "-o", busy_gff.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(std::fs::read_to_string(&busy_gff).unwrap().contains("\tCDS\t"));
+    }
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

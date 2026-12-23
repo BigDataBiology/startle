@@ -1318,11 +1318,11 @@ Benchmarked across three suites:
 | rRNA/tRNA regions producing false ORFs | 5 | measure first; masking is optional |
 | Metagenomic mode (no per-genome training) | 5 | implemented (`--meta`, `--load-bank`, `STARTLE_BANK`): deterministic bank, joint semi-Markov log-likelihood selection, GC pre-filter (0.12), threshold-free Empirical Bayes MAP-EM adaptation |
 | Posteriors / confidence output | 6 | |
-| Protein FASTA with Prodigal-compatible headers | `--fast` | needed by CheckM2/GUNC/RGI/eggNOG-mapper |
-| Prodigal-compatible CLI (drop-in on `PATH`) | `--fast` | lets tools run unmodified; with subcommands, select it when invoked as `prodigal` (busybox-style) |
+| Protein FASTA with Prodigal-compatible headers | `--fast` | implemented (`-a`/`--faa`, `-d`/`--fna`, tables 11/4/25, Prodigal headers; 0/3,834 AA mismatches vs pyrodigal on *E. coli*) |
+| Prodigal-compatible CLI (drop-in on `PATH`) | `--fast` | implemented (`startle prodigal` + busybox `argv[0] == "prodigal"` dispatch: `-i -o -a -d -f gbk\|gff\|sco -p single\|meta -g -c -m -n -q -t -v`) |
 | ORF translation modes (`fna2faa`, `fq2faa`) | after 4 | define first: six frames or stop-to-stop ORFs; close to `--fast` "naive"; reads are mostly partial genes |
 | smORF mode | after 6 | needs calibrated posteriors and a smORF truth set (e.g. Ribo-seq); lower length cut-off plus threshold |
-| Subcommand CLI (`translate`, `predict`, `smorfs`) | after 4 | update `bench/impls.py` when it lands |
+| Subcommand CLI (`predict`, `prodigal`, `bank`; future `translate`, `smorfs`) | after 4 | implemented (`predict`, `prodigal`, `bank build`/`info`) |
 | Compressed input/output (gzip/bzip2/xz/zstd) | after 4 | gzip input works; others via pure-Rust crates only; input by magic bytes, output by extension |
 | Directory (batch) input | after 4 | file = one genome, directory = many genomes; parallel across genomes |
 | Python bindings | 6 | consider mirroring pyrodigal's `GeneFinder` API |

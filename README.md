@@ -34,31 +34,59 @@ with rustc 1.100 runs 4–6× faster than one with 1.85 or 1.98 (same output).
 
 ## Usage
 
+startle uses subcommands:
+
+- `startle predict` — modern gene-calling interface for genomes, MAGs, and metagenomes
+- `startle prodigal` — drop-in Prodigal-compatible CLI (auto-selected when invoked via a `prodigal` symlink on `PATH`)
+- `startle bank` — build (`bank build`) or inspect (`bank info`) metagenomic model banks
+
 ```bash
-startle -i genome.fna[.gz] -o genes.gff -g 11
+# Modern interface (defaults: full model, automatic table 11/4 detection, multi-contig adaptation)
+startle predict genome.fna.gz -o genes.gff -a proteins.faa -d genes.fna
+
+# Metagenomic mode
+startle predict --meta --bank models.bank.gz -i contigs.fna.gz -o genes.gff -a proteins.faa
+
+# Drop-in Prodigal replacement (or symlink startle -> prodigal on PATH)
+startle prodigal -i genome.fna -a proteins.faa -f gff -o genes.gff -q
+
+# Build or inspect a model bank
+startle bank build -o models.bank.gz --spec clusters.tsv
+startle bank info models.bank.gz
 ```
+
+### `startle predict` options
 
 | Option | Meaning |
 |---|---|
-| `-i`, `--input` | FASTA, optionally gzipped: one genome, possibly several contigs |
-| `-o`, `--output` | output GFF3 |
-| `-g`, `--table` | translation table: 11 (default), 4 or 25, or `11,4` to choose between 11 and 4 (see below) |
-| `--model` | `longest` (default) or `atg` (baselines); or self-trained models adding one feature at a time: `coding`, `coding-start`, `coding-start-context`, `coding-start-context-mix`, `coding-start-context-mix-length`, `coding-start-context-mix-length-beta`, `...-seed`, `...-overlap`, `...-gen`, `...-gen-stopfree` (see `docs/roadmap.md`) |
-| `--stops` | oracle-stop mode: one gene per stop in this file, with only its start chosen by `--model` (no length limit, no overlap resolution). Tab-separated: sequence ID, strand (`+`/`-`), 1-based coordinate of the stop codon's last base on its strand (the GFF end on `+`, the GFF start on `-`); `#` lines are comments. Stops that give no gene are reported on stderr |
-| `--max-rounds` | `coding` models: most rounds of self-training (default 20, at least 1); it stops earlier once a round predicts the same genes as the one before |
-| `--save-model` | save the trained model's additive sufficient statistics (`startle-model v1`) to a file (`coding` models only) |
-| `--load-model` | predict directly using a saved `startle-model v1` file (skips self-training; uses the saved table and features) |
-| `--meta` | metagenomic mode: enable default bank settings (GC pre-filter window `0.12`, threshold-free Empirical Bayes MAP-EM adaptation) on the bank from `--load-bank` or `STARTLE_BANK` |
-| `--load-bank` | metagenomic model bank file (plain or gzipped `startle-bank v1`): score each contig independently and select the model maximizing joint semi-Markov log-likelihood |
-| `--bank-gc-window` | with `--meta` / `--load-bank`: evaluate only bank models within this GC distance of each contig (always retaining the closest model per translation table) |
-| `--adapt-prior` | with `--meta` / `--load-bank`: override MAP-EM prior strength in effective genes (`0` disables adaptation; omitted under `--meta` uses each bank model's data-driven Empirical Bayes prior) |
-| `--no-contig-adapt` | in genomics mode on multi-contig inputs: disable default per-contig heterogeneity detection, host refitting, and James-Stein Empirical Bayes adaptation on discordant contigs |
+| `-i`, `--input` / `[INPUT]` | FASTA, optionally gzipped (`-` or omitted reads from stdin) |
+| `-o`, `--gff` | output GFF3 (`-` for stdout; `.gz` auto-compressed; defaults to stdout if no other output flag is given) |
+| `-a`, `--faa`, `--proteins` | output protein translations FASTA with Prodigal-compatible headers (`.gz` auto-compressed) |
+| `-d`, `--fna`, `--genes` | output nucleotide CDS FASTA with Prodigal-compatible headers (`.gz` auto-compressed) |
+| `--no-stop-codon` | omit trailing `*` stop characters in protein FASTA (`-a`/`--faa`) |
+| `-g`, `--table` | translation table: `11`, `4`, `25`, or `11,4` (defaults to `11,4` in genomics self-training mode, `11` for baselines/`--stops`) |
+| `--meta` | metagenomic mode: per-contig bank selection (GC pre-filter window `0.12`) and threshold-free Empirical Bayes MAP-EM adaptation using `--bank` or `STARTLE_BANK` |
+| `--bank`, `--load-bank` | metagenomic model bank file (plain or gzipped `startle-bank v1`) |
+| `--gc-window`, `--bank-gc-window` | with `--meta` / `--bank`: evaluate only bank models within this GC distance of each contig (always retaining the closest per table) |
+| `--adapt-prior` | with `--meta` / `--bank`: override MAP-EM prior strength in effective genes (`0` disables adaptation; omitted under `--meta` uses each bank model's Empirical Bayes prior) |
+| `-c`, `--closed` | closed ends: disallow partial genes running off contig edges |
+| `--no-contig-adapt` | in genomics mode on multi-contig inputs: disable default per-contig heterogeneity detection, host refitting, and James-Stein Empirical Bayes adaptation |
 | `--contig-stats` | in genomics mode on multi-contig inputs: write per-contig fit and heterogeneity diagnostics (Bayes factors, posterior discordance probability) to a TSV file |
-| `-v`, `--verbose` | print per-round self-training diagnostics (single mode) or per-contig winning bank model and log-likelihood (`--meta` / `--load-bank`) to stderr |
+| `--model` | `default` (full `-gen-stopfree` model), baselines `longest` / `atg`, or historical ablation names (`coding`, `coding-start`, ..., `coding-...-gen-stopfree`) |
+| `--stops` | oracle-stop mode: one gene per stop in this TSV (`seqid\tstrand\tstop`, 1-based; no length limit, no overlap resolution) |
+| `--max-rounds` | maximum rounds of self-training (default 20, stops early at fixed point) |
+| `--save-model` | save the trained model's additive sufficient statistics (`startle-model v1`) |
+| `--load-model` | predict directly using a saved `startle-model v1` file (skips self-training) |
+| `-v`, `--verbose` / `-q`, `--quiet` | print training/heterogeneity/bank diagnostics to stderr, or suppress warnings |
+
+### `startle prodigal` options
+
+Accepts Prodigal's flags (`-i`, `-o`, `-a`, `-d`, `-f gbk|gff|sco` [default `gbk`], `-p single|meta`, `-g 11|4|25|11,4` [default `11`], `-c`, `-m`, `-n`, `-q`, `-t`, `-v`, plus pyrodigal's `-j` and `--load-bank`). Symlinking `startle` as `prodigal` on `PATH` routes directly into `startle prodigal` (busybox-style) so downstream tools run unmodified.
 
 Output: GFF3 with `CDS` features in 1-based inclusive coordinates that
 **include the stop codon**, with Prodigal-style `partial=XY` (the gene runs off
-the left/right contig edge) and `start_type` attributes.
+the left/right contig edge) and `start_type` attributes. Protein and nucleotide
+FASTA headers follow Prodigal's `>contig_N # start # end # strand # ID=...;partial=...;start_type=...;gc_cont=...` format.
 
 With `-g 11,4`, genes are called under table 11, and startle asks whether
 the genome reads TGA as a stop. In a genome that reads it as an amino acid

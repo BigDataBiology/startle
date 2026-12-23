@@ -70,23 +70,26 @@ Model variants are selected by CLI flags in one binary, not separate programs.
 
 ## Architecture
 
-- `src/bin/startle.rs`: clap CLI (`-i`, `-o`, `-g` table, `--model`, `--stops`
-  oracle-stop file, `--max-rounds` of self-training, `--save-model`,
-  `--load-model`, `--meta`, `--load-bank`, `--bank-gc-window`, `--adapt-prior`,
-  `--no-contig-adapt`, `--contig-stats`, `-v` diagnostics on stderr). Keep it
-  thin; logic belongs in the library.
-  `--meta` enables `BankOptions::meta_default()` (`gc_window = 0.12`,
-  threshold-free Empirical Bayes MAP-EM adaptation for 3 rounds) on the bank
-  from `--load-bank` or `STARTLE_BANK` (plain or gzipped `startle-bank v1`).
-  `-g 11,4` (not with `--stops`, `--load-model`, `--meta` or `--load-bank`; it
-  was `-g auto`) runs the chosen model under table 11, lets
-  `recoding::choose_11_or_4` choose from that call, runs it under table 4 only
-  if table 4 is chosen, and records the choice and its evidence in a
-  `# startle:` comment line after the GFF header (`key=value` fields, parsed by
-  startle-benchmarks). Flags (`flag()` in the CLI: `# startle: flag <name>:
-  <message>` lines plus a warning on stderr) mark results to look at:
-  `mixed_code` (from `-g 11,4`) and `heterogeneous_contigs` (from multi-contig
-  genomics heterogeneity detection, on by default unless `--no-contig-adapt`).
+- `src/bin/startle.rs`: subcommand-based clap CLI (`predict`, `prodigal`,
+  `bank`), plus busybox `argv[0] == "prodigal"` auto-dispatch into `prodigal`.
+  Keep it thin; logic belongs in the library.
+  - `startle predict`: modern interface defaulting to `Model::Default`
+    (`-gen-stopfree`), `-g 11,4` in genomics self-training mode, and
+    multi-contig heterogeneity detection/adaptation (`--no-contig-adapt`,
+    `--contig-stats`). Supports `-i`/`[INPUT]` (or stdin), `-o`/`--gff`,
+    `-a`/`--faa`/`--proteins`, `-d`/`--fna`/`--genes` (auto-gzipped on `.gz`),
+    `--meta`/`--bank`/`STARTLE_BANK`, `--save-model`/`--load-model`, `--stops`,
+    `-c`/`--closed`, and hidden historical `--model coding-...` ablations.
+  - `startle prodigal`: drop-in Prodigal-compatible CLI (`-i`, `-o`, `-a`,
+    `-d`, `-f gbk|gff|sco` [default `gbk`], `-p single|meta`, `-g 11` default,
+    `-c`, `-m`, `-n`, `-q`, `-t`, `-v`, `-j`, `--load-bank`), using
+    `Features::full()`.
+  - `startle bank`: `build` (pool clusters into plain or deterministic `.gz`
+    `startle-bank v1`) and `info`.
+- `src/output.rs`: I/O-free writers (`W: Write`) for GFF3, Prodigal-compatible
+  protein FASTA (`.faa`, 60-col wrap), nucleotide CDS FASTA (`.fna`, 70-col
+  wrap), Simple Coordinate Output (`.sco`), and minimal Prodigal-compatible
+  GenBank (`.gbk`).
 - `src/heterogeneity.rs`: scale-matched multi-contig heterogeneity detection
   (Kleinman weighted Dirichlet-multinomial intra-contig dispersion + exact
   DM log-Bayes-factors across canonical 4-mers, coding sense codons, and

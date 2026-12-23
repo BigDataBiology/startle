@@ -1,61 +1,90 @@
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use startle::baseline::{self, Gene, StartRule};
-use startle::{GeneticCode, StopSite, predict};
+use startle::output::CoordFormat;
+use startle::{Contig, GeneticCode, StopSite, TrainedBank, TrainedModel, predict};
 
-/// Gene-calling model.
+/// Gene-calling model (for `startle predict --model`).
 #[derive(Clone, Copy, ValueEnum)]
 enum Model {
+    /// Recommended full model (alias for coding-start-context-mix-length-beta-seed-overlap-gen-stopfree).
+    Default,
     /// Baseline: for each ORF the most upstream start; ORFs >= 90 bp,
     /// overlaps resolved greedily by length.
     Longest,
     /// Baseline: as `longest`, but the most upstream ATG if there is one.
     Atg,
-    /// Coding potential only (codon Markov-chain log-likelihood ratio,
-    /// self-trained):
-    /// the non-overlapping set of genes with the best total score.
+    /// Coding potential only (codon Markov-chain log-likelihood ratio).
+    #[value(hide = true)]
     Coding,
-    /// As `coding`, plus start-codon (ATG/GTG/TTG) weights learned per
-    /// genome.
+    /// Coding + learned start-codon weights.
+    #[value(hide = true)]
     CodingStart,
-    /// As `coding-start`, plus learned weights for the bases around the start
-    /// codon (30 bp upstream, 15 bp downstream).
+    /// Coding + start-codon weights + 30 bp upstream / 15 bp downstream context.
+    #[value(hide = true)]
     CodingStartContext,
-    /// As `coding-start-context`, but the upstream bases are scored by a
-    /// mixture of two learned classes (e.g. genes with and without a
-    /// Shine-Dalgarno site).
+    /// As `coding-start-context` with a 2-class upstream mixture.
+    #[value(hide = true)]
     CodingStartContextMix,
-    /// As `coding-start-context-mix`, plus a learned gene length
-    /// distribution (log-normal): short genes are less likely.
+    /// As `coding-start-context-mix` + log-normal gene length prior.
+    #[value(hide = true)]
     CodingStartContextMixLength,
-    /// As `coding-start-context-mix-length`, plus learned interactions
-    /// between consecutive genes (β: overlap, spacing and strand, by
-    /// distance and arrangement).
+    /// As `coding-start-context-mix-length` + learned intergenic/overlap beta.
+    #[value(hide = true)]
     CodingStartContextMixLengthBeta,
-    /// As `coding-start-context-mix-length-beta`, but the coding chain is
-    /// trained in every round on the seed's long ORFs as well as on the
-    /// call, so that atypical genes are not trained away.
+    /// As `...-beta` + seed genes kept in coding counts.
+    #[value(hide = true)]
     CodingStartContextMixLengthBetaSeed,
-    /// As `coding-start-context-mix-length-beta-seed`, but overlaps between
-    /// genes are not limited to 60 bp after the first round: β scores each
-    /// by a learned distribution of overlap lengths.
+    /// As `...-seed` + arbitrary-length learned overlap distribution.
+    #[value(hide = true)]
     CodingStartContextMixLengthBetaSeedOverlap,
-    /// As `coding-start-context-mix-length-beta-seed-overlap`, with uncentred
-    /// semi-Markov generative accounting (uncentred start, stop, context and
-    /// length LLRs plus a learned intergenic initiation prior).
+    /// As `...-overlap` + uncentred semi-Markov generative accounting.
+    #[value(hide = true)]
     CodingStartContextMixLengthBetaSeedOverlapGen,
-    /// As `coding-start-context-mix-length-beta-seed-overlap-gen`, plus a
-    /// local-dinucleotide stop-free atypical coding class with self-trained
-    /// mixture share.
+    /// Full model: `...-gen` + local-dinucleotide stop-free atypical coding class.
+    #[value(hide = true)]
     CodingStartContextMixLengthBetaSeedOverlapGenStopfree,
 }
 
-/// The `-g` argument: one table, or the tables to choose between, the
-/// first preferred (for now only `11,4`).
+impl Model {
+    fn is_baseline(self) -> bool {
+        matches!(self, Model::Longest | Model::Atg)
+    }
+
+    fn features(self) -> predict::Features {
+        use Model::*;
+        match self {
+            Default | CodingStartContextMixLengthBetaSeedOverlapGenStopfree => predict::Features::full(),
+            Longest | Atg => predict::Features::default(),
+            m => {
+                let generative = matches!(m, CodingStartContextMixLengthBetaSeedOverlapGen);
+                let any_overlap = generative || matches!(m, CodingStartContextMixLengthBetaSeedOverlap);
+                let seed = any_overlap || matches!(m, CodingStartContextMixLengthBetaSeed);
+                let beta = seed || matches!(m, CodingStartContextMixLengthBeta);
+                let length = beta || matches!(m, CodingStartContextMixLength);
+                let mix = length || matches!(m, CodingStartContextMix);
+                predict::Features {
+                    start_prior: !matches!(m, Coding),
+                    context: mix || matches!(m, CodingStartContext),
+                    context_mix: mix,
+                    length,
+                    adjacency: beta,
+                    seed_coding: seed,
+                    any_overlap,
+                    generative,
+                    stopfree: false,
+                }
+            }
+        }
+    }
+}
+
+/// The `-g` argument: one table, or `11,4` to choose between tables 11 and 4.
 #[derive(Clone, Copy)]
 enum Table {
     Fixed(u8),
@@ -69,107 +98,267 @@ fn parse_table(s: &str) -> Result<Table, String> {
         _ => {}
     }
     let id: u8 = s.parse().map_err(|_| format!("expected a table number or `11,4`, not {s:?}"))?;
-    startle::GeneticCode::new(id).map_err(|e| e.to_string())?;
+    GeneticCode::new(id).map_err(|e| e.to_string())?;
     Ok(Table::Fixed(id))
 }
 
-/// Predict protein-coding genes in a microbial genome.
+/// Predict protein-coding genes in microbial genomes and metagenomes.
 #[derive(Parser)]
-#[command(version)]
-struct Args {
-    /// Input FASTA (optionally gzipped); one genome, possibly several contigs.
-    #[arg(short, long)]
-    input: PathBuf,
-    /// Output GFF3 path.
-    #[arg(short, long)]
-    output: PathBuf,
-    /// Translation table (4, 11 or 25), or `11,4` to choose: call genes under
-    /// table 11, and under table 4 only if coding continues past the call's
-    /// TGA stops more often than past its TAA/TAG stops (by a Bayes factor);
-    /// the choice and its evidence are written as a comment in the GFF, and
-    /// a genome that reads TGA through on only part of its contigs is
-    /// flagged (`mixed_code`; genes called with the majority's table). Table
-    /// 25 has the same genes as 4 (it differs only in TGA's amino acid).
-    #[arg(short = 'g', long, default_value = "11", value_parser = parse_table)]
-    table: Table,
-    /// Gene-calling model.
-    #[arg(long, value_enum, default_value_t = Model::Longest)]
-    model: Model,
-    /// Oracle-stop mode: predict one gene for each stop in this file, choosing
-    /// only its start (no length limit, no overlap resolution). Tab-separated:
-    /// sequence ID, strand (+/-), 1-based coordinate of the stop codon's last
-    /// base on its strand (GFF end on +, GFF start on -).
+#[command(name = "startle", version, propagate_version = true)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Predict genes in microbial genomes, MAGs, or metagenomes.
+    Predict(PredictArgs),
+    /// Drop-in Prodigal-compatible interface (auto-selected when invoked as `prodigal`).
+    Prodigal(ProdigalArgs),
+    /// Build or inspect metagenomic model banks (`startle-bank v1`).
+    Bank(BankArgs),
+}
+
+#[derive(Args)]
+struct PredictArgs {
+    /// Input FASTA (optionally gzipped; `-` or omitted reads from stdin).
+    #[arg(short, long, value_name = "FILE")]
+    input: Option<PathBuf>,
+    /// Positional input FASTA (alternative to `-i`/`--input`).
+    #[arg(value_name = "INPUT", conflicts_with = "input")]
+    positional_input: Option<PathBuf>,
+
+    /// Output GFF3 path (`-` for stdout; `.gz` auto-compressed).
+    /// Defaults to stdout if no other output flag is given.
+    #[arg(short = 'o', long = "gff", value_name = "FILE")]
+    gff: Option<PathBuf>,
+    /// Output protein translations FASTA (Prodigal-compatible headers; `.gz` auto-compressed).
+    #[arg(short = 'a', long = "faa", visible_alias = "proteins", value_name = "FILE")]
+    faa: Option<PathBuf>,
+    /// Output nucleotide CDS FASTA (Prodigal-compatible headers; `.gz` auto-compressed).
+    #[arg(short = 'd', long = "fna", visible_alias = "genes", value_name = "FILE")]
+    fna: Option<PathBuf>,
+    /// Omit trailing `*` stop characters in protein FASTA (`-a`/`--faa`).
     #[arg(long)]
+    no_stop_codon: bool,
+    /// In genomics mode on multi-contig inputs: write per-contig fit and
+    /// heterogeneity diagnostics to this TSV file.
+    #[arg(long, value_name = "FILE")]
+    contig_stats: Option<PathBuf>,
+
+    /// Translation table (4, 11 or 25), or `11,4` to choose automatically.
+    /// Defaults to `11,4` in genomics self-training mode, and `11` for baselines/`--stops`.
+    #[arg(short = 'g', long, value_parser = parse_table)]
+    table: Option<Table>,
+    /// Metagenomic mode: per-contig model selection and Empirical Bayes MAP-EM
+    /// adaptation using `--bank` or the `STARTLE_BANK` environment variable.
+    #[arg(long)]
+    meta: bool,
+    /// Metagenomic model bank file (plain or gzipped `startle-bank v1`).
+    #[arg(long = "bank", visible_alias = "load-bank", value_name = "FILE")]
+    bank: Option<PathBuf>,
+    /// With `--meta`/`--bank`: evaluate only bank models within this GC
+    /// distance of each contig (always keeping the closest per table).
+    #[arg(long = "gc-window", visible_alias = "bank-gc-window", value_name = "FLOAT")]
+    gc_window: Option<f64>,
+    /// With `--meta`/`--bank`: override MAP-EM prior strength in effective
+    /// genes (`0` disables adaptation; omitted under `--meta` uses each bank
+    /// model's Empirical Bayes prior).
+    #[arg(long, value_name = "GENES")]
+    adapt_prior: Option<f64>,
+    /// Closed ends: disallow partial genes running off contig edges.
+    #[arg(short = 'c', long)]
+    closed: bool,
+    /// In genomics mode on multi-contig inputs: disable default per-contig
+    /// heterogeneity detection, host refitting, and Empirical Bayes adaptation.
+    #[arg(long)]
+    no_contig_adapt: bool,
+
+    /// Gene-calling model (default: full `-gen-stopfree` model; baselines
+    /// `longest` and `atg` and historical ablation names are also supported).
+    #[arg(long, value_enum, default_value_t = Model::Default)]
+    model: Model,
+    /// Oracle-stop mode: predict one gene for each stop in this TSV file
+    /// (`seqid\tstrand\tstop`, 1-based).
+    #[arg(long, value_name = "FILE")]
     stops: Option<PathBuf>,
-    /// Most rounds of self-training (`coding` models only): it stops earlier
-    /// if a round predicts the same genes as the one before.
+    /// Maximum rounds of self-training (stops early at fixed point).
     #[arg(long, default_value_t = predict::DEFAULT_MAX_ROUNDS as u32,
           value_parser = clap::value_parser!(u32).range(1..))]
     max_rounds: u32,
-    /// Print what each self-training round did to stderr (`coding` models
-    /// only): its start-codon weights, the genes it predicted and how many
-    /// are new, their start codons, and how far their starts are downstream
-    /// of their ORF's most upstream start.
+    /// Save the trained model (`startle-model v1`) to this file.
+    #[arg(long, value_name = "FILE")]
+    save_model: Option<PathBuf>,
+    /// Predict using a saved `startle-model v1` file (skips self-training).
+    #[arg(long, value_name = "FILE")]
+    load_model: Option<PathBuf>,
+
+    /// Print training, heterogeneity, or bank selection diagnostics to stderr.
     #[arg(short, long)]
     verbose: bool,
-    /// Save the trained model (sufficient statistics) to this file (`coding`
-    /// models only).
-    #[arg(long)]
-    save_model: Option<PathBuf>,
-    /// Predict using a pre-trained model file (skips self-training; uses the
-    /// model's own translation table and feature flags).
-    #[arg(long)]
-    load_model: Option<PathBuf>,
-    /// Metagenomic mode: enable default metagenomic bank settings (GC
-    /// pre-filtering window 0.12 and Empirical Bayes MAP-EM adaptation) on the
-    /// bank given by `--load-bank` or the `STARTLE_BANK` environment variable.
-    #[arg(long)]
-    meta: bool,
-    /// Metagenomic model bank file (plain or gzipped `startle-bank v1`),
-    /// selecting the best model per contig by joint log-likelihood.
-    #[arg(long)]
-    load_bank: Option<PathBuf>,
-    /// With `--meta` or `--load-bank`: evaluate only bank models within this
-    /// GC distance of each contig (always keeping the closest model per
-    /// translation table).
-    #[arg(long)]
-    bank_gc_window: Option<f64>,
-    /// With `--meta` or `--load-bank`: override MAP-EM prior strength in
-    /// effective genes (`0` disables adaptation; omitted under `--meta` uses
-    /// each bank model's data-driven Empirical Bayes prior).
-    #[arg(long)]
-    adapt_prior: Option<f64>,
-    /// In genomics mode on multi-contig inputs: disable per-contig
-    /// heterogeneity detection, host refitting, and James-Stein Empirical Bayes
-    /// adaptation on discordant contigs (use a single pooled model for all
-    /// contigs).
-    #[arg(long)]
-    no_contig_adapt: bool,
-    /// In genomics mode on multi-contig inputs: write per-contig fit and
-    /// heterogeneity diagnostics (Bayes factors, posterior discordance
-    /// probability) to this TSV file.
-    #[arg(long)]
-    contig_stats: Option<PathBuf>,
+    /// Suppress warnings on stderr.
+    #[arg(short, long, conflicts_with = "verbose")]
+    quiet: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ProdigalFormat {
+    Gbk,
+    Gff,
+    Sco,
+}
+
+impl From<ProdigalFormat> for CoordFormat {
+    fn from(f: ProdigalFormat) -> Self {
+        match f {
+            ProdigalFormat::Gbk => CoordFormat::Gbk,
+            ProdigalFormat::Gff => CoordFormat::Gff,
+            ProdigalFormat::Sco => CoordFormat::Sco,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ProdigalMode {
+    Single,
+    #[value(alias = "anon")]
+    Meta,
+}
+
+/// Drop-in Prodigal-compatible CLI (invoked directly when `argv[0]` is `prodigal`).
+#[derive(Parser)]
+#[command(name = "prodigal", version, disable_version_flag = true)]
+struct ProdigalArgs {
+    /// Write protein translations to the selected file.
+    #[arg(short = 'a', value_name = "TRANS_FILE")]
+    proteins: Option<PathBuf>,
+    /// Closed ends: do not allow genes to run off contig edges.
+    #[arg(short = 'c')]
+    closed: bool,
+    /// Write nucleotide sequences of genes to the selected file.
+    #[arg(short = 'd', value_name = "NUC_FILE")]
+    nucleotides: Option<PathBuf>,
+    /// Select coordinate output format (`gbk`, `gff`, or `sco`).
+    #[arg(short = 'f', value_enum, default_value_t = ProdigalFormat::Gbk)]
+    format: ProdigalFormat,
+    /// Translation table (11, 4, 25, or startle extension `11,4`).
+    #[arg(short = 'g', default_value = "11", value_parser = parse_table)]
+    table: Table,
+    /// Input FASTA file (optionally gzipped; default reads from stdin).
+    #[arg(short = 'i', value_name = "INPUT_FILE")]
+    input: Option<PathBuf>,
+    /// Treat runs of N as masked sequence (always enabled in startle).
+    #[arg(short = 'm')]
+    masked: bool,
+    /// Bypass Shine-Dalgarno trainer (accepted for Prodigal compatibility;
+    /// startle's upstream motif model is always data-driven).
+    #[arg(short = 'n')]
+    bypass_sd: bool,
+    /// Coordinate output file (default writes to stdout).
+    #[arg(short = 'o', value_name = "OUTPUT_FILE")]
+    output: Option<PathBuf>,
+    /// Select procedure (`single` or `meta`).
+    #[arg(short = 'p', value_enum, default_value_t = ProdigalMode::Single)]
+    mode: ProdigalMode,
+    /// Run quietly (suppress stderr diagnostics and warnings).
+    #[arg(short = 'q')]
+    quiet: bool,
+    /// Write all potential genes with scores (not yet implemented).
+    #[arg(short = 's', value_name = "START_FILE")]
+    start_file: Option<PathBuf>,
+    /// Write a training model file if it does not exist; otherwise read and use it.
+    #[arg(short = 't', value_name = "TRAINING_FILE")]
+    training_file: Option<PathBuf>,
+    /// Number of threads (accepted for pyrodigal compatibility).
+    #[arg(short = 'j', long = "jobs", value_name = "JOBS")]
+    jobs: Option<usize>,
+    /// Metagenomic model bank for `-p meta` (defaults to `STARTLE_BANK`).
+    #[arg(long = "load-bank", visible_alias = "bank", value_name = "FILE")]
+    bank: Option<PathBuf>,
+    /// Print version number and exit.
+    #[arg(short = 'v', short_alias = 'V', long = "version", action = clap::ArgAction::Version)]
+    version: Option<bool>,
+}
+
+#[derive(Args)]
+struct BankArgs {
+    #[command(subcommand)]
+    command: BankCommand,
+}
+
+#[derive(Subcommand)]
+enum BankCommand {
+    /// Pool clusters of saved `startle-model v1` files into a `startle-bank v1`
+    /// file (gzip-compressed deterministically when `-o` ends in `.gz`).
+    Build {
+        /// Output bank path (`.bank` or `.bank.gz`).
+        #[arg(short, long, value_name = "FILE")]
+        output: PathBuf,
+        /// Two-column tab-separated cluster spec (`cluster_name\tmodel_path`, no header).
+        #[arg(short = 's', long = "spec", value_name = "TSV")]
+        spec: Option<PathBuf>,
+        /// Direct model files (`path` or `cluster_name=path`), combined with `--spec` if given.
+        #[arg(value_name = "MODEL")]
+        models: Vec<String>,
+    },
+    /// Print summary information about a `startle-bank v1` file (plain or gzipped).
+    Info {
+        /// Input bank file.
+        #[arg(value_name = "BANK")]
+        bank: PathBuf,
+    },
+}
+
+fn invoked_as_prodigal() -> bool {
+    std::env::args_os()
+        .next()
+        .and_then(|a| Path::new(&a).file_stem().map(|s| s.to_os_string()))
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("prodigal"))
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
-    let bank_mode = args.meta || args.load_bank.is_some();
-    if [args.save_model.is_some(), args.load_model.is_some(), bank_mode].into_iter().filter(|&x| x).count() > 1 {
-        bail!("--save-model, --load-model and --meta/--load-bank cannot be combined");
+    if invoked_as_prodigal() {
+        return run_prodigal(ProdigalArgs::parse());
     }
-    if (args.load_model.is_some() || bank_mode) && matches!(args.table, Table::Choose11Or4) {
-        bail!("-g 11,4 cannot be combined with --meta, --load-model or --load-bank");
+    match Cli::parse().command {
+        Command::Predict(args) => run_predict(args),
+        Command::Prodigal(args) => run_prodigal(args),
+        Command::Bank(args) => run_bank(args),
+    }
+}
+
+/// The genes of one run, per contig, along with per-contig translation tables
+/// and optional diagnostics.
+struct Calls {
+    genes: Vec<Vec<Gene>>,
+    contig_tables: Vec<u8>,
+    missing: Vec<Vec<StopSite>>,
+    rounds: Vec<predict::Round>,
+    model: Option<TrainedModel>,
+    heterogeneity: Option<startle::heterogeneity::Heterogeneity>,
+    header_comments: Vec<String>,
+    flags: Vec<(String, String)>,
+}
+
+fn run_predict(args: PredictArgs) -> Result<()> {
+    let bank_mode = args.meta || args.bank.is_some();
+    if [args.save_model.is_some(), args.load_model.is_some(), bank_mode].into_iter().filter(|&x| x).count() > 1 {
+        bail!("--save-model, --load-model and --meta/--bank cannot be combined");
+    }
+    if (args.load_model.is_some() || bank_mode) && matches!(args.table, Some(Table::Choose11Or4)) {
+        bail!("-g 11,4 cannot be combined with --meta, --load-model or --bank");
     }
     if bank_mode && args.stops.is_some() {
-        bail!("--meta and --load-bank cannot be combined with --stops");
+        bail!("--meta and --bank cannot be combined with --stops");
     }
-    if matches!(args.table, Table::Choose11Or4) && args.stops.is_some() {
+    if matches!(args.table, Some(Table::Choose11Or4)) && args.stops.is_some() {
         bail!("-g 11,4 cannot be combined with --stops: give the translation table");
     }
     if args.contig_stats.is_some() && (bank_mode || args.load_model.is_some() || args.stops.is_some()) {
         bail!("--contig-stats is only supported in genomics self-training mode");
     }
+
     let mut stops = match &args.stops {
         Some(p) => {
             let f = File::open(p).with_context(|| format!("cannot open {}", p.display()))?;
@@ -177,118 +366,64 @@ fn main() -> Result<()> {
         }
         None => None,
     };
-    let contigs = startle::read_fasta(&args.input)?;
-    let file = File::create(&args.output)
-        .with_context(|| format!("cannot create {}", args.output.display()))?;
-    let mut out = BufWriter::new(file);
-    startle::write_gff_header(&mut out, &contigs)?;
-    // Per contig: the stops given (oracle mode), the genes and the stops that
-    // give none.
+    let input_path = args.input.as_deref().or(args.positional_input.as_deref());
+    let contigs = startle::read_fasta_or_stdin(input_path)?;
     let given: Option<Vec<Vec<StopSite>>> =
         stops.as_mut().map(|s| contigs.iter().map(|c| s.remove(&c.id).unwrap_or_default()).collect());
     let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
-    let (table, Calls { genes, missing, rounds, model, heterogeneity }) = if bank_mode {
-        let bank_path = match &args.load_bank {
-            Some(p) => p.clone(),
-            None => std::env::var_os("STARTLE_BANK")
-                .map(PathBuf::from)
-                .ok_or_else(|| anyhow::anyhow!("--meta requires a model bank: pass --load-bank PATH or set STARTLE_BANK"))?,
-        };
-        let bank = startle::load_bank(&bank_path)?;
-        let defaults = if args.meta { predict::BankOptions::meta_default() } else { predict::BankOptions { adapt_rounds: 3, ..Default::default() } };
-        let (adapt, adapt_prior_genes) = match args.adapt_prior {
-            Some(p) if p <= 0.0 => (false, None),
-            Some(p) => (true, Some(p)),
-            None => (defaults.adapt, defaults.adapt_prior_genes),
-        };
-        let opts = predict::BankOptions {
-            gc_window: args.bank_gc_window.or(defaults.gc_window),
-            adapt,
-            adapt_prior_genes,
-            adapt_rounds: defaults.adapt_rounds,
-            closed: false,
-        };
-        let (pred_genes, choices) = predict::predict_with_bank(&seqs, &bank, opts)?;
-        if args.verbose {
-            for (c, ch) in contigs.iter().zip(&choices) {
-                eprintln!(
-                    "startle: contig={} len={} gc={:.3} model={} table={} model_gc={:.3} dgc={:.3} ll={:.2}",
-                    c.id,
-                    c.seq.len(),
-                    ch.contig_gc,
-                    ch.model_name,
-                    ch.table,
-                    ch.model_gc,
-                    (ch.contig_gc - ch.model_gc).abs(),
-                    ch.log_lik,
-                );
-            }
-        }
-        (0u8, Calls { genes: pred_genes.into_iter().map(unscored).collect(), missing: vec![], rounds: vec![], model: None, heterogeneity: None })
+
+    let calls = if bank_mode {
+        run_bank_mode(&contigs, &seqs, args.bank.as_deref(), args.meta, args.gc_window, args.adapt_prior, args.closed, args.verbose)?
     } else if let Some(path) = &args.load_model {
         let loaded = startle::load_model(path)?;
         let table = loaded.table;
         let (prediction, missing) = match given.as_deref() {
-            None => (predict::predict_with_model(&seqs, &loaded)?, vec![]),
+            None => (predict::predict_with_model_closed(&seqs, &loaded, args.closed)?, vec![]),
             Some(given) => predict::predict_at_stops_with_model(&seqs, given, &loaded)?,
         };
-        (table, Calls { genes: prediction.genes.into_iter().map(unscored).collect(), missing, rounds: vec![], model: None, heterogeneity: None })
+        Calls {
+            genes: prediction.genes.into_iter().map(unscored).collect(),
+            contig_tables: vec![table; contigs.len()],
+            missing,
+            rounds: vec![],
+            model: None,
+            heterogeneity: None,
+            header_comments: vec![],
+            flags: vec![],
+        }
     } else {
-        match args.table {
-            Table::Fixed(id) => (id, call_genes(&args, &GeneticCode::new(id)?, &seqs, given.as_deref())),
-            Table::Choose11Or4 => {
-                // Table 4 is called only if the table-11 call's 3' ends choose it.
-                let calls_11 = call_genes(&args, &GeneticCode::new(11)?, &seqs, None);
-                let choice = startle::recoding::choose_11_or_4(&seqs, &calls_11.genes);
-                let density_11 = startle::coding_density(&seqs, &calls_11.genes);
-                let (calls, density_4) = if choice.table == 4 {
-                    let calls_4 = call_genes(&args, &GeneticCode::new(4)?, &seqs, None);
-                    let d = startle::coding_density(&seqs, &calls_4.genes);
-                    (calls_4, format!("{d:.4}"))
-                } else {
-                    (calls_11, "NA".to_string())
-                };
-                let note = format!(
-                    "translation table {} chosen from 11,4: {} density_11={density_11:.4} density_4={density_4}",
-                    choice.table,
-                    choice.describe()
-                );
-                writeln!(out, "# startle: {note}")?;
-                if args.verbose {
-                    eprintln!("startle: {note}");
-                }
-                if choice.mixed {
-                    flag(
-                        &mut out,
-                        "mixed_code",
-                        &format!(
-                            "coding continues past TGA on part of the genome only (posterior share of bases {:.3}): \
-                             genes called with table {}, that of the majority",
-                            choice.evidence.mixed_share_4, choice.table
-                        ),
-                    )?;
-                }
-                (choice.table, calls)
+        // Default to `-g 11,4` in genomics self-training mode, and `-g 11` for
+        // baselines and oracle-stop mode unless `-g` was explicitly specified.
+        let table = args.table.unwrap_or_else(|| {
+            if args.model.is_baseline() || given.is_some() {
+                Table::Fixed(11)
+            } else {
+                Table::Choose11Or4
             }
-        }
+        });
+        let gopts = predict::GenomicsOptions {
+            check_contigs: !args.no_contig_adapt || args.contig_stats.is_some(),
+            adapt_contigs: !args.no_contig_adapt,
+            closed: args.closed,
+        };
+        run_genomics_mode(args.model, table, &seqs, given.as_deref(), args.max_rounds as usize, gopts, args.verbose)?
     };
-    if let Some(het) = &heterogeneity {
-        let n_disc = het.contigs.iter().filter(|c| c.p_discordant > 0.5).count();
-        let n_adapt = het.contigs.iter().filter(|c| c.adapted).count();
-        if het.genome_log_bf > 0.0 && n_disc > 0 {
-            flag(
-                &mut out,
-                "heterogeneous_contigs",
-                &format!(
-                    "{n_disc}/{} contigs ({:.1}% of bases) do not match the bulk genome model \
-                     (genome log-BF {:+.1}, {n_adapt} adapted)",
-                    het.contigs.len(),
-                    100.0 * het.discordant_base_share,
-                    het.genome_log_bf,
-                ),
-            )?;
+
+    if let Some(path) = &args.save_model {
+        let trained = calls
+            .model
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("--save-model requires a self-trained coding model"))?;
+        startle::save_model(trained, path)?;
+    }
+
+    if args.verbose {
+        for (i, r) in calls.rounds.iter().enumerate() {
+            eprintln!("startle: {}", describe_round(i + 1, r));
         }
-        if args.verbose {
+        if let Some(het) = &calls.heterogeneity {
+            let n_disc = het.contigs.iter().filter(|c| c.p_discordant > 0.5).count();
+            let n_adapt = het.contigs.iter().filter(|c| c.adapted).count();
             eprintln!(
                 "startle: heterogeneity: genome_log_bf={:+.1} discordant={n_disc}/{} ({:.1}% of bases, {n_adapt} adapted)",
                 het.genome_log_bf,
@@ -304,44 +439,498 @@ fn main() -> Result<()> {
                 }
             }
         }
+    }
+
+    let mut flags = calls.flags;
+    if let Some(het) = &calls.heterogeneity {
+        let n_disc = het.contigs.iter().filter(|c| c.p_discordant > 0.5).count();
+        let n_adapt = het.contigs.iter().filter(|c| c.adapted).count();
+        if het.genome_log_bf > 0.0 && n_disc > 0 {
+            flags.push((
+                "heterogeneous_contigs".to_string(),
+                format!(
+                    "{n_disc}/{} contigs ({:.1}% of bases) do not match the bulk genome model \
+                     (genome log-BF {:+.1}, {n_adapt} adapted)",
+                    het.contigs.len(),
+                    100.0 * het.discordant_base_share,
+                    het.genome_log_bf,
+                ),
+            ));
+        }
         if let Some(path) = &args.contig_stats {
-            let f = File::create(path).with_context(|| format!("cannot create {}", path.display()))?;
-            let mut w = BufWriter::new(f);
-            writeln!(w, "contig\tlen\tgc\tgenes\tcoding_density\tbf_comp\tbf_coding\tbf_start\tlog_bf\tp_discordant\tadapted")?;
-            for (c, fit) in contigs.iter().zip(&het.contigs) {
-                writeln!(
-                    w,
-                    "{}\t{}\t{:.4}\t{}\t{:.4}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.4}\t{}",
-                    c.id,
-                    fit.len,
-                    fit.gc,
-                    fit.genes,
-                    fit.coding_density,
-                    fit.bf_comp,
-                    fit.bf_coding,
-                    fit.bf_start,
-                    fit.log_bf,
-                    fit.p_discordant,
-                    u8::from(fit.adapted),
+            write_contig_stats(path, &contigs, het)?;
+        }
+    }
+
+    if !args.quiet {
+        for (name, msg) in &flags {
+            eprintln!("startle: warning: flag {name}: {msg}");
+        }
+    }
+
+    // Write GFF if explicitly requested OR if no other output flag was given.
+    let any_output = args.gff.is_some()
+        || args.faa.is_some()
+        || args.fna.is_some()
+        || args.contig_stats.is_some()
+        || args.save_model.is_some();
+    if args.gff.is_some() || !any_output {
+        let mut out = startle::create_output(args.gff.as_deref())?;
+        startle::write_gff_header(&mut out, &contigs)?;
+        for note in &calls.header_comments {
+            writeln!(out, "# startle: {note}")?;
+        }
+        for (name, msg) in &flags {
+            writeln!(out, "# startle: flag {name}: {msg}")?;
+        }
+        for (i, c) in contigs.iter().enumerate() {
+            startle::write_gff_genes(&mut out, &c.id, &calls.genes[i])?;
+        }
+        out.flush()?;
+    }
+
+    if let Some(faa_path) = &args.faa {
+        write_faa(faa_path, &contigs, &calls.genes, &calls.contig_tables, !args.no_stop_codon)?;
+    }
+    if let Some(fna_path) = &args.fna {
+        write_fna(fna_path, &contigs, &calls.genes)?;
+    }
+
+    if !args.quiet {
+        warn_unmatched_stops(&contigs, &calls.missing, &calls.contig_tables, stops.as_ref());
+    }
+    Ok(())
+}
+
+fn run_prodigal(args: ProdigalArgs) -> Result<()> {
+    if args.start_file.is_some() {
+        bail!("-s (start score dump) is not yet implemented in startle prodigal");
+    }
+    if args.bypass_sd && !args.quiet {
+        eprintln!("startle: note: -n is ignored (startle's upstream motif model is always data-driven)");
+    }
+    if let Some(j) = args.jobs
+        && j > 1
+        && !args.quiet
+    {
+        eprintln!("startle: note: -j {j} accepted; running single-threaded");
+    }
+    if matches!(args.mode, ProdigalMode::Meta) && args.training_file.is_some() {
+        bail!("-t cannot be combined with -p meta");
+    }
+
+    let contigs = startle::read_fasta_or_stdin(args.input.as_deref())?;
+    let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
+
+    let (calls, run_type, train_only) = match args.mode {
+        ProdigalMode::Meta => {
+            let calls = run_bank_mode(&contigs, &seqs, args.bank.as_deref(), true, None, None, args.closed, false)?;
+            (calls, "Metagenomic", false)
+        }
+        ProdigalMode::Single => {
+            if let Some(tpath) = &args.training_file
+                && tpath.exists()
+            {
+                let loaded = startle::load_model(tpath)?;
+                let table = loaded.table;
+                let pred = predict::predict_with_model_closed(&seqs, &loaded, args.closed)?;
+                let calls = Calls {
+                    genes: pred.genes.into_iter().map(unscored).collect(),
+                    contig_tables: vec![table; contigs.len()],
+                    missing: vec![],
+                    rounds: vec![],
+                    model: None,
+                    heterogeneity: None,
+                    header_comments: vec![],
+                    flags: vec![],
+                };
+                (calls, "Single", false)
+            } else {
+                let gopts = predict::GenomicsOptions {
+                    check_contigs: true,
+                    adapt_contigs: true,
+                    closed: args.closed,
+                };
+                let calls = run_genomics_mode(
+                    Model::Default,
+                    args.table,
+                    &seqs,
+                    None,
+                    predict::DEFAULT_MAX_ROUNDS,
+                    gopts,
+                    false,
                 )?;
+                let mut only_train = false;
+                if let Some(tpath) = &args.training_file {
+                    let trained = calls
+                        .model
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("training failed to produce a model"))?;
+                    startle::save_model(trained, tpath)?;
+                    only_train = args.output.is_none() && args.proteins.is_none() && args.nucleotides.is_none();
+                }
+                (calls, "Single", only_train)
             }
-            w.flush()?;
+        }
+    };
+
+    if train_only {
+        return Ok(());
+    }
+
+    if !args.quiet {
+        for (name, msg) in &calls.flags {
+            eprintln!("startle: warning: flag {name}: {msg}");
         }
     }
-    if let Some(path) = &args.save_model {
-        let trained = model.as_ref().ok_or_else(|| anyhow::anyhow!("--save-model requires a self-trained coding model"))?;
-        startle::save_model(trained, path)?;
-    }
-    if args.verbose {
-        for (i, r) in rounds.iter().enumerate() {
-            eprintln!("startle: {}", describe_round(i + 1, r));
+
+    // Coordinate output: Prodigal always writes coordinates (to `-o` or stdout).
+    let fmt: CoordFormat = args.format.into();
+    let mut out = startle::create_output(args.output.as_deref())?;
+    match fmt {
+        CoordFormat::Gff => {
+            startle::write_gff_header(&mut out, &contigs)?;
+            for note in &calls.header_comments {
+                writeln!(out, "# startle: {note}")?;
+            }
+            for (name, msg) in &calls.flags {
+                writeln!(out, "# startle: flag {name}: {msg}")?;
+            }
+            for (i, c) in contigs.iter().enumerate() {
+                startle::write_gff_genes(&mut out, &c.id, &calls.genes[i])?;
+            }
+        }
+        CoordFormat::Sco => {
+            for (i, c) in contigs.iter().enumerate() {
+                let tbl = calls.contig_tables.get(i).copied().unwrap_or(11);
+                startle::write_sco(&mut out, c, i + 1, &calls.genes[i], tbl, run_type)?;
+            }
+        }
+        CoordFormat::Gbk => {
+            for (i, c) in contigs.iter().enumerate() {
+                let tbl = calls.contig_tables.get(i).copied().unwrap_or(11);
+                startle::write_gbk(&mut out, c, i + 1, &calls.genes[i], tbl, run_type)?;
+            }
         }
     }
+    out.flush()?;
+
+    if let Some(faa_path) = &args.proteins {
+        write_faa(faa_path, &contigs, &calls.genes, &calls.contig_tables, true)?;
+    }
+    if let Some(fna_path) = &args.nucleotides {
+        write_fna(fna_path, &contigs, &calls.genes)?;
+    }
+    Ok(())
+}
+
+fn run_bank(args: BankArgs) -> Result<()> {
+    match args.command {
+        BankCommand::Build { output, spec, models } => {
+            if spec.is_none() && models.is_empty() {
+                bail!("provide --spec CLUSTER_SPEC.tsv and/or model file paths");
+            }
+            let mut clusters: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+            if let Some(spec_path) = &spec {
+                let f = File::open(spec_path).with_context(|| format!("cannot open {}", spec_path.display()))?;
+                for (i, line) in BufReader::new(f).lines().enumerate() {
+                    let line = line?;
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    let parts: Vec<&str> = line.split('\t').collect();
+                    if parts.len() != 2 {
+                        bail!("{}:{}: expected 2 tab-separated fields (cluster_name\\tmodel_path)", spec_path.display(), i + 1);
+                    }
+                    clusters.entry(parts[0].to_string()).or_default().push(PathBuf::from(parts[1]));
+                }
+            }
+            for item in &models {
+                let (name, path) = match item.split_once('=') {
+                    Some((k, v)) if !k.is_empty() && !v.is_empty() => (k.to_string(), PathBuf::from(v)),
+                    _ => {
+                        let p = PathBuf::from(item);
+                        let stem = p
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .ok_or_else(|| anyhow::anyhow!("cannot derive cluster name from {item:?}"))?
+                            .to_string();
+                        (stem, p)
+                    }
+                };
+                clusters.entry(name).or_default().push(path);
+            }
+            if clusters.is_empty() {
+                bail!("no models specified for bank");
+            }
+            let mut bank_models = Vec::with_capacity(clusters.len());
+            for (name, paths) in clusters {
+                let loaded: Vec<TrainedModel> = paths.iter().map(|p| startle::load_model(p)).collect::<Result<_>>()?;
+                let pooled = TrainedModel::pool(&loaded).with_context(|| format!("pooling cluster {name}"))?;
+                bank_models.push((name, pooled));
+            }
+            let bank = TrainedBank { models: bank_models };
+            startle::save_bank(&bank, &output)?;
+            eprintln!("startle: wrote {} cluster models to {}", bank.models.len(), output.display());
+            Ok(())
+        }
+        BankCommand::Info { bank } => {
+            let loaded = startle::load_bank(&bank)?;
+            let mut out = BufWriter::new(std::io::stdout());
+            writeln!(out, "name\ttable\tgc\tn_genes\teb_hex\teb_starts\teb_ctx\teb_struct")?;
+            for (name, m) in &loaded.models {
+                match m.eb_prior {
+                    Some(eb) => writeln!(
+                        out,
+                        "{name}\t{}\t{:.4}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.1}",
+                        m.table, m.gc(), m.n_genes(), eb.hexamer_transitions, eb.starts_genes, eb.context_genes, eb.structure_genes
+                    )?,
+                    None => writeln!(out, "{name}\t{}\t{:.4}\t{}\tNA\tNA\tNA\tNA", m.table, m.gc(), m.n_genes())?,
+                }
+            }
+            out.flush()?;
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bank_mode(
+    contigs: &[Contig],
+    seqs: &[&[u8]],
+    bank_opt: Option<&Path>,
+    use_meta_defaults: bool,
+    gc_window: Option<f64>,
+    adapt_prior: Option<f64>,
+    closed: bool,
+    verbose: bool,
+) -> Result<Calls> {
+    let bank_path = match bank_opt {
+        Some(p) => p.to_path_buf(),
+        None => std::env::var_os("STARTLE_BANK")
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("metagenomic mode requires a model bank: pass --bank/--load-bank PATH or set STARTLE_BANK"))?,
+    };
+    let bank = startle::load_bank(&bank_path)?;
+    let defaults = if use_meta_defaults {
+        predict::BankOptions::meta_default()
+    } else {
+        predict::BankOptions { adapt_rounds: 3, ..Default::default() }
+    };
+    let (adapt, adapt_prior_genes) = match adapt_prior {
+        Some(p) if p <= 0.0 => (false, None),
+        Some(p) => (true, Some(p)),
+        None => (defaults.adapt, defaults.adapt_prior_genes),
+    };
+    let opts = predict::BankOptions {
+        gc_window: gc_window.or(defaults.gc_window),
+        adapt,
+        adapt_prior_genes,
+        adapt_rounds: defaults.adapt_rounds,
+        closed,
+    };
+    let (pred_genes, choices) = predict::predict_with_bank(seqs, &bank, opts)?;
+    if verbose {
+        for (c, ch) in contigs.iter().zip(&choices) {
+            eprintln!(
+                "startle: contig={} len={} gc={:.3} model={} table={} model_gc={:.3} dgc={:.3} ll={:.2}",
+                c.id,
+                c.seq.len(),
+                ch.contig_gc,
+                ch.model_name,
+                ch.table,
+                ch.model_gc,
+                (ch.contig_gc - ch.model_gc).abs(),
+                ch.log_lik,
+            );
+        }
+    }
+    let contig_tables = choices.iter().map(|ch| ch.table).collect();
+    Ok(Calls {
+        genes: pred_genes.into_iter().map(unscored).collect(),
+        contig_tables,
+        missing: vec![],
+        rounds: vec![],
+        model: None,
+        heterogeneity: None,
+        header_comments: vec![],
+        flags: vec![],
+    })
+}
+
+fn run_genomics_mode(
+    model: Model,
+    table: Table,
+    seqs: &[&[u8]],
+    given: Option<&[Vec<StopSite>]>,
+    max_rounds: usize,
+    gopts: predict::GenomicsOptions,
+    verbose: bool,
+) -> Result<Calls> {
+    match table {
+        Table::Fixed(id) => Ok(call_genes(model, &GeneticCode::new(id)?, seqs, given, max_rounds, gopts)),
+        Table::Choose11Or4 => {
+            let calls_11 = call_genes(model, &GeneticCode::new(11)?, seqs, None, max_rounds, gopts);
+            let choice = startle::recoding::choose_11_or_4(seqs, &calls_11.genes);
+            let density_11 = startle::coding_density(seqs, &calls_11.genes);
+            let (mut calls, density_4) = if choice.table == 4 {
+                let calls_4 = call_genes(model, &GeneticCode::new(4)?, seqs, None, max_rounds, gopts);
+                let d = startle::coding_density(seqs, &calls_4.genes);
+                (calls_4, format!("{d:.4}"))
+            } else {
+                (calls_11, "NA".to_string())
+            };
+            let note = format!(
+                "translation table {} chosen from 11,4: {} density_11={density_11:.4} density_4={density_4}",
+                choice.table,
+                choice.describe()
+            );
+            calls.header_comments.push(note.clone());
+            if verbose {
+                eprintln!("startle: {note}");
+            }
+            if choice.mixed {
+                calls.flags.push((
+                    "mixed_code".to_string(),
+                    format!(
+                        "coding continues past TGA on part of the genome only (posterior share of bases {:.3}): \
+                         genes called with table {}, that of the majority",
+                        choice.evidence.mixed_share_4, choice.table
+                    ),
+                ));
+            }
+            Ok(calls)
+        }
+    }
+}
+
+fn call_genes(
+    model: Model,
+    code: &GeneticCode,
+    seqs: &[&[u8]],
+    given: Option<&[Vec<StopSite>]>,
+    max_rounds: usize,
+    gopts: predict::GenomicsOptions,
+) -> Calls {
+    let table = code.id;
+    match model {
+        Model::Longest | Model::Atg => {
+            let rule = if matches!(model, Model::Longest) { StartRule::Longest } else { StartRule::Atg };
+            let (genes, missing) = match given {
+                None => (
+                    seqs.iter()
+                        .map(|s| {
+                            let mut gs = baseline::predict(s, code, rule);
+                            if gopts.closed {
+                                gs.retain(|g| !g.partial_5p && !g.partial_3p);
+                            }
+                            gs
+                        })
+                        .collect(),
+                    vec![],
+                ),
+                Some(given) => {
+                    seqs.iter().zip(given).map(|(s, g)| baseline::predict_at_stops(s, code, rule, g)).unzip()
+                }
+            };
+            Calls {
+                genes,
+                contig_tables: vec![table; seqs.len()],
+                missing,
+                rounds: vec![],
+                model: None,
+                heterogeneity: None,
+                header_comments: vec![],
+                flags: vec![],
+            }
+        }
+        _ => {
+            let features = model.features();
+            let (prediction, missing) = match given {
+                None => (predict::predict_with_options(seqs, code, features, max_rounds, gopts), vec![]),
+                Some(given) => predict::predict_at_stops(seqs, code, given, features, max_rounds),
+            };
+            Calls {
+                genes: prediction.genes.into_iter().map(unscored).collect(),
+                contig_tables: vec![table; seqs.len()],
+                missing,
+                rounds: prediction.rounds,
+                model: prediction.model,
+                heterogeneity: prediction.heterogeneity,
+                header_comments: vec![],
+                flags: vec![],
+            }
+        }
+    }
+}
+
+fn write_faa(
+    path: &Path,
+    contigs: &[Contig],
+    genes: &[Vec<Gene>],
+    contig_tables: &[u8],
+    include_stop: bool,
+) -> Result<()> {
+    let mut out = startle::create_output(Some(path))?;
+    let mut codes: BTreeMap<u8, GeneticCode> = BTreeMap::new();
+    for (i, c) in contigs.iter().enumerate() {
+        let tbl = contig_tables.get(i).copied().unwrap_or(11);
+        let code = match codes.entry(tbl) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => e.insert(GeneticCode::new(tbl)?),
+        };
+        startle::write_proteins(&mut out, c, i + 1, &genes[i], code, include_stop)?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn write_fna(path: &Path, contigs: &[Contig], genes: &[Vec<Gene>]) -> Result<()> {
+    let mut out = startle::create_output(Some(path))?;
+    for (i, c) in contigs.iter().enumerate() {
+        startle::write_nucleotides(&mut out, c, i + 1, &genes[i])?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn write_contig_stats(path: &Path, contigs: &[Contig], het: &startle::heterogeneity::Heterogeneity) -> Result<()> {
+    let mut w = startle::create_output(Some(path))?;
+    writeln!(w, "contig\tlen\tgc\tgenes\tcoding_density\tbf_comp\tbf_coding\tbf_start\tlog_bf\tp_discordant\tadapted")?;
+    for (c, fit) in contigs.iter().zip(&het.contigs) {
+        writeln!(
+            w,
+            "{}\t{}\t{:.4}\t{}\t{:.4}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.4}\t{}",
+            c.id,
+            fit.len,
+            fit.gc,
+            fit.genes,
+            fit.coding_density,
+            fit.bf_comp,
+            fit.bf_coding,
+            fit.bf_start,
+            fit.log_bf,
+            fit.p_discordant,
+            u8::from(fit.adapted),
+        )?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+fn warn_unmatched_stops(
+    contigs: &[Contig],
+    missing: &[Vec<StopSite>],
+    contig_tables: &[u8],
+    extra: Option<&std::collections::HashMap<String, Vec<StopSite>>>,
+) {
     let mut unmatched = 0;
     for (i, c) in contigs.iter().enumerate() {
         if let Some(s) = missing.get(i).and_then(|m| m.first()) {
+            let tbl = contig_tables.get(i).copied().unwrap_or(11);
             eprintln!(
-                "startle: warning: {} stop(s) on {} give no gene (no stop codon there in table {table}, \
+                "startle: warning: {} stop(s) on {} give no gene (no stop codon there in table {tbl}, \
                  or no start codon upstream), e.g. {} {}",
                 missing[i].len(),
                 c.id,
@@ -350,10 +939,8 @@ fn main() -> Result<()> {
             );
             unmatched += missing[i].len();
         }
-        startle::write_gff_genes(&mut out, &c.id, &genes[i])?;
     }
-    out.flush()?;
-    if let Some(stops) = &stops {
+    if let Some(stops) = extra {
         let mut ids: Vec<_> = stops.keys().collect();
         ids.sort();
         for id in ids {
@@ -362,82 +949,6 @@ fn main() -> Result<()> {
         }
         if unmatched > 0 {
             eprintln!("startle: warning: {unmatched} stop(s) in total give no gene");
-        }
-    }
-    Ok(())
-}
-
-/// The genes of one run, per contig, with the given stops that give none
-/// (oracle mode) and the self-training rounds (`coding` models).
-struct Calls {
-    genes: Vec<Vec<Gene>>,
-    missing: Vec<Vec<StopSite>>,
-    rounds: Vec<predict::Round>,
-    model: Option<startle::TrainedModel>,
-    heterogeneity: Option<startle::heterogeneity::Heterogeneity>,
-}
-
-/// Call genes with the model chosen on the command line, in full mode or,
-/// with `given` stops, in oracle mode.
-fn call_genes(args: &Args, code: &GeneticCode, seqs: &[&[u8]], given: Option<&[Vec<StopSite>]>) -> Calls {
-    match args.model {
-        Model::Coding
-        | Model::CodingStart
-        | Model::CodingStartContext
-        | Model::CodingStartContextMix
-        | Model::CodingStartContextMixLength
-        | Model::CodingStartContextMixLengthBeta
-        | Model::CodingStartContextMixLengthBetaSeed
-        | Model::CodingStartContextMixLengthBetaSeedOverlap
-        | Model::CodingStartContextMixLengthBetaSeedOverlapGen
-        | Model::CodingStartContextMixLengthBetaSeedOverlapGenStopfree => {
-            use Model::*;
-            let m = args.model;
-            let stopfree = matches!(m, CodingStartContextMixLengthBetaSeedOverlapGenStopfree);
-            let generative = stopfree || matches!(m, CodingStartContextMixLengthBetaSeedOverlapGen);
-            let any_overlap = generative || matches!(m, CodingStartContextMixLengthBetaSeedOverlap);
-            let seed = any_overlap || matches!(m, CodingStartContextMixLengthBetaSeed);
-            let beta = seed || matches!(m, CodingStartContextMixLengthBeta);
-            let length = beta || matches!(m, CodingStartContextMixLength);
-            let mix = length || matches!(m, CodingStartContextMix);
-            let features = predict::Features {
-                start_prior: !matches!(m, Coding),
-                context: mix || matches!(m, CodingStartContext),
-                context_mix: mix,
-                length,
-                adjacency: beta,
-                seed_coding: seed,
-                any_overlap,
-                generative,
-                stopfree,
-            };
-            let max_rounds = args.max_rounds as usize;
-            let gopts = predict::GenomicsOptions {
-                check_contigs: !args.no_contig_adapt || args.contig_stats.is_some(),
-                adapt_contigs: !args.no_contig_adapt,
-                closed: false,
-            };
-            let (prediction, missing) = match given {
-                None => (predict::predict_with_options(seqs, code, features, max_rounds, gopts), vec![]),
-                Some(given) => predict::predict_at_stops(seqs, code, given, features, max_rounds),
-            };
-            Calls {
-                genes: prediction.genes.into_iter().map(unscored).collect(),
-                missing,
-                rounds: prediction.rounds,
-                model: prediction.model,
-                heterogeneity: prediction.heterogeneity,
-            }
-        }
-        Model::Longest | Model::Atg => {
-            let rule = if matches!(args.model, Model::Longest) { StartRule::Longest } else { StartRule::Atg };
-            let (genes, missing) = match given {
-                None => (seqs.iter().map(|s| baseline::predict(s, code, rule)).collect(), vec![]),
-                Some(given) => {
-                    seqs.iter().zip(given).map(|(s, g)| baseline::predict_at_stops(s, code, rule, g)).unzip()
-                }
-            };
-            Calls { genes, missing, rounds: vec![], model: None, heterogeneity: None }
         }
     }
 }
@@ -498,14 +1009,6 @@ fn describe_beta(b: &startle::adjacency::Adjacency) -> String {
     } else {
         String::new()
     }
-}
-
-/// Flag the genome: a `# startle: flag <name>: <message>` line in the GFF
-/// and a warning on stderr.
-fn flag(out: &mut impl Write, name: &str, message: &str) -> Result<()> {
-    writeln!(out, "# startle: flag {name}: {message}")?;
-    eprintln!("startle: warning: flag {name}: {message}");
-    Ok(())
 }
 
 fn unscored(genes: Vec<predict::Scored>) -> Vec<Gene> {
