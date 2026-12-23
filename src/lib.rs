@@ -17,6 +17,7 @@ pub mod heterogeneity;
 pub mod length;
 pub mod model;
 pub mod orfs;
+pub mod output;
 pub mod overlap;
 pub mod predict;
 pub mod recoding;
@@ -33,6 +34,7 @@ pub use baseline::Gene;
 pub use code::{GeneticCode, SUPPORTED_TABLES};
 pub use model::{TrainedBank, TrainedModel};
 pub use orfs::{StopSite, Strand};
+pub use output::{CoordFormat, write_gbk, write_gff_genes, write_gff_header, write_nucleotides, write_proteins, write_sco};
 
 /// One input sequence (contig, chromosome or plasmid).
 pub struct Contig {
@@ -102,10 +104,54 @@ pub fn load_model(path: &Path) -> Result<TrainedModel> {
     TrainedModel::from_reader(BufReader::new(file)).with_context(|| format!("invalid model {}", path.display()))
 }
 
-/// Write a model bank to `path`.
+/// Read all records of a FASTA file (optionally gzipped), or stdin when `path`
+/// is `None` or `"-"`.
+pub fn read_fasta_or_stdin(path: Option<&Path>) -> Result<Vec<Contig>> {
+    match path {
+        Some(p) if p != Path::new("-") => read_fasta(p),
+        _ => {
+            let mut reader = needletail::parse_fastx_stdin().context("cannot read FASTA from stdin")?;
+            let mut contigs = Vec::new();
+            while let Some(record) = reader.next() {
+                let record = record.context("invalid FASTA record on stdin")?;
+                let header = String::from_utf8_lossy(record.id());
+                let id = header.split_whitespace().next().unwrap_or("").to_string();
+                if id.is_empty() {
+                    bail!("record with an empty identifier on stdin");
+                }
+                let seq = record.seq().to_ascii_uppercase();
+                contigs.push(Contig { id, seq });
+            }
+            Ok(contigs)
+        }
+    }
+}
+
+/// Open an output writer for `path`: writes to stdout when `path` is `None` or
+/// `"-"`, gzip-compresses (with deterministic `mtime = 0`) when the filename
+/// ends in `.gz`, and writes plain buffered text otherwise.
+pub fn create_output(path: Option<&Path>) -> Result<Box<dyn Write>> {
+    match path {
+        None => Ok(Box::new(BufWriter::new(std::io::stdout()))),
+        Some(p) if p == Path::new("-") => Ok(Box::new(BufWriter::new(std::io::stdout()))),
+        Some(p) => {
+            let file = File::create(p).with_context(|| format!("cannot create {}", p.display()))?;
+            if p.extension().is_some_and(|e| e == "gz") {
+                let gz = flate2::GzBuilder::new()
+                    .mtime(0)
+                    .write(file, flate2::Compression::default());
+                Ok(Box::new(BufWriter::new(gz)))
+            } else {
+                Ok(Box::new(BufWriter::new(file)))
+            }
+        }
+    }
+}
+
+/// Write a model bank to `path` (deterministic gzip with `mtime = 0` when the
+/// path ends with `.gz`).
 pub fn save_bank(bank: &TrainedBank, path: &Path) -> Result<()> {
-    let file = File::create(path).with_context(|| format!("cannot create {}", path.display()))?;
-    let mut w = BufWriter::new(file);
+    let mut w = create_output(Some(path))?;
     bank.to_writer(&mut w)?;
     w.flush()?;
     Ok(())
@@ -146,37 +192,6 @@ pub fn read_stops<R: std::io::Read>(input: R) -> Result<HashMap<String, Vec<Stop
         out.entry(seqid.to_string()).or_default().push(StopSite { strand, pos });
     }
     Ok(out)
-}
-
-/// Write the GFF3 header (version and one sequence-region per contig).
-pub fn write_gff_header<W: Write>(out: &mut W, contigs: &[Contig]) -> Result<()> {
-    writeln!(out, "##gff-version 3")?;
-    for c in contigs {
-        writeln!(out, "##sequence-region {} 1 {}", c.id, c.seq.len())?;
-    }
-    Ok(())
-}
-
-/// Write the genes of one contig as GFF3 `CDS` lines: 1-based inclusive
-/// coordinates including the stop codon, IDs `<contig>_<n>` (n from 1, in the
-/// order given) and Prodigal-style `partial=XY` and `start_type` attributes
-/// (`Edge` for 5'-partial genes).
-pub fn write_gff_genes<W: Write>(out: &mut W, contig_id: &str, genes: &[Gene]) -> Result<()> {
-    for (i, g) in genes.iter().enumerate() {
-        let (pl, pr) = g.partial_left_right();
-        let start_type = g.start_codon.map_or("Edge", |c| c.as_str());
-        writeln!(
-            out,
-            "{contig_id}\tstartle\tCDS\t{}\t{}\t.\t{}\t0\tID={contig_id}_{};partial={}{};start_type={start_type}",
-            g.left + 1,
-            g.right,
-            g.strand.as_str(),
-            i + 1,
-            pl as u8,
-            pr as u8,
-        )?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

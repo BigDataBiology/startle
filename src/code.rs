@@ -25,21 +25,35 @@ impl StartCodon {
     }
 }
 
+/// Standard bacterial/archaeal (table 11) amino acids indexed by 2-bit codon
+/// `0..64` (A=0, C=1, G=2, T=3, first base most significant).
+const TABLE_11_AA: &[u8; 64] = b"KNKNTTTTRSRSIIMIQHQHPPPPRRRRLLLL\
+                                 EDEDAAAAGGGGVVVV*Y*YSSSS*CWCLFLF";
+
+/// Table 4 (Mycoplasma/Spiroplasma): TGA = Trp (`W`).
+const TABLE_4_AA: &[u8; 64] = b"KNKNTTTTRSRSIIMIQHQHPPPPRRRRLLLL\
+                                EDEDAAAAGGGGVVVV*Y*YSSSSWCWCLFLF";
+
+/// Table 25 (Candidate Division SR1 / Gracilibacteria): TGA = Gly (`G`).
+const TABLE_25_AA: &[u8; 64] = b"KNKNTTTTRSRSIIMIQHQHPPPPRRRRLLLL\
+                                 EDEDAAAAGGGGVVVV*Y*YSSSSGCWCLFLF";
+
 struct TableDef {
     id: u8,
     stops: &'static [&'static [u8; 3]],
     starts: &'static [(&'static [u8; 3], StartCodon)],
+    aa: &'static [u8; 64],
 }
 
 const CANONICAL_STARTS: &[(&[u8; 3], StartCodon)] =
     &[(b"ATG", StartCodon::Atg), (b"GTG", StartCodon::Gtg), (b"TTG", StartCodon::Ttg)];
 
 const TABLES: &[TableDef] = &[
-    TableDef { id: 11, stops: &[b"TAA", b"TAG", b"TGA"], starts: CANONICAL_STARTS },
+    TableDef { id: 11, stops: &[b"TAA", b"TAG", b"TGA"], starts: CANONICAL_STARTS, aa: TABLE_11_AA },
     // TGA = Trp (Mycoplasma, Spiroplasma).
-    TableDef { id: 4, stops: &[b"TAA", b"TAG"], starts: CANONICAL_STARTS },
+    TableDef { id: 4, stops: &[b"TAA", b"TAG"], starts: CANONICAL_STARTS, aa: TABLE_4_AA },
     // TGA = Gly (SR1, Gracilibacteria).
-    TableDef { id: 25, stops: &[b"TAA", b"TAG"], starts: CANONICAL_STARTS },
+    TableDef { id: 25, stops: &[b"TAA", b"TAG"], starts: CANONICAL_STARTS, aa: TABLE_25_AA },
 ];
 
 /// Translation tables accepted on the command line.
@@ -126,10 +140,12 @@ impl Encoded {
 }
 
 /// A translation table, with per-codon lookups.
+#[derive(Clone, Debug)]
 pub struct GeneticCode {
     pub id: u8,
     stop: [bool; 64],
     start: [Option<StartCodon>; 64],
+    aa: [u8; 64],
 }
 
 impl GeneticCode {
@@ -145,7 +161,7 @@ impl GeneticCode {
         for (c, kind) in def.starts {
             start[codon_index(&c[..], 0).expect("table codons are ACGT")] = Some(*kind);
         }
-        Ok(GeneticCode { id, stop, start })
+        Ok(GeneticCode { id, stop, start, aa: *def.aa })
     }
 
     /// Is the codon at `seq[i..i + 3]` a stop?
@@ -176,6 +192,39 @@ impl GeneticCode {
     #[inline]
     pub fn is_start(&self, c: usize) -> bool {
         self.start[c].is_some()
+    }
+
+    /// Translate codon index `c` (0..64) to its IUPAC one-letter amino acid
+    /// (or `b'*'` for a stop codon).
+    #[inline]
+    pub fn translate_codon(&self, c: usize) -> u8 {
+        self.aa[c]
+    }
+
+    /// Translate a 5'→3' coding nucleotide sequence `cds` (upper-case ACGT/N).
+    ///
+    /// Follows Prodigal's convention:
+    /// - If `!partial_5p`, the first codon is translated as initiator `M` when
+    ///   it is a valid start codon in this table;
+    /// - Ambiguous codons translate to `X`;
+    /// - Trailing stop codons are written as `*` when `include_stop` is true,
+    ///   and omitted when `include_stop` is false.
+    pub fn translate_cds(&self, cds: &[u8], partial_5p: bool, include_stop: bool) -> String {
+        let n_codons = cds.len() / 3;
+        let mut out = String::with_capacity(n_codons);
+        for k in 0..n_codons {
+            let i = k * 3;
+            let aa = match codon_index(cds, i) {
+                Some(c) if k == 0 && !partial_5p && self.is_start(c) => b'M',
+                Some(c) => self.aa[c],
+                None => b'X',
+            };
+            if k + 1 == n_codons && aa == b'*' && !include_stop {
+                break;
+            }
+            out.push(aa as char);
+        }
+        out
     }
 }
 
@@ -236,5 +285,22 @@ mod tests {
             assert_eq!(e.hexamer(i), crate::coding::hexamer_index(seq, i), "{i}");
         }
         assert!(Encoded::new(b"AC").codons.is_empty());
+    }
+
+    #[test]
+    fn translation_tables_11_4_and_25() {
+        let t11 = GeneticCode::new(11).unwrap();
+        let t4 = GeneticCode::new(4).unwrap();
+        let t25 = GeneticCode::new(25).unwrap();
+        // Initiator GTG -> M when complete, V when 5'-partial; TGA varies by table.
+        let cds = b"GTGGCTTGAGCCAACTAA";
+        assert_eq!(t11.translate_cds(cds, false, true), "MA*AN*");
+        assert_eq!(t4.translate_cds(cds, false, true), "MAWAN*");
+        assert_eq!(t25.translate_cds(cds, false, true), "MAGAN*");
+        assert_eq!(t4.translate_cds(cds, true, true), "VAWAN*");
+        assert_eq!(t4.translate_cds(cds, false, false), "MAWAN");
+        // Ambiguous codon -> X, internal TTG -> L, complete TTG start -> M.
+        assert_eq!(t11.translate_cds(b"TTGNNNTTGTGA", false, true), "MXL*");
+        assert_eq!(t11.translate_cds(b"TTGNNNTTGTGA", true, true), "LXL*");
     }
 }

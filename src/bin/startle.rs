@@ -206,6 +206,7 @@ fn main() -> Result<()> {
             adapt,
             adapt_prior_genes,
             adapt_rounds: defaults.adapt_rounds,
+            closed: false,
         };
         let (pred_genes, choices) = predict::predict_with_bank(&seqs, &bank, opts)?;
         if args.verbose {
@@ -414,6 +415,7 @@ fn call_genes(args: &Args, code: &GeneticCode, seqs: &[&[u8]], given: Option<&[V
             let gopts = predict::GenomicsOptions {
                 check_contigs: !args.no_contig_adapt || args.contig_stats.is_some(),
                 adapt_contigs: !args.no_contig_adapt,
+                closed: false,
             };
             let (prediction, missing) = match given {
                 None => (predict::predict_with_options(seqs, code, features, max_rounds, gopts), vec![]),

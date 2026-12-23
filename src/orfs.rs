@@ -209,6 +209,19 @@ pub fn orfs_encoded(forward: &Encoded, reverse: &Encoded, code: &GeneticCode, mi
     out
 }
 
+/// Enforce closed contig ends (Prodigal `-c`): drop 3'-open ORFs and disallow
+/// 5'-partial edge starts while keeping internal starts that still meet
+/// `min_len`.
+pub fn close_ends(orfs: &mut Vec<Orf>, min_len: usize) {
+    orfs.retain_mut(|o| {
+        if o.open_3p {
+            return false;
+        }
+        o.open_5p = false;
+        o.max_len() >= min_len
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,6 +275,13 @@ mod tests {
         assert!(!f0[1].open_5p && f0[1].open_3p);
         assert_eq!((f0[1].begin, f0[1].end), (12, 15));
         assert_eq!(f0[1].max_len(), 0); // no start, not open at 5'
+
+        let mut closed = o.clone();
+        close_ends(&mut closed, 9);
+        let cf0 = frame0(&closed);
+        assert_eq!(cf0.len(), 1);
+        assert!(!cf0[0].open_5p && !cf0[0].open_3p);
+        assert_eq!(cf0[0].max_len(), 9); // internal TTG at pos 3 still yields a 9 bp complete gene
     }
 
     #[test]

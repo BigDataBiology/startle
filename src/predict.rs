@@ -120,6 +120,23 @@ pub struct Features {
     pub stopfree: bool,
 }
 
+impl Features {
+    /// Full recommended feature set (`-gen-stopfree`).
+    pub const fn full() -> Self {
+        Features {
+            start_prior: true,
+            context: true,
+            context_mix: true,
+            length: true,
+            adjacency: true,
+            seed_coding: true,
+            any_overlap: true,
+            generative: true,
+            stopfree: true,
+        }
+    }
+}
+
 /// The trained parameters.
 struct Model {
     coding: CodingModel,
@@ -205,11 +222,13 @@ pub struct GenomicsOptions {
     /// refit the host model on concordant contigs and adapt discordant contigs
     /// via James-Stein Empirical Bayes MAP-EM (implies `check_contigs`).
     pub adapt_contigs: bool,
+    /// Closed ends (`-c`): disallow partial genes running off contig edges.
+    pub closed: bool,
 }
 
 impl Default for GenomicsOptions {
     fn default() -> Self {
-        GenomicsOptions { check_contigs: true, adapt_contigs: true }
+        GenomicsOptions { check_contigs: true, adapt_contigs: true, closed: false }
     }
 }
 
@@ -1106,6 +1125,12 @@ pub fn predict_with_options(
     opts: GenomicsOptions,
 ) -> Prediction {
     let mut prepared = prepare(contigs, code, MIN_GENE_LEN);
+    if opts.closed {
+        for p in &mut prepared {
+            orfs::close_ends(&mut p.orfs, MIN_GENE_LEN);
+            p.index();
+        }
+    }
     // Seed from ORFs >= MIN_SEED_LEN resolved by universal codon-position
     // frame score (falling back to the `longest` baseline if too few ORFs
     // score positive, e.g. on tiny or artificial sequences).
@@ -1384,6 +1409,8 @@ pub struct BankOptions {
     pub adapt_prior_genes: Option<f64>,
     /// Number of MAP adaptation EM rounds (default 3 when `adapt` is true).
     pub adapt_rounds: usize,
+    /// Closed ends (`-c`): disallow partial genes running off contig edges.
+    pub closed: bool,
 }
 
 impl BankOptions {
@@ -1397,6 +1424,7 @@ impl BankOptions {
             adapt: true,
             adapt_prior_genes: None,
             adapt_rounds: 3,
+            closed: false,
         }
     }
 }
@@ -1467,8 +1495,11 @@ impl<'a> BankEntry<'a> {
 }
 
 /// Prepare one contig's ORFs for a given `code`, reusing pre-encoded strands.
-fn prepare_one<'a>(seq: &'a [u8], enc: [Encoded; 2], code: &GeneticCode) -> Prepared<'a> {
-    let orfs = orfs::orfs_encoded(&enc[0], &enc[1], code, MIN_GENE_LEN);
+fn prepare_one<'a>(seq: &'a [u8], enc: [Encoded; 2], code: &GeneticCode, closed: bool) -> Prepared<'a> {
+    let mut orfs = orfs::orfs_encoded(&enc[0], &enc[1], code, MIN_GENE_LEN);
+    if closed {
+        orfs::close_ends(&mut orfs, MIN_GENE_LEN);
+    }
     let mut p = Prepared {
         seq,
         enc,
@@ -1688,7 +1719,7 @@ pub fn predict_with_bank(
             let t = entries[idx].trained.table;
             let need_sf = entries[idx].trained.features.stopfree;
             let entry = by_table.entry(t).or_insert_with(|| {
-                let p = prepare_one(seq, [enc_fwd.clone(), enc_rev.clone()], &entries[idx].code);
+                let p = prepare_one(seq, [enc_fwd.clone(), enc_rev.clone()], &entries[idx].code, opts.closed);
                 (p, Vec::new())
             });
             if need_sf && entry.1.is_empty() && !entry.0.orfs.is_empty() {
@@ -1768,8 +1799,19 @@ pub fn predict_with_bank(
 /// Predict genes on `contigs` using a pre-trained [`TrainedModel`] directly
 /// (no self-training). Uses the model's translation table and feature flags.
 pub fn predict_with_model(contigs: &[&[u8]], trained: &TrainedModel) -> anyhow::Result<Prediction> {
+    predict_with_model_closed(contigs, trained, false)
+}
+
+/// As [`predict_with_model`], optionally enforcing closed contig ends (`-c`).
+pub fn predict_with_model_closed(contigs: &[&[u8]], trained: &TrainedModel, closed: bool) -> anyhow::Result<Prediction> {
     let code = GeneticCode::new(trained.table)?;
     let mut prepared = prepare(contigs, &code, MIN_GENE_LEN);
+    if closed {
+        for p in &mut prepared {
+            orfs::close_ends(&mut p.orfs, MIN_GENE_LEN);
+            p.index();
+        }
+    }
     if trained.features.stopfree {
         populate_sf_rates(&mut prepared, &trained.hexamers, &code);
     }
@@ -2193,7 +2235,7 @@ mod tests {
         let (gs_ad, _) = predict_with_bank(
             &[&seq1],
             &loaded,
-            BankOptions { gc_window: Some(0.1), adapt: true, adapt_prior_genes: Some(50.0), adapt_rounds: 2 },
+            BankOptions { gc_window: Some(0.1), adapt: true, adapt_prior_genes: Some(50.0), adapt_rounds: 2, closed: false },
         )
         .unwrap();
         assert!(!gs_ad[0].is_empty());
