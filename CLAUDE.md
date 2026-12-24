@@ -41,13 +41,13 @@ cargo test --test cli rejects_unknown_table # one integration test
 cargo clippy --all-targets -- -D warnings  # CI runs this and cargo test
 ```
 
-Rust ≥ 1.85 (edition 2024). Speed depends a lot on the compiler: rustc 1.100
-builds run 4–6× faster than 1.85 or 1.98 builds (same output), so time with a
+Rust ≥ 1.92 (needed by `structured-zstd`). Speed depends a lot on the compiler: rustc 1.100
+builds run 4–6× faster than 1.98 builds (same output), so time with a
 recent one.
 
 GitHub Actions (`.github/workflows/`):
 - `ci.yml`: clippy and tests with `--locked` on Linux and macOS (latest
-  stable), plus tests with Rust 1.85, the MSRV (keep it in step with
+  stable), plus tests with Rust 1.92, the MSRV (keep it in step with
   `rust-version` in `Cargo.toml`).
 - `release.yml`: pushing a tag `vX.Y.Z` that matches the `Cargo.toml` version
   tests and builds binaries for x86-64/ARM64 Linux (glibc, plus static musl on
@@ -77,7 +77,7 @@ Model variants are selected by CLI flags in one binary, not separate programs.
     (`-gen-stopfree`), `-g 11,4` in genomics self-training mode, and
     multi-contig heterogeneity detection/adaptation (`--no-contig-adapt`,
     `--contig-stats`). Supports `-i`/`[INPUT]` (or stdin), `-o`/`--gff`,
-    `-a`/`--faa`/`--proteins`, `-d`/`--fna`/`--genes` (auto-gzipped on `.gz`),
+    `-a`/`--faa`/`--proteins`, `-d`/`--fna`/`--genes` (compressed by extension),
     `--meta`/`--bank`/`STARTLE_BANK`, `--save-model`/`--load-model`, `--stops`,
     `-c`/`--closed`, and hidden historical `--model coding-...` ablations.
   - `startle prodigal`: drop-in Prodigal-compatible CLI (`-i`, `-o`, `-a`,
@@ -96,10 +96,15 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   confident start/upstream context, with hierarchical mixture posterior and
   host-majority re-anchoring) and per-contig James-Stein `EmpiricalPrior`
   estimation for adapting discordant plasmids or MAG contaminant contigs.
+- `src/compress.rs`: transparent gzip/bzip2/xz/zstd, I/O-free (`Read`/`Write`):
+  `reader` recognises input by magic bytes and reads concatenated streams to
+  the end; `Writer` compresses to the `Format` of the output's extension and
+  must be completed with `finish()` (`flush()` is not enough), as must
+  `create_output`'s `Output`.
 - `src/lib.rs`: FASTA reading (needletail; sequences upper-cased, ID = first
   header word), stop-list reading, model/bank file I/O (`save_model`,
-  `load_model`, `save_bank`, `load_bank` with transparent gzip detection via
-  `flate2` pure-Rust backend), and GFF writing.
+  `load_model`, `save_bank`, `load_bank`; banks can be compressed, models
+  not), and output files (`create_output`).
 - `src/model.rs`: `TrainedModel` and `TrainedBank` serialization
   (`startle-model v1` / `startle-bank v1`), equal-weight cluster pooling
   (`TrainedModel::pool`), and prior scaling (`scaled_to_genes`).
@@ -275,8 +280,11 @@ Model variants are selected by CLI flags in one binary, not separate programs.
 ## Conventions
 
 - Commit message prefixes: `ENH`, `DOC`, `BUG`, etc.
-- needletail is built with `default-features = false, features = ["flate2"]`
-  to avoid compiling C code for zstd/xz/bzip2; keep it that way.
+- needletail is built with `default-features = false, features = ["flate2"]`:
+  its xz and zstd features compile C code. It is given data already
+  decompressed by `src/compress.rs`; keep that module's codecs pure Rust
+  (`bzip2` with its default `libbz2-rs-sys` backend, `lzma-rust2`,
+  `structured-zstd`).
 - Standing constraint, for the planned WASM build and Python bindings
   (`GOALS.md`): pure-Rust dependencies only (no C code), and a library whose
   modelling code never touches the filesystem: it takes sequences in memory

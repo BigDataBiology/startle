@@ -201,7 +201,7 @@ fn random_genome(n: usize, tga_inside: bool) -> String {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            let c = if x % 3 == 0 { (x >> 8) % 61 } else { (x >> 8) % 15 };
+            let c = if x.is_multiple_of(3) { (x >> 8) % 61 } else { (x >> 8) % 15 };
             seq.push_str(if tga_inside && k % 40 == 0 { "TGA" } else { &sense[c as usize] });
         }
         seq.push_str(if tga_inside { "TAA" } else { ["TAA", "TAG", "TGA"][g % 3] });
@@ -601,5 +601,47 @@ fn prodigal_subcommand_busybox_and_bank_cli() {
         assert!(std::fs::read_to_string(&busy_gff).unwrap().contains("\tCDS\t"));
     }
 
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn compressed_input_and_output() {
+    use startle::compress::{self, Format};
+    use std::io::{Read, Write};
+
+    let dir = std::env::temp_dir().join(format!("startle-test-compressed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fasta = format!(">c1\n{}\n", random_genome(30, false));
+    let predict = |input: &std::path::Path, output: &std::path::Path, stdin: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_startle"));
+        cmd.args(["predict", "-g", "11", "-o", output.to_str().unwrap()]);
+        if stdin {
+            cmd.stdin(std::fs::File::open(input).unwrap());
+        } else {
+            cmd.arg(input);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        std::fs::read(output).unwrap()
+    };
+    let plain = dir.join("in.fna");
+    std::fs::write(&plain, &fasta).unwrap();
+    let expected = predict(&plain, &dir.join("out.gff"), false);
+    assert!(expected.starts_with(b"##gff-version 3\n"));
+
+    for (ext, format) in [("gz", Format::Gzip), ("bz2", Format::Bzip2), ("xz", Format::Xz), ("zst", Format::Zstd)] {
+        // Input is recognised by content: the name has no extension.
+        let input = dir.join(format!("in_{ext}"));
+        let mut w = compress::Writer::new(std::fs::File::create(&input).unwrap(), Some(format)).unwrap();
+        w.write_all(fasta.as_bytes()).unwrap();
+        w.finish().unwrap();
+        for stdin in [false, true] {
+            let z = predict(&input, &dir.join(format!("out.gff.{ext}")), stdin);
+            assert_eq!(Format::from_magic(&z), Some(format), "{ext}");
+            let mut text = Vec::new();
+            compress::reader(z.as_slice()).unwrap().read_to_end(&mut text).unwrap();
+            assert!(text == expected, "{ext}, stdin: {stdin}");
+        }
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -111,7 +111,7 @@ pub fn candidates_from_orfs(orfs: &[Orf], n: usize, rule: StartRule) -> Vec<Gene
 /// `MAX_OVERLAP / 2` at each end, overlap at all; the shrunk intervals of kept
 /// genes are disjoint, so one ordered map is enough to test each candidate.
 pub fn resolve_overlaps(mut genes: Vec<Gene>) -> Vec<Gene> {
-    const _: () = assert!(MAX_OVERLAP % 2 == 0 && MAX_OVERLAP < MIN_GENE_LEN);
+    const _: () = assert!(MAX_OVERLAP.is_multiple_of(2) && MAX_OVERLAP < MIN_GENE_LEN);
     const HALF: usize = MAX_OVERLAP / 2;
     genes.sort_by_key(|g| (std::cmp::Reverse(g.len()), g.left, g.right, g.strand == Strand::Reverse));
     // Shrunk interval start -> end, for kept genes.

@@ -154,15 +154,10 @@ impl TrainedBank {
         Ok(TrainedBank { comment, models })
     }
 
-    /// Deserialize a bank from raw bytes, transparently decompressing gzip
-    /// payloads (`0x1f 0x8b` header).
+    /// Deserialize a bank from raw bytes, optionally compressed (see
+    /// [`crate::compress`]).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        if bytes.starts_with(&[0x1f, 0x8b]) {
-            let gz = flate2::read::GzDecoder::new(bytes);
-            Self::from_reader(std::io::BufReader::new(gz))
-        } else {
-            Self::from_reader(std::io::Cursor::new(bytes))
-        }
+        Self::from_reader(crate::compress::reader(bytes)?)
     }
 }
 

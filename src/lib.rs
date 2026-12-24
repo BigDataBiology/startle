@@ -12,6 +12,7 @@ pub mod adjacency;
 pub mod baseline;
 pub mod code;
 pub mod coding;
+pub mod compress;
 pub mod context;
 pub mod heterogeneity;
 pub mod length;
@@ -25,7 +26,7 @@ pub mod starts;
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -71,17 +72,24 @@ fn covered_bases(genes: &[Gene]) -> usize {
     covered
 }
 
-/// Read all records of a FASTA file (optionally gzipped).
+/// Read all records of a FASTA file, optionally compressed (see [`compress`]).
 pub fn read_fasta(path: &Path) -> Result<Vec<Contig>> {
-    let mut reader = needletail::parse_fastx_file(path)
-        .with_context(|| format!("cannot open {}", path.display()))?;
+    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    read_fasta_from(file, &path.display().to_string())
+}
+
+/// Read all FASTA records of `input` (optionally compressed), called `name`
+/// in error messages.
+fn read_fasta_from<R: Read + Send>(input: R, name: &str) -> Result<Vec<Contig>> {
+    let input = compress::reader(input).with_context(|| format!("cannot read {name}"))?;
+    let mut reader = needletail::parse_fastx_reader(input).with_context(|| format!("cannot read FASTA from {name}"))?;
     let mut contigs = Vec::new();
     while let Some(record) = reader.next() {
-        let record = record.with_context(|| format!("invalid record in {}", path.display()))?;
+        let record = record.with_context(|| format!("invalid record in {name}"))?;
         let header = String::from_utf8_lossy(record.id());
         let id = header.split_whitespace().next().unwrap_or("").to_string();
         if id.is_empty() {
-            bail!("record with an empty identifier in {}", path.display());
+            bail!("record with an empty identifier in {name}");
         }
         let seq = record.seq().to_ascii_uppercase();
         contigs.push(Contig { id, seq });
@@ -104,60 +112,60 @@ pub fn load_model(path: &Path) -> Result<TrainedModel> {
     TrainedModel::from_reader(BufReader::new(file)).with_context(|| format!("invalid model {}", path.display()))
 }
 
-/// Read all records of a FASTA file (optionally gzipped), or stdin when `path`
-/// is `None` or `"-"`.
+/// Read all records of a FASTA file, or of stdin when `path` is `None` or
+/// `"-"`; either can be compressed (see [`compress`]).
 pub fn read_fasta_or_stdin(path: Option<&Path>) -> Result<Vec<Contig>> {
     match path {
         Some(p) if p != Path::new("-") => read_fasta(p),
-        _ => {
-            let mut reader = needletail::parse_fastx_stdin().context("cannot read FASTA from stdin")?;
-            let mut contigs = Vec::new();
-            while let Some(record) = reader.next() {
-                let record = record.context("invalid FASTA record on stdin")?;
-                let header = String::from_utf8_lossy(record.id());
-                let id = header.split_whitespace().next().unwrap_or("").to_string();
-                if id.is_empty() {
-                    bail!("record with an empty identifier on stdin");
-                }
-                let seq = record.seq().to_ascii_uppercase();
-                contigs.push(Contig { id, seq });
-            }
-            Ok(contigs)
-        }
+        _ => read_fasta_from(std::io::stdin(), "stdin"),
     }
 }
 
-/// Open an output writer for `path`: writes to stdout when `path` is `None` or
-/// `"-"`, gzip-compresses (with deterministic `mtime = 0`) when the filename
-/// ends in `.gz`, and writes plain buffered text otherwise.
-pub fn create_output(path: Option<&Path>) -> Result<Box<dyn Write>> {
-    match path {
-        None => Ok(Box::new(BufWriter::new(std::io::stdout()))),
-        Some(p) if p == Path::new("-") => Ok(Box::new(BufWriter::new(std::io::stdout()))),
-        Some(p) => {
+/// Buffered output from [`create_output`]. Call [`Output::finish`] at the end:
+/// it completes a compressed file, and reports errors in doing so.
+pub struct Output(BufWriter<compress::Writer<Box<dyn Write>>>);
+
+impl Output {
+    /// Write everything out and complete the compressed stream, if any.
+    pub fn finish(self) -> Result<()> {
+        self.0.into_inner().map_err(|e| e.into_error())?.finish()?;
+        Ok(())
+    }
+}
+
+impl Write for Output {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// Open an output writer for `path`: stdout (uncompressed) when `path` is
+/// `None` or `"-"`, else a file, compressed (deterministically) if its
+/// extension is that of a [`compress::Format`].
+pub fn create_output(path: Option<&Path>) -> Result<Output> {
+    let (out, format): (Box<dyn Write>, _) = match path {
+        Some(p) if p != Path::new("-") => {
             let file = File::create(p).with_context(|| format!("cannot create {}", p.display()))?;
-            if p.extension().is_some_and(|e| e == "gz") {
-                let gz = flate2::GzBuilder::new()
-                    .mtime(0)
-                    .write(file, flate2::Compression::default());
-                Ok(Box::new(BufWriter::new(gz)))
-            } else {
-                Ok(Box::new(BufWriter::new(file)))
-            }
+            (Box::new(file), compress::Format::from_path(p))
         }
-    }
+        _ => (Box::new(std::io::stdout()), None),
+    };
+    Ok(Output(BufWriter::new(compress::Writer::new(out, format)?)))
 }
 
-/// Write a model bank to `path` (deterministic gzip with `mtime = 0` when the
-/// path ends with `.gz`).
+/// Write a model bank to `path`, compressed (deterministically) according to
+/// its extension, as in [`create_output`].
 pub fn save_bank(bank: &TrainedBank, path: &Path) -> Result<()> {
     let mut w = create_output(Some(path))?;
     bank.to_writer(&mut w)?;
-    w.flush()?;
-    Ok(())
+    w.finish()
 }
 
-/// Load a model bank from `path` (plain text or gzipped `startle-bank v1`).
+/// Load a model bank (`startle-bank v1`, optionally compressed) from `path`.
 pub fn load_bank(path: &Path) -> Result<TrainedBank> {
     let bytes = std::fs::read(path).with_context(|| format!("cannot open {}", path.display()))?;
     TrainedBank::from_bytes(&bytes).with_context(|| format!("invalid model bank {}", path.display()))

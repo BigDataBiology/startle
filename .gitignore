@@ -1,3 +1,7 @@
 /target/
 *.bank
 *.bank.gz
+*.bank.bz2
+*.bank.xz
+*.bank.zst
+*.bank.zstd

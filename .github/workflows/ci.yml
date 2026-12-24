@@ -35,10 +35,10 @@ jobs:
 
   msrv:
     # Keep in step with `rust-version` in Cargo.toml.
-    name: test (Rust 1.85, MSRV)
+    name: test (Rust 1.92, MSRV)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85
+      - uses: dtolnay/rust-toolchain@1.92
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked

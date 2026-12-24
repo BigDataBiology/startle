@@ -2,12 +2,15 @@
 name = "startle"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.92"
 license = "MIT"
 description = "A gene predictor for microbial genomes"
 
 [dependencies]
 anyhow = "1.0.105"
+bzip2 = "0.6.1"
 clap = { version = "4.6.10", features = ["derive"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "encoder", "optimization", "xz"] }
 needletail = { version = "0.7.4", default-features = false, features = ["flate2"] }
+structured-zstd = { version = "0.5.0", default-features = false, features = ["std", "hash", "kernel-scalar", "kernel-sse", "kernel-bmi2", "kernel-avx2", "kernel-neon", "kernel-simd128"] }

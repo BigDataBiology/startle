@@ -29,8 +29,8 @@ cargo build --release      # binary at target/release/startle
 cargo test
 ```
 
-Requires Rust 1.85 or newer, but use a recent compiler: on E. coli, a build
-with rustc 1.100 runs 4–6× faster than one with 1.85 or 1.98 (same output).
+Requires Rust 1.92 or newer, but use a recent compiler: on E. coli, a build
+with rustc 1.100 runs 4–6× faster than one with 1.98 (same output).
 
 ## Usage
 
@@ -59,14 +59,14 @@ startle bank info models.bank.gz
 
 | Option | Meaning |
 |---|---|
-| `-i`, `--input` / `[INPUT]` | FASTA, optionally gzipped (`-` or omitted reads from stdin) |
-| `-o`, `--gff` | output GFF3 (`-` for stdout; `.gz` auto-compressed; defaults to stdout if no other output flag is given) |
-| `-a`, `--faa`, `--proteins` | output protein translations FASTA with Prodigal-compatible headers (`.gz` auto-compressed) |
-| `-d`, `--fna`, `--genes` | output nucleotide CDS FASTA with Prodigal-compatible headers (`.gz` auto-compressed) |
+| `-i`, `--input` / `[INPUT]` | FASTA, optionally compressed with gzip, bzip2, xz or zstd (recognised by content; `-` or omitted reads from stdin) |
+| `-o`, `--gff` | output GFF3 (`-` for stdout; compressed if named `.gz`, `.bz2`, `.xz` or `.zst`; defaults to stdout if no other output flag is given) |
+| `-a`, `--faa`, `--proteins` | output protein translations FASTA with Prodigal-compatible headers (compressed if named `.gz`, `.bz2`, `.xz` or `.zst`) |
+| `-d`, `--fna`, `--genes` | output nucleotide CDS FASTA with Prodigal-compatible headers (compressed if named `.gz`, `.bz2`, `.xz` or `.zst`) |
 | `--no-stop-codon` | omit trailing `*` stop characters in protein FASTA (`-a`/`--faa`) |
 | `-g`, `--table` | translation table: `11`, `4`, `25`, or `11,4` (defaults to `11,4` in genomics self-training mode, `11` for baselines/`--stops`) |
 | `--meta` | metagenomic mode: per-contig bank selection (GC pre-filter window `0.12`) and threshold-free Empirical Bayes MAP-EM adaptation using `--bank` or `STARTLE_BANK` |
-| `--bank`, `--load-bank` | metagenomic model bank file (plain or gzipped `startle-bank v1`) |
+| `--bank`, `--load-bank` | metagenomic model bank file (`startle-bank v1`, optionally compressed) |
 | `--gc-window`, `--bank-gc-window` | with `--meta` / `--bank`: evaluate only bank models within this GC distance of each contig (always retaining the closest per table) |
 | `--adapt-prior` | with `--meta` / `--bank`: override MAP-EM prior strength in effective genes (`0` disables adaptation; omitted under `--meta` uses each bank model's Empirical Bayes prior) |
 | `-c`, `--closed` | closed ends: disallow partial genes running off contig edges |

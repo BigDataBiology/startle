@@ -368,10 +368,10 @@ fn decode_impl(cands: Vec<Scored>, shared: Option<&SharedBases>, beta: &Adjacenc
             let h = &cands[j].gene;
             let d = g.left as isize - ends[j] as isize;
             let mut v = f[j] + weight(arrangement[strand_ix(h.strand)], d);
-            if let (Some(sh), Some(ev)) = (shared, &evidence) {
-                if d < 0 {
-                    v -= sh.shared(h, &ev[j], g, &ev[i], d.unsigned_abs());
-                }
+            if let (Some(sh), Some(ev)) = (shared, &evidence)
+                && d < 0
+            {
+                v -= sh.shared(h, &ev[j], g, &ev[i], d.unsigned_abs());
             }
             if v > best {
                 best = v;

@@ -1323,7 +1323,7 @@ Benchmarked across three suites:
 | ORF translation modes (`fna2faa`, `fq2faa`) | after 4 | define first: six frames or stop-to-stop ORFs; close to `--fast` "naive"; reads are mostly partial genes |
 | smORF mode | after 6 | needs calibrated posteriors and a smORF truth set (e.g. Ribo-seq); lower length cut-off plus threshold |
 | Subcommand CLI (`predict`, `prodigal`, `bank`; future `translate`, `smorfs`) | after 4 | implemented (`predict`, `prodigal`, `bank build`/`info`) |
-| Compressed input/output (gzip/bzip2/xz/zstd) | after 4 | gzip input works; others via pure-Rust crates only; input by magic bytes, output by extension |
+| Compressed input/output (gzip/bzip2/xz/zstd) | after 4 | implemented (`src/compress.rs`; FASTA, outputs and banks): pure-Rust crates only; input by magic bytes, output by extension |
 | Directory (batch) input | after 4 | file = one genome, directory = many genomes; parallel across genomes |
 | Python bindings | 6 | consider mirroring pyrodigal's `GeneFinder` API |
 | WASM build | after 6 | constrains code now: pure Rust, I/O-free library (`CLAUDE.md`) |

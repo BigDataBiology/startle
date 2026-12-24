@@ -690,10 +690,10 @@ impl ContextCounts {
         }
         let lanes = (classes == 2).then(|| lanes(&[&comps[0].1, &comps[1].1, &other]));
         let mut model = ContextModel { w, mixture: Some(Mixture { classes: comps, other, lanes }), offset: 0.0 };
-        if let Some(centre) = centre {
-            if !centre.windows.is_empty() {
-                model.offset = centre.windows.iter().map(|x| model.window_weight(x)).sum::<f64>() / centre.windows.len() as f64;
-            }
+        if let Some(centre) = centre
+            && !centre.windows.is_empty()
+        {
+            model.offset = centre.windows.iter().map(|x| model.window_weight(x)).sum::<f64>() / centre.windows.len() as f64;
         }
         // Raw per-class counts without the +1 pseudocount, so ContextStats::model
         // and pooled models add the pseudocount once.

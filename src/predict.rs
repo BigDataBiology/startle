@@ -697,10 +697,10 @@ fn train_masked(
             let (a, b) = strand_span(g, n);
             let seq = p.strand_seq(g.strand);
             counts.add_coding_encoded(seq, a, b - 3);
-            if let Some(sc) = seq.codon(b - 3) {
-                if code.is_stop(sc) {
-                    stop_counts[sc] += 1;
-                }
+            if let Some(sc) = seq.codon(b - 3)
+                && code.is_stop(sc)
+            {
+                stop_counts[sc] += 1;
             }
             lengths.add((b - 3 - a) / 3);
             if let Some(&k) = p.orf_at_end.get(&(g.strand, b)).filter(|_| find_orfs) {

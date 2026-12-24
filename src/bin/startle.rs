@@ -122,21 +122,21 @@ enum Command {
 
 #[derive(Args)]
 struct PredictArgs {
-    /// Input FASTA (optionally gzipped; `-` or omitted reads from stdin).
+    /// Input FASTA (optionally compressed: gzip, bzip2, xz or zstd; `-` or omitted reads from stdin).
     #[arg(short, long, value_name = "FILE")]
     input: Option<PathBuf>,
     /// Positional input FASTA (alternative to `-i`/`--input`).
     #[arg(value_name = "INPUT", conflicts_with = "input")]
     positional_input: Option<PathBuf>,
 
-    /// Output GFF3 path (`-` for stdout; `.gz` auto-compressed).
+    /// Output GFF3 path (`-` for stdout; compressed if named `.gz`, `.bz2`, `.xz` or `.zst`).
     /// Defaults to stdout if no other output flag is given.
     #[arg(short = 'o', long = "gff", value_name = "FILE")]
     gff: Option<PathBuf>,
-    /// Output protein translations FASTA (Prodigal-compatible headers; `.gz` auto-compressed).
+    /// Output protein translations FASTA (Prodigal-compatible headers; compressed if named `.gz`, `.bz2`, `.xz` or `.zst`).
     #[arg(short = 'a', long = "faa", visible_alias = "proteins", value_name = "FILE")]
     faa: Option<PathBuf>,
-    /// Output nucleotide CDS FASTA (Prodigal-compatible headers; `.gz` auto-compressed).
+    /// Output nucleotide CDS FASTA (Prodigal-compatible headers; compressed if named `.gz`, `.bz2`, `.xz` or `.zst`).
     #[arg(short = 'd', long = "fna", visible_alias = "genes", value_name = "FILE")]
     fna: Option<PathBuf>,
     /// Omit trailing `*` stop characters in protein FASTA (`-a`/`--faa`).
@@ -155,7 +155,7 @@ struct PredictArgs {
     /// adaptation using `--bank` or the `STARTLE_BANK` environment variable.
     #[arg(long)]
     meta: bool,
-    /// Metagenomic model bank file (plain or gzipped `startle-bank v1`).
+    /// Metagenomic model bank file (`startle-bank v1`, optionally compressed).
     #[arg(long = "bank", visible_alias = "load-bank", value_name = "FILE")]
     bank: Option<PathBuf>,
     /// With `--meta`/`--bank`: evaluate only bank models within this GC
@@ -248,7 +248,7 @@ struct ProdigalArgs {
     /// Translation table (11, 4, 25, or startle extension `11,4`).
     #[arg(short = 'g', default_value = "11", value_parser = parse_table)]
     table: Table,
-    /// Input FASTA file (optionally gzipped; default reads from stdin).
+    /// Input FASTA file (optionally compressed: gzip, bzip2, xz or zstd; default reads from stdin).
     #[arg(short = 'i', value_name = "INPUT_FILE")]
     input: Option<PathBuf>,
     /// Treat runs of N as masked sequence (always enabled in startle).
@@ -293,9 +293,9 @@ struct BankArgs {
 #[derive(Subcommand)]
 enum BankCommand {
     /// Pool clusters of saved `startle-model v1` files into a `startle-bank v1`
-    /// file (gzip-compressed deterministically when `-o` ends in `.gz`).
+    /// file (compressed deterministically if `-o` ends in `.gz`, `.bz2`, `.xz` or `.zst`).
     Build {
-        /// Output bank path (`.bank` or `.bank.gz`).
+        /// Output bank path (`.bank`, or e.g. `.bank.gz`).
         #[arg(short, long, value_name = "FILE")]
         output: PathBuf,
         /// Optional provenance comment stored in the bank header.
@@ -308,7 +308,7 @@ enum BankCommand {
         #[arg(value_name = "MODEL")]
         models: Vec<String>,
     },
-    /// Print summary information about a `startle-bank v1` file (plain or gzipped).
+    /// Print summary information about a `startle-bank v1` file (optionally compressed).
     Info {
         /// Input bank file.
         #[arg(value_name = "BANK")]
@@ -493,7 +493,7 @@ fn run_predict(args: PredictArgs) -> Result<()> {
         for (i, c) in contigs.iter().enumerate() {
             startle::write_gff_genes(&mut out, &c.id, &calls.genes[i])?;
         }
-        out.flush()?;
+        out.finish()?;
     }
 
     if let Some(faa_path) = &args.faa {
@@ -621,7 +621,7 @@ fn run_prodigal(args: ProdigalArgs) -> Result<()> {
             }
         }
     }
-    out.flush()?;
+    out.finish()?;
 
     if let Some(faa_path) = &args.proteins {
         write_faa(faa_path, &contigs, &calls.genes, &calls.contig_tables, true)?;
@@ -914,7 +914,7 @@ fn write_faa(
         };
         startle::write_proteins(&mut out, c, i + 1, &genes[i], code, include_stop)?;
     }
-    out.flush()?;
+    out.finish()?;
     Ok(())
 }
 
@@ -923,7 +923,7 @@ fn write_fna(path: &Path, contigs: &[Contig], genes: &[Vec<Gene>]) -> Result<()>
     for (i, c) in contigs.iter().enumerate() {
         startle::write_nucleotides(&mut out, c, i + 1, &genes[i])?;
     }
-    out.flush()?;
+    out.finish()?;
     Ok(())
 }
 
@@ -947,7 +947,7 @@ fn write_contig_stats(path: &Path, contigs: &[Contig], het: &startle::heterogene
             u8::from(fit.adapted),
         )?;
     }
-    w.flush()?;
+    w.finish()?;
     Ok(())
 }
 

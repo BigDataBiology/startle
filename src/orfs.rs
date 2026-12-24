@@ -350,7 +350,7 @@ mod tests {
             .map(|_| {
                 *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 let r = (*state >> 33) as usize;
-                if with_n && r % 50 == 0 { b'N' } else { b"ACGT"[r % 4] }
+                if with_n && r.is_multiple_of(50) { b'N' } else { b"ACGT"[r % 4] }
             })
             .collect()
     }
