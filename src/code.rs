@@ -108,24 +108,39 @@ pub struct Encoded {
 
 impl Encoded {
     pub fn new(seq: &[u8]) -> Self {
-        let mut has_ambig = false;
         let mut bases = Vec::with_capacity(seq.len());
+        let mut or_bits = 0u8;
         for &b in seq {
             let c = BASE_CODES[b as usize];
-            if c == NO_BASE {
-                has_ambig = true;
-            }
+            or_bits |= c;
             bases.push(c);
         }
-        let codons = if !has_ambig {
+        let has_ambig = (or_bits & NO_BASE) != 0;
+        let codons = Self::codons_from_bases(&bases, has_ambig);
+        Encoded { bases, codons, has_ambig }
+    }
+
+    /// Encode the reverse complement directly from `self.bases` without
+    /// allocating an intermediate ASCII reverse-complement buffer.
+    pub fn reverse_complement(&self) -> Self {
+        let bases: Vec<u8> = if !self.has_ambig {
+            self.bases.iter().rev().map(|&b| 3 - b).collect()
+        } else {
+            self.bases.iter().rev().map(|&b| if b != NO_BASE { 3 - b } else { NO_BASE }).collect()
+        };
+        let codons = Self::codons_from_bases(&bases, self.has_ambig);
+        Encoded { bases, codons, has_ambig: self.has_ambig }
+    }
+
+    fn codons_from_bases(bases: &[u8], has_ambig: bool) -> Vec<u8> {
+        if !has_ambig {
             bases.windows(3).map(|w| (w[0] << 4) | (w[1] << 2) | w[2]).collect()
         } else {
             bases
                 .windows(3)
                 .map(|w| if (w[0] | w[1] | w[2]) & NO_BASE == 0 { (w[0] << 4) | (w[1] << 2) | w[2] } else { NO_CODON })
                 .collect()
-        };
-        Encoded { bases, codons, has_ambig }
+        }
     }
 
     /// Length of the sequence.
@@ -154,12 +169,20 @@ impl Encoded {
     }
 }
 
+/// Compact codon classification for single-table-lookup ORF scanning.
+pub(crate) const CODON_SENSE: u8 = 0;
+pub(crate) const CODON_STOP: u8 = 1;
+pub(crate) const CODON_ATG: u8 = 2;
+pub(crate) const CODON_GTG: u8 = 3;
+pub(crate) const CODON_TTG: u8 = 4;
+
 /// A translation table, with per-codon lookups.
 #[derive(Clone, Debug)]
 pub struct GeneticCode {
     pub id: u8,
     stop: [bool; 64],
     start: [Option<StartCodon>; 64],
+    pub(crate) kind: [u8; 64],
     aa: [u8; 64],
 }
 
@@ -170,13 +193,22 @@ impl GeneticCode {
         };
         let mut stop = [false; 64];
         let mut start = [None; 64];
+        let mut kind = [CODON_SENSE; 64];
         for c in def.stops {
-            stop[codon_index(&c[..], 0).expect("table codons are ACGT")] = true;
+            let idx = codon_index(&c[..], 0).expect("table codons are ACGT");
+            stop[idx] = true;
+            kind[idx] = CODON_STOP;
         }
-        for (c, kind) in def.starts {
-            start[codon_index(&c[..], 0).expect("table codons are ACGT")] = Some(*kind);
+        for (c, k) in def.starts {
+            let idx = codon_index(&c[..], 0).expect("table codons are ACGT");
+            start[idx] = Some(*k);
+            kind[idx] = match k {
+                StartCodon::Atg => CODON_ATG,
+                StartCodon::Gtg => CODON_GTG,
+                StartCodon::Ttg => CODON_TTG,
+            };
         }
-        Ok(GeneticCode { id, stop, start, aa: *def.aa })
+        Ok(GeneticCode { id, stop, start, kind, aa: *def.aa })
     }
 
     /// Is the codon at `seq[i..i + 3]` a stop?
@@ -299,6 +331,18 @@ mod tests {
         for i in 0..seq.len() - 5 {
             assert_eq!(e.hexamer(i), crate::coding::hexamer_index(seq, i), "{i}");
         }
+        let rc_direct = Encoded::new(&crate::orfs::reverse_complement(seq));
+        let rc_fast = e.reverse_complement();
+        assert_eq!(rc_fast.bases, rc_direct.bases);
+        assert_eq!(rc_fast.codons, rc_direct.codons);
+        assert_eq!(rc_fast.has_ambig, rc_direct.has_ambig);
+        let clean = b"ACGTACGGTTAGCATGCATGAAACTTT";
+        let ec = Encoded::new(clean);
+        let rc_c_direct = Encoded::new(&crate::orfs::reverse_complement(clean));
+        let rc_c_fast = ec.reverse_complement();
+        assert_eq!(rc_c_fast.bases, rc_c_direct.bases);
+        assert_eq!(rc_c_fast.codons, rc_c_direct.codons);
+        assert!(!rc_c_fast.has_ambig);
         assert!(Encoded::new(b"AC").codons.is_empty());
     }
 

@@ -16,7 +16,7 @@
 //! treated as linear: genes spanning the origin of a circular replicon are
 //! not built yet.
 
-use crate::code::{Encoded, GeneticCode, NO_BASE, StartCodon};
+use crate::code::{CODON_ATG, CODON_GTG, CODON_STOP, CODON_TTG, Encoded, GeneticCode, NO_BASE, NO_CODON, StartCodon};
 
 /// Runs of at least this many ambiguous bases (anything but A/C/G/T) are
 /// treated as gaps: no ORF spans them, and ORFs touching them are open there,
@@ -155,40 +155,83 @@ pub fn orfs_on_strand_encoded(seq: &Encoded, strand: Strand, code: &GeneticCode,
     let mut out = Vec::new();
     // Segments between gaps; each is scanned as if it were a whole contig.
     let mut segments = Vec::new();
-    let mut prev = 0;
-    for (a, b) in gaps(&seq.bases) {
-        segments.push((prev, a));
-        prev = b;
+    if !seq.has_ambig {
+        segments.push((0, seq.len()));
+    } else {
+        let mut prev = 0;
+        for (a, b) in gaps(&seq.bases) {
+            segments.push((prev, a));
+            prev = b;
+        }
+        segments.push((prev, seq.len()));
     }
-    segments.push((prev, seq.len()));
 
+    let kind = &code.kind;
+    let codons = &seq.codons;
+    // Reuse one `starts` buffer across short discarded ORFs to avoid hundreds
+    // of thousands of small Vec allocations per genome.
+    let mut starts: Vec<Start> = Vec::new();
     for (seg_begin, seg_end) in segments {
         for frame in 0..3 {
             let first = seg_begin + frame;
             let mut begin = first;
             let mut open_5p = true;
-            let mut starts = Vec::new();
+            starts.clear();
             let mut i = first;
-            while i + 3 <= seg_end {
-                let codon = seq.codon(i);
-                if codon.is_some_and(|c| code.is_stop(c)) {
-                    let orf = Orf { strand, begin, end: i + 3, open_5p, open_3p: false, starts: std::mem::take(&mut starts) };
-                    if orf.max_len() >= min_len {
-                        out.push(orf);
+            if !seq.has_ambig {
+                while i + 3 <= seg_end {
+                    match kind[codons[i] as usize & 63] {
+                        CODON_STOP => {
+                            let end = i + 3;
+                            let max_len = if open_5p { end - begin } else { starts.first().map_or(0, |s| end - s.pos) };
+                            if max_len >= min_len {
+                                out.push(Orf { strand, begin, end, open_5p, open_3p: false, starts: std::mem::take(&mut starts) });
+                            } else {
+                                starts.clear();
+                            }
+                            begin = end;
+                            open_5p = false;
+                        }
+                        CODON_ATG => starts.push(Start { pos: i, codon: StartCodon::Atg }),
+                        CODON_GTG => starts.push(Start { pos: i, codon: StartCodon::Gtg }),
+                        CODON_TTG => starts.push(Start { pos: i, codon: StartCodon::Ttg }),
+                        _ => {}
                     }
-                    begin = i + 3;
-                    open_5p = false;
-                } else if let Some(codon) = codon.and_then(|c| code.start(c)) {
-                    starts.push(Start { pos: i, codon });
+                    i += 3;
                 }
-                i += 3;
+            } else {
+                while i + 3 <= seg_end {
+                    let c = codons[i];
+                    if c != NO_CODON {
+                        match kind[c as usize & 63] {
+                            CODON_STOP => {
+                                let end = i + 3;
+                                let max_len = if open_5p { end - begin } else { starts.first().map_or(0, |s| end - s.pos) };
+                                if max_len >= min_len {
+                                    out.push(Orf { strand, begin, end, open_5p, open_3p: false, starts: std::mem::take(&mut starts) });
+                                } else {
+                                    starts.clear();
+                                }
+                                begin = end;
+                                open_5p = false;
+                            }
+                            CODON_ATG => starts.push(Start { pos: i, codon: StartCodon::Atg }),
+                            CODON_GTG => starts.push(Start { pos: i, codon: StartCodon::Gtg }),
+                            CODON_TTG => starts.push(Start { pos: i, codon: StartCodon::Ttg }),
+                            _ => {}
+                        }
+                    }
+                    i += 3;
+                }
             }
             // The frame runs into the edge (or gap) without a stop. `i` is the
             // first position without a full codon.
             if i > begin {
-                let orf = Orf { strand, begin, end: i, open_5p, open_3p: true, starts };
-                if orf.max_len() >= min_len {
-                    out.push(orf);
+                let max_len = if open_5p { i - begin } else { starts.first().map_or(0, |s| i - s.pos) };
+                if max_len >= min_len {
+                    out.push(Orf { strand, begin, end: i, open_5p, open_3p: true, starts: std::mem::take(&mut starts) });
+                } else {
+                    starts.clear();
                 }
             }
         }
@@ -199,7 +242,9 @@ pub fn orfs_on_strand_encoded(seq: &Encoded, strand: Strand, code: &GeneticCode,
 /// Enumerate the ORFs of a contig on both strands. Reverse-strand ORFs are in
 /// reverse-complement coordinates; use [`to_contig`] to map them.
 pub fn orfs(seq: &[u8], code: &GeneticCode, min_len: usize) -> Vec<Orf> {
-    orfs_encoded(&Encoded::new(seq), &Encoded::new(&reverse_complement(seq)), code, min_len)
+    let fwd = Encoded::new(seq);
+    let rev = fwd.reverse_complement();
+    orfs_encoded(&fwd, &rev, code, min_len)
 }
 
 /// As [`orfs`], given the contig and its reverse complement, encoded.

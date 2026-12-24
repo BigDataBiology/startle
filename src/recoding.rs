@@ -48,7 +48,7 @@
 use crate::baseline::Gene;
 use crate::code::{Encoded, GeneticCode, codon_index};
 use crate::coding::{CodingModel, HexamerCounts, log_sum_exp2};
-use crate::orfs::{Strand, reverse_complement};
+use crate::orfs::Strand;
 
 /// Points of the grid over the mixing share `π` (midpoints of equal cells);
 /// a numerical resolution, not a model parameter.
@@ -89,7 +89,14 @@ pub fn readthrough(seqs: &[&[u8]], genes: &[Vec<Gene>]) -> Readthrough {
     let t11 = GeneticCode::new(11).expect("table 11");
     let t4 = GeneticCode::new(4).expect("table 4");
     let tgg = codon_index(b"TGG", 0).expect("a codon");
-    let enc: Vec<[Encoded; 2]> = seqs.iter().map(|s| [Encoded::new(s), Encoded::new(&reverse_complement(s))]).collect();
+    let enc: Vec<[Encoded; 2]> = seqs
+        .iter()
+        .map(|s| {
+            let f = Encoded::new(s);
+            let r = f.reverse_complement();
+            [f, r]
+        })
+        .collect();
     // The coding model: the call's complete genes against all six frames.
     let mut counts = HexamerCounts::new();
     for e in &enc {
@@ -397,6 +404,7 @@ fn compare_with(r: &Readthrough, lens: &[usize], stop: Spread, sense: Spread) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::orfs::reverse_complement;
 
     fn ends(n: u32, continues: u32) -> Ends {
         Ends { n, continues }
