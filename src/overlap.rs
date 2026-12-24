@@ -78,6 +78,13 @@ impl Geometrics {
     /// one is given (the expected unseen lengths of each component are
     /// filled in by the E step). At least one positive weight is needed.
     pub fn fit(hist: &[f64], limit: Option<usize>) -> Self {
+        Self::fit_with_init(hist, limit, None)
+    }
+
+    /// As [`Self::fit`], optionally warm-starting EM from an existing
+    /// [`Geometrics`] estimate (e.g. a prior model's shape during MAP
+    /// adaptation, converging in a few iterations instead of hundreds).
+    pub(crate) fn fit_with_init(hist: &[f64], limit: Option<usize>, init: Option<Geometrics>) -> Self {
         let nz: Vec<(f64, f64)> = hist
             .iter()
             .enumerate()
@@ -85,10 +92,15 @@ impl Geometrics {
             .collect();
         let total: f64 = nz.iter().map(|&(_, h)| h).sum();
         assert!(total > 0.0, "no overlaps to fit");
-        let mean = nz.iter().map(|&(o, h)| o * h).sum::<f64>() / total;
-        // Start from one short and one long component around the mean.
         let s_of = |m: f64| 1.0 - 1.0 / m.max(1.0 + 1e-6);
-        let mut g = Geometrics { pi: [0.5, 0.5], s: [s_of(0.5 * mean), s_of(2.0 * mean)] };
+        let mut g = match init {
+            Some(g0) => g0,
+            None => {
+                let mean = nz.iter().map(|&(o, h)| o * h).sum::<f64>() / total;
+                // Start from one short and one long component around the mean.
+                Geometrics { pi: [0.5, 0.5], s: [s_of(0.5 * mean), s_of(2.0 * mean)] }
+            }
+        };
         for _ in 0..1000 {
             let z = [0, 1].map(|k| limit.map_or(1.0, |l| 1.0 - g.s[k].powi(l as i32)));
             // Hoist loop-invariant logs out of the histogram scan.

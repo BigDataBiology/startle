@@ -1707,9 +1707,10 @@ fn adapt_contig_core(
         } else if !prior.features.any_overlap {
             Some(pairs.model())
         } else if pairs.overlaps_equal(&prior.adjacency) {
-            Some(pairs.model_any_overlap_reusing(prior.overlap_limit, adapt_prior.prior_overlap_dists.as_ref()))
+            Some(pairs.model_any_overlap_with(prior.overlap_limit, adapt_prior.prior_overlap_dists.as_ref(), None))
         } else {
-            Some(pairs.model_any_overlap(prior.overlap_limit))
+            let shape_init = adapt_prior.prior_overlap_dists.as_ref().map(|d| d[0].shape.clone());
+            Some(pairs.model_any_overlap_with(prior.overlap_limit, None, shape_init))
         };
         let model = build_model_parts(
             prior.features,

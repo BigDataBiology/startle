@@ -772,14 +772,19 @@ impl AdjacencyCounts {
     /// overlaps counted at all, [`Self::model`] (and limited: nothing says
     /// genes overlap).
     pub fn model_any_overlap(&self, limit: Option<usize>) -> Adjacency {
-        self.model_any_overlap_reusing(limit, None)
+        self.model_any_overlap_with(limit, None, None)
     }
 
     /// As [`Self::model_any_overlap`], optionally reusing pre-fitted
-    /// `cached_overlaps` when the overlap histograms and `limit` are unchanged
-    /// from a prior model (avoids refitting [`Geometrics`] and [`OverlapDist`]
-    /// on contigs with no new overlapping gene pairs).
-    pub(crate) fn model_any_overlap_reusing(&self, limit: Option<usize>, cached_overlaps: Option<&[OverlapDist; 3]>) -> Adjacency {
+    /// `cached_overlaps` when the overlap histograms and `limit` are unchanged,
+    /// or warm-starting [`Geometrics::fit_with_init`] from `shape_init` when
+    /// only a few contig overlaps were added to a prior.
+    pub(crate) fn model_any_overlap_with(
+        &self,
+        limit: Option<usize>,
+        cached_overlaps: Option<&[OverlapDist; 3]>,
+        shape_init: Option<Geometrics>,
+    ) -> Adjacency {
         if self.all_pairs < MIN_PAIRS {
             return Adjacency::zero();
         }
@@ -811,7 +816,7 @@ impl AdjacencyCounts {
         let dists = match cached_overlaps {
             Some(cached) => cached.clone(),
             None => {
-                let shape = Geometrics::fit(&pooled, limit);
+                let shape = Geometrics::fit_with_init(&pooled, limit, shape_init);
                 Arrangement::ALL.map(|a| OverlapDist::fit(&self.overlaps[a.index()], shape.clone(), limit))
             }
         };
@@ -820,7 +825,8 @@ impl AdjacencyCounts {
             let v = self.overlaps[a.index()].iter().sum::<f64>() / d.seen_mass();
             (v + PSEUDO_COUNT).ln() - (n * self.arrangement_p(a) * (1.0 - s)).ln()
         });
-        let overlap_w_tables: [Vec<f64>; 3] = Arrangement::ALL.map(|a| dists[a.index()].tabulate(len, levels[a.index()]));
+        let longest = len.max(limit.unwrap_or(0)).max(256);
+        let mut overlap_w_tables: [Vec<f64>; 3] = Arrangement::ALL.map(|a| dists[a.index()].tabulate(longest, levels[a.index()]));
         let sum_w = Arrangement::ALL
             .iter()
             .map(|&a| {
@@ -835,14 +841,16 @@ impl AdjacencyCounts {
             })
             .sum::<f64>();
         let mean_w = sum_w / n;
-        let longest = len.max(limit.unwrap_or(0)).max(2048);
         let near = Arrangement::ALL.map(|a| (0..NEAR).map(|d| spacing[a.index()][self.bins[d + MAX_OVERLAP] - first] - mean_w).collect());
         let far = Arrangement::ALL.map(|a| spacing[a.index()][N_BINS - first] - mean_w);
         let overlap = Arrangement::ALL.map(|a| {
             let dist = dists[a.index()].clone();
             let offset = levels[a.index()] - mean_w;
             let tail_fast = Some(dist.tail_params(offset));
-            let table = dist.tabulate(longest, offset);
+            let mut table = std::mem::take(&mut overlap_w_tables[a.index()]);
+            for w in &mut table {
+                *w -= mean_w;
+            }
             OverlapWeights { table, tail: Some((dist, offset)), tail_fast }
         });
         Adjacency { near, far, limit: None, overlap: Some(overlap) }
