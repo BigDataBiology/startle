@@ -124,6 +124,134 @@ fn log_lik(lp: &[[f64; 4]], x: &Window, slots: std::ops::Range<usize>) -> f64 {
     slots.filter(|&k| x[k] != NONE).map(|k| lp[k][x[k] as usize]).sum()
 }
 
+/// Pre-built branchless 2-base pair lookup tables for a 2-class upstream
+/// mixture model: `up_pairs` folds `lp_class - other` for pairs of consecutive
+/// upstream slots (`0..UP`, 5th base = `NONE` -> 0.0), and `down_pairs` /
+/// `down_last` hold the downstream weights (`UP..LEN`).
+#[derive(Clone, Debug, PartialEq)]
+struct TwoClassTables {
+    up_pairs: [[[f64; 2]; 25]; UP / 2],
+    down_pairs: [[f64; 25]; DOWN / 2],
+    down_last: [f64; 5],
+}
+
+impl TwoClassTables {
+    fn new(lp0: &[[f64; 4]], lp1: &[[f64; 4]], other: &[[f64; 4]], w: &[[f64; 4]]) -> Box<Self> {
+        let mut t = Box::new(TwoClassTables {
+            up_pairs: [[[0.0; 2]; 25]; UP / 2],
+            down_pairs: [[0.0; 25]; DOWN / 2],
+            down_last: [0.0; 5],
+        });
+        for p in 0..(UP / 2) {
+            let k0 = 2 * p;
+            let k1 = k0 + 1;
+            let mut s0 = [[0.0f64; 2]; 5];
+            let mut s1 = [[0.0f64; 2]; 5];
+            for b in 0..4 {
+                s0[b] = [lp0[k0][b] - other[k0][b], lp1[k0][b] - other[k0][b]];
+                s1[b] = [lp0[k1][b] - other[k1][b], lp1[k1][b] - other[k1][b]];
+            }
+            for (b0, v0) in s0.iter().enumerate() {
+                for (b1, v1) in s1.iter().enumerate() {
+                    t.up_pairs[p][b0 * 5 + b1] = [v0[0] + v1[0], v0[1] + v1[1]];
+                }
+            }
+        }
+        for p in 0..(DOWN / 2) {
+            let k0 = UP + 2 * p;
+            let k1 = k0 + 1;
+            let mut s0 = [0.0f64; 5];
+            let mut s1 = [0.0f64; 5];
+            s0[..4].copy_from_slice(&w[k0]);
+            s1[..4].copy_from_slice(&w[k1]);
+            for (b0, &v0) in s0.iter().enumerate() {
+                for (b1, &v1) in s1.iter().enumerate() {
+                    t.down_pairs[p][b0 * 5 + b1] = v0 + v1;
+                }
+            }
+        }
+        if DOWN % 2 == 1 {
+            t.down_last[..4].copy_from_slice(&w[LEN - 1]);
+        }
+        t
+    }
+
+    #[inline]
+    fn score_one(&self, lw0: f64, lw1: f64, x: &Window) -> f64 {
+        let mut s0 = 0.0;
+        let mut s1 = 0.0;
+        for (p, row) in self.up_pairs.iter().enumerate() {
+            let idx = (x[2 * p].min(NONE) as usize) * 5 + (x[2 * p + 1].min(NONE) as usize);
+            let v = row[idx];
+            s0 += v[0];
+            s1 += v[1];
+        }
+        let mut d = 0.0;
+        for (p, row) in self.down_pairs.iter().enumerate() {
+            let idx = (x[UP + 2 * p].min(NONE) as usize) * 5 + (x[UP + 2 * p + 1].min(NONE) as usize);
+            d += row[idx];
+        }
+        d += self.down_last[x[LEN - 1].min(NONE) as usize];
+        crate::coding::log_sum_exp2(lw0 + s0, lw1 + s1) + d
+    }
+
+    #[inline]
+    fn score_batch4(&self, lw0: f64, lw1: f64, offset: f64, xs: &[Window; BATCH], out: &mut Vec<f64>) {
+        let mut acc = [[0.0f64; 2]; BATCH];
+        for (p, row) in self.up_pairs.iter().enumerate() {
+            let k0 = 2 * p;
+            let k1 = k0 + 1;
+            for j in 0..BATCH {
+                let x = &xs[j];
+                let idx = (x[k0].min(NONE) as usize) * 5 + (x[k1].min(NONE) as usize);
+                let v = row[idx];
+                acc[j][0] += v[0];
+                acc[j][1] += v[1];
+            }
+        }
+        let mut down = [0.0f64; BATCH];
+        for (p, row) in self.down_pairs.iter().enumerate() {
+            let k0 = UP + 2 * p;
+            let k1 = k0 + 1;
+            for j in 0..BATCH {
+                let x = &xs[j];
+                let idx = (x[k0].min(NONE) as usize) * 5 + (x[k1].min(NONE) as usize);
+                down[j] += row[idx];
+            }
+        }
+        for j in 0..BATCH {
+            down[j] += self.down_last[xs[j][LEN - 1].min(NONE) as usize];
+        }
+        for j in 0..BATCH {
+            let up = crate::coding::log_sum_exp2(lw0 + acc[j][0], lw1 + acc[j][1]);
+            out.push((up + down[j]) - offset);
+        }
+    }
+}
+
+/// Build a 2-base pair lookup table for `lp1[k][b] - lp0[k][b]` over `0..UP`
+/// (used in 2-class EM E-steps so each window needs one scalar sum + one
+/// `sigmoid_fast` call).
+fn delta_pair_table(lp0: &[[f64; 4]], lp1: &[[f64; 4]]) -> [[f64; 25]; UP / 2] {
+    let mut pairs = [[0.0f64; 25]; UP / 2];
+    for (p, row) in pairs.iter_mut().enumerate() {
+        let k0 = 2 * p;
+        let k1 = k0 + 1;
+        let mut d0 = [0.0f64; 5];
+        let mut d1 = [0.0f64; 5];
+        for b in 0..4 {
+            d0[b] = lp1[k0][b] - lp0[k0][b];
+            d1[b] = lp1[k1][b] - lp0[k1][b];
+        }
+        for (b0, &v0) in d0.iter().enumerate() {
+            for (b1, &v1) in d1.iter().enumerate() {
+                row[b0 * 5 + b1] = v0 + v1;
+            }
+        }
+    }
+    pairs
+}
+
 /// Per upstream slot and base, up to four sets of per-slot log probabilities
 /// side by side (unused lanes zero), so that a window's sums under all of
 /// them take one pass ([`lane_sums`]).
@@ -144,28 +272,12 @@ fn lanes(sets: &[&[[f64; 4]]]) -> Box<Lanes> {
     t
 }
 
-/// The upstream sums of window `x` under each lane of `t`: each exactly
-/// [`log_lik`] over `0..UP` (the same additions, in slot order).
-#[inline]
-fn lane_sums(t: &Lanes, x: &Window) -> [f64; 4] {
-    let mut acc = [-0.0f64; 4];
-    for (row, &b) in t.iter().zip(&x[..UP]) {
-        if b != NONE {
-            let r = &row[b as usize & 3];
-            for j in 0..4 {
-                acc[j] += r[j];
-            }
-        }
-    }
-    acc
-}
-
 /// Windows scored together by [`lane_sums_batch`] and
 /// [`ContextModel::window_weights`]: each window's sums are a chain of
 /// dependent additions, so several windows at once keep the CPU busy.
 const BATCH: usize = 4;
 
-/// [`lane_sums`] of each of up to [`BATCH`] windows (in the first
+/// Upstream sums of each of up to [`BATCH`] windows (in the first
 /// `xs.len()` elements), interleaved.
 #[inline]
 fn lane_sums_batch(t: &Lanes, xs: &[Window]) -> [[f64; 4]; BATCH] {
@@ -179,22 +291,6 @@ fn lane_sums_batch(t: &Lanes, xs: &[Window]) -> [[f64; 4]; BATCH] {
                 for j in 0..4 {
                     a[j] += r[j];
                 }
-            }
-        }
-    }
-    acc
-}
-
-/// [`log_lik`] over `UP..LEN` of each of up to [`BATCH`] windows,
-/// interleaved.
-#[inline]
-fn down_sums_batch(lp: &[[f64; 4]], xs: &[Window]) -> [f64; BATCH] {
-    let mut acc = [-0.0f64; BATCH];
-    for k in UP..LEN {
-        for (a, x) in acc.iter_mut().zip(xs) {
-            let b = x[k];
-            if b != NONE {
-                *a += lp[k][b as usize & 3];
             }
         }
     }
@@ -282,8 +378,8 @@ impl ContextStats {
                 (((share + 1.0) / (total_share + k as f64)).ln(), lp)
             })
             .collect();
-        let lanes = (k == 2).then(|| lanes(&[&comps[0].1, &comps[1].1, &other]));
-        ContextModel { w, mixture: Some(Mixture { classes: comps, other, lanes }), offset: self.offset }
+        let two_class = (k == 2).then(|| TwoClassTables::new(&comps[0].1, &comps[1].1, &other, &w));
+        ContextModel { w, mixture: Some(Mixture { classes: comps, other, two_class }), offset: self.offset }
     }
 
     /// Add `other`'s counts into `self`, aligning mixture classes by expected
@@ -395,6 +491,72 @@ impl ContextStats {
             return out;
         }
         let k = self.classes.len();
+        if k == 2 {
+            // Fast 2-class MAP-EM: single scalar delta sum + sigmoid_fast.
+            let mut cur = self.classes.clone();
+            let mut obs_up = [[0.0f64; 4]; UP];
+            for x in &obs.windows {
+                for (slot, &b) in obs_up.iter_mut().zip(&x[..UP]) {
+                    if b != NONE {
+                        slot[b as usize & 3] += 1.0;
+                    }
+                }
+            }
+            let obs_n = obs.windows.len() as f64;
+            for _ in 0..15 {
+                let total_share = cur[0].0 + cur[1].0;
+                let lw0 = ((cur[0].0 + 1.0) / (total_share + 2.0)).ln();
+                let lw1 = ((cur[1].0 + 1.0) / (total_share + 2.0)).ln();
+                let lp0: Vec<[f64; 4]> = cur[0]
+                    .1
+                    .iter()
+                    .map(|c| {
+                        let t: f64 = c.iter().map(|&v| v + 1.0).sum();
+                        std::array::from_fn(|b| ((c[b] + 1.0) / t).ln())
+                    })
+                    .collect();
+                let lp1: Vec<[f64; 4]> = cur[1]
+                    .1
+                    .iter()
+                    .map(|c| {
+                        let t: f64 = c.iter().map(|&v| v + 1.0).sum();
+                        std::array::from_fn(|b| ((c[b] + 1.0) / t).ln())
+                    })
+                    .collect();
+                let dp = delta_pair_table(&lp0, &lp1);
+                let lw_diff = lw1 - lw0;
+                let mut sh0 = 0.0;
+                let mut c0 = [[0.0f64; 5]; UP];
+                for x in &obs.windows {
+                    let mut s = lw_diff;
+                    for (p, row) in dp.iter().enumerate() {
+                        s += row[(x[2 * p].min(NONE) as usize) * 5 + (x[2 * p + 1].min(NONE) as usize)];
+                    }
+                    let r0 = crate::coding::sigmoid_fast(-s);
+                    sh0 += r0;
+                    for (slot, &b) in c0.iter_mut().zip(&x[..UP]) {
+                        slot[b.min(NONE) as usize] += r0;
+                    }
+                }
+                let sh1 = obs_n - sh0;
+                let mut next = self.classes.clone();
+                next[0].0 += sh0;
+                next[1].0 += sh1;
+                for pos in 0..UP {
+                    for b in 0..4 {
+                        next[0].1[pos][b] += c0[pos][b];
+                        next[1].1[pos][b] += obs_up[pos][b] - c0[pos][b];
+                    }
+                }
+                let max_diff = (cur[0].0 - next[0].0).abs().max((cur[1].0 - next[1].0).abs());
+                cur = next;
+                if max_diff < 1e-3 {
+                    break;
+                }
+            }
+            out.classes = cur;
+            return out;
+        }
         let mut l = vec![0.0f64; k];
         let mut cur = self.classes.clone();
         for _ in 0..15 {
@@ -598,10 +760,105 @@ impl ContextCounts {
         let w = self.log_ratios();
         let other: Vec<[f64; 4]> = other_probs(&self.upstream[..UP], &self.downstream[..UP]).into_iter().map(|q| q.map(f64::ln)).collect();
         let n = self.windows.len();
-        let mut resp = vec![vec![0.0f64; classes]; n];
         let up: Vec<f64> = self.windows.iter().map(|x| log_lik(&w, x, 0..UP)).collect();
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by(|&a, &b| up[a].total_cmp(&up[b]).then(a.cmp(&b)));
+
+        if classes == 2 {
+            // Fast 2-class EM: scalar responsibility r0 (r1 = 1 - r0), single
+            // scalar M-step accumulator (recovering class 1 from total_up),
+            // and 2-base pair delta table + sigmoid_fast in the E-step.
+            let mut resp0 = vec![0.0f64; n];
+            for (rank, &i) in order.iter().enumerate() {
+                if rank * 2 < n {
+                    resp0[i] = 1.0;
+                }
+            }
+            let total_up: [[f64; 4]; UP] = std::array::from_fn(|k| std::array::from_fn(|b| self.chosen[k][b] as f64));
+            let mut c0 = [[0.0f64; 5]; UP];
+            let mut counts0 = vec![[0.0f64; 4]; UP];
+            let mut counts1 = vec![[0.0f64; 4]; UP];
+            let mut sh0 = 0.0;
+            let mut sh1 = 0.0;
+            let mut lw0 = 0.0;
+            let mut lw1 = 0.0;
+            let mut lp0 = Vec::new();
+            let mut lp1 = Vec::new();
+            let n_f = n as f64;
+            let denom = (n + 2) as f64;
+            for iteration in 0..=MIXTURE_ITERATIONS {
+                sh0 = 0.0;
+                c0.fill([1.0; 5]);
+                for (x, &r0) in self.windows.iter().zip(&resp0) {
+                    sh0 += r0;
+                    for (slot, &b) in c0.iter_mut().zip(&x[..UP]) {
+                        slot[b.min(NONE) as usize] += r0;
+                    }
+                }
+                sh1 = n_f - sh0;
+                for k in 0..UP {
+                    for b in 0..4 {
+                        counts0[k][b] = c0[k][b];
+                        counts1[k][b] = (total_up[k][b] + 2.0 - c0[k][b]).max(1.0);
+                    }
+                }
+                lw0 = ((sh0 + 1.0) / denom).ln();
+                lw1 = ((sh1 + 1.0) / denom).ln();
+                lp0 = log_probs(&counts0);
+                lp1 = log_probs(&counts1);
+                if iteration == MIXTURE_ITERATIONS {
+                    break;
+                }
+                let dp = delta_pair_table(&lp0, &lp1);
+                let lw_diff = lw1 - lw0;
+                let mut max_diff = 0.0f64;
+                let (win_chunks, win_rem) = self.windows.as_chunks::<BATCH>();
+                let (resp_chunks, resp_rem) = resp0.as_chunks_mut::<BATCH>();
+                for (xs, rs) in win_chunks.iter().zip(resp_chunks.iter_mut()) {
+                    let mut sums = [lw_diff; BATCH];
+                    for (p, row) in dp.iter().enumerate() {
+                        let k0 = 2 * p;
+                        let k1 = k0 + 1;
+                        for j in 0..BATCH {
+                            let x = &xs[j];
+                            sums[j] += row[(x[k0].min(NONE) as usize) * 5 + (x[k1].min(NONE) as usize)];
+                        }
+                    }
+                    for j in 0..BATCH {
+                        let nr = crate::coding::sigmoid_fast(-sums[j]);
+                        max_diff = max_diff.max((nr - rs[j]).abs());
+                        rs[j] = nr;
+                    }
+                }
+                for (x, r) in win_rem.iter().zip(resp_rem.iter_mut()) {
+                    let mut s = lw_diff;
+                    for (p, row) in dp.iter().enumerate() {
+                        s += row[(x[2 * p].min(NONE) as usize) * 5 + (x[2 * p + 1].min(NONE) as usize)];
+                    }
+                    let nr = crate::coding::sigmoid_fast(-s);
+                    max_diff = max_diff.max((nr - *r).abs());
+                    *r = nr;
+                }
+                if max_diff < 1e-6 {
+                    break;
+                }
+            }
+            let two_class = Some(TwoClassTables::new(&lp0, &lp1, &other, &w));
+            let comps = vec![(lw0, lp0), (lw1, lp1)];
+            let mut model = ContextModel { w, mixture: Some(Mixture { classes: comps, other, two_class }), offset: 0.0 };
+            if let Some(centre) = centre
+                && !centre.windows.is_empty()
+            {
+                model.offset = centre.windows.iter().map(|x| model.window_weight(x)).sum::<f64>() / centre.windows.len() as f64;
+            }
+            let class_stats = vec![
+                (sh0, counts0.into_iter().map(|row| row.map(|v| (v - 1.0).max(0.0))).collect()),
+                (sh1, counts1.into_iter().map(|row| row.map(|v| (v - 1.0).max(0.0))).collect()),
+            ];
+            return (model, class_stats);
+        }
+
+        let mut resp = vec![vec![0.0f64; classes]; n];
         for (rank, &i) in order.iter().enumerate() {
             resp[i][rank * classes / n] = 1.0;
         }
@@ -688,8 +945,7 @@ impl ContextCounts {
                 }
             }
         }
-        let lanes = (classes == 2).then(|| lanes(&[&comps[0].1, &comps[1].1, &other]));
-        let mut model = ContextModel { w, mixture: Some(Mixture { classes: comps, other, lanes }), offset: 0.0 };
+        let mut model = ContextModel { w, mixture: Some(Mixture { classes: comps, other, two_class: None }), offset: 0.0 };
         if let Some(centre) = centre
             && !centre.windows.is_empty()
         {
@@ -741,9 +997,9 @@ struct Mixture {
     /// Per upstream slot, ln Q(base) at the candidate starts not chosen
     /// ([`other_probs`]).
     other: Vec<[f64; 4]>,
-    /// With two classes: their and `other`'s log probabilities as
-    /// [`Lanes`] (class 0, class 1, other).
-    lanes: Option<Box<Lanes>>,
+    /// With two classes: branchless 2-base pair tables folding `lp - other`
+    /// and downstream weights.
+    two_class: Option<Box<TwoClassTables>>,
 }
 
 /// Per-offset base weights (log ratios), or a mixture for the upstream part,
@@ -792,18 +1048,17 @@ impl ContextModel {
             out.extend(windows.iter().map(|x| self.weight_of(x)));
             return;
         };
-        let (Some(t), [(lw0, _), (lw1, _)]) = (&m.lanes, &m.classes[..]) else {
+        let (Some(t), [(lw0, _), (lw1, _)]) = (&m.two_class, &m.classes[..]) else {
             out.extend(windows.iter().map(|x| self.weight_of(x)));
             return;
         };
-        // Two classes: as `window_weight`, several windows at once.
-        for xs in windows.chunks(BATCH) {
-            let up = lane_sums_batch(t, xs);
-            let down = down_sums_batch(&self.w, xs);
-            for (&[s0, s1, so, _], d) in up.iter().zip(down).take(xs.len()) {
-                let up = crate::coding::log_sum_exp2(lw0 + s0, lw1 + s1) - so;
-                out.push((up + d) - self.offset);
-            }
+        // Two classes: branchless 2-base pair tables, 4 windows at once.
+        let (chunks, rem) = windows.as_chunks::<BATCH>();
+        for xs in chunks {
+            t.score_batch4(*lw0, *lw1, self.offset, xs, out);
+        }
+        for x in rem {
+            out.push(t.score_one(*lw0, *lw1, x) - self.offset);
         }
     }
 
@@ -835,11 +1090,8 @@ impl ContextModel {
     /// The uncentred weight of a window, for a mixture model.
     fn window_weight(&self, x: &Window) -> f64 {
         let m = self.mixture.as_ref().expect("a mixture model");
-        if let (Some(t), [(lw0, _), (lw1, _)]) = (&m.lanes, &m.classes[..]) {
-            // Two classes: the three upstream sums in one pass.
-            let [s0, s1, so, _] = lane_sums(t, x);
-            let up = crate::coding::log_sum_exp2(lw0 + s0, lw1 + s1) - so;
-            return up + log_lik(&self.w, x, UP..LEN);
+        if let (Some(t), [(lw0, _), (lw1, _)]) = (&m.two_class, &m.classes[..]) {
+            return t.score_one(*lw0, *lw1, x);
         }
         let l: Vec<f64> = m.classes.iter().map(|(lw, lp)| lw + log_lik(lp, x, 0..UP)).collect();
         let up = log_sum_exp(l.iter().copied()) - log_lik(&m.other, x, 0..UP);
