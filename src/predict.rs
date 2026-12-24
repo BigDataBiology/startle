@@ -811,45 +811,80 @@ fn build_model_with_coding(
     trained: &TrainedModel,
     code: &GeneticCode,
     max_orf_codons: usize,
-    mut coding: CodingModel,
+    coding: CodingModel,
     bg_stops: [f64; 64],
     coding_start_mass: f64,
 ) -> Model {
-    let features = trained.features;
-    let learn = trained.learned;
+    let adjacency = trained.features.adjacency.then(|| match (trained.learned, trained.features.any_overlap) {
+        (false, _) => Adjacency::zero(),
+        (true, false) => trained.adjacency.model(),
+        (true, true) => trained.adjacency.model_any_overlap(trained.overlap_limit),
+    });
+    build_model_parts(
+        trained.features,
+        trained.learned,
+        &trained.stop_counts,
+        &trained.starts,
+        &trained.all_starts,
+        trained.context.as_ref(),
+        &trained.length,
+        &trained.adjacency,
+        trained.typical_share,
+        code,
+        max_orf_codons,
+        coding,
+        bg_stops,
+        coding_start_mass,
+        adjacency,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_model_parts(
+    features: Features,
+    learn: bool,
+    stop_counts: &[u64; 64],
+    starts_cnt: &StartCounts,
+    all_starts_cnt: &StartCounts,
+    context_stats: Option<&crate::context::ContextStats>,
+    length_cnt: &LengthCounts,
+    adj_cnt: &AdjacencyCounts,
+    typical_share: Option<f64>,
+    code: &GeneticCode,
+    max_orf_codons: usize,
+    mut coding: CodingModel,
+    bg_stops: [f64; 64],
+    coding_start_mass: f64,
+    adjacency: Option<Adjacency>,
+) -> Model {
     let start = if features.start_prior && learn {
-        trained.starts.prior_centred_on(&trained.all_starts)
+        starts_cnt.prior_centred_on(all_starts_cnt)
     } else {
         StartPrior::flat()
     };
-    let mut length = if features.length && learn { trained.length.model() } else { LengthModel::flat() };
+    let mut length = if features.length && learn { length_cnt.model() } else { LengthModel::flat() };
     length.tabulate(max_orf_codons);
-    let generative_active = features.generative && learn && length.params().is_some() && trained.adjacency.apart_pairs() >= adjacency::MIN_PAIRS;
-    let context = trained.context.as_ref().map_or_else(ContextModel::flat, crate::context::ContextStats::model);
+    let generative_active = features.generative && learn && length.params().is_some() && adj_cnt.apart_pairs() >= adjacency::MIN_PAIRS;
+    let context = context_stats.map_or_else(ContextModel::flat, crate::context::ContextStats::model);
     let mut stop_w = [0.0f64; 64];
     let (gene_prior, saved_ig_per_bp, start_presence) = if generative_active {
         let n_stops = (0..64).filter(|&c| code.is_stop(c)).count() as f64;
-        let tot_g = trained.stop_counts.iter().sum::<u64>() as f64;
+        let tot_g = stop_counts.iter().sum::<u64>() as f64;
         if tot_g > 0.0 && n_stops > 0.0 {
             for c in 0..64 {
                 if code.is_stop(c) && bg_stops[c] > 0.0 {
-                    let pg = (trained.stop_counts[c] as f64 + 1.0) / (tot_g + n_stops);
+                    let pg = (stop_counts[c] as f64 + 1.0) / (tot_g + n_stops);
                     stop_w[c] = (pg / bg_stops[c]).ln();
                 }
             }
         }
-        let q = 1.0 / (1.0 + trained.adjacency.mean_apart());
+        let q = 1.0 / (1.0 + adj_cnt.mean_apart());
         let sp = -(coding_start_mass.max(1e-9)).ln();
         ((0.5 * q).ln(), -(1.0 - q).ln(), sp)
     } else {
         (0.0, 0.0, 0.0)
     };
-    let adjacency = features.adjacency.then(|| match (learn, features.any_overlap) {
-        (false, _) => Adjacency::zero(),
-        (true, false) => trained.adjacency.model(),
-        (true, true) => trained.adjacency.model_any_overlap(trained.overlap_limit),
-    });
-    if let Some(pi) = trained.typical_share {
+    if let Some(pi) = typical_share {
         coding.set_stopfree(code, pi);
     }
     Model {
@@ -1379,7 +1414,8 @@ pub fn predict_with_options(
             };
             let old_genes = std::mem::take(&mut pred.genes[i]);
             let old_scores = std::mem::take(&mut prev_scores[i]);
-            let new_genes = adapt_contig_core(p, &local_counts, &prior_model, code, &stops, None, old_genes.clone(), old_scores, 5);
+            let adapt_prior = AdaptPrior::new(&prior_model, None);
+            let new_genes = adapt_contig_core(p, &local_counts, &adapt_prior, code, &stops, old_genes.clone(), old_scores, 5);
             let changed = new_genes.len() != old_genes.len()
                 || new_genes.iter().zip(&old_genes).any(|(a, b)| a.gene != b.gene);
             het.contigs[i].adapted = changed;
@@ -1447,6 +1483,28 @@ pub struct BankChoice {
     pub log_lik: f64,
 }
 
+/// Precomputed prior state for fast repeated MAP adaptation across contigs.
+struct AdaptPrior {
+    prior: TrainedModel,
+    coding: crate::coding::AdaptedCodingPrior,
+    prior_adj: Option<Adjacency>,
+    prior_overlap_dists: Option<[crate::overlap::OverlapDist; 3]>,
+}
+
+impl AdaptPrior {
+    fn new(base_trained: &TrainedModel, override_genes: Option<f64>) -> Self {
+        let (prior, prior_hex_trans) = base_trained.prior_for_adaptation(override_genes);
+        let coding = base_trained.hexamers.adaptation_prior(prior_hex_trans);
+        let prior_adj = prior.features.adjacency.then(|| match (prior.learned, prior.features.any_overlap) {
+            (false, _) => Adjacency::zero(),
+            (true, false) => prior.adjacency.model(),
+            (true, true) => prior.adjacency.model_any_overlap(prior.overlap_limit),
+        });
+        let prior_overlap_dists = prior_adj.as_ref().and_then(Adjacency::overlap_dists);
+        AdaptPrior { prior, coding, prior_adj, prior_overlap_dists }
+    }
+}
+
 /// Pre-built per-bank-model state (computed once for the whole run).
 struct BankEntry<'a> {
     name: &'a str,
@@ -1463,10 +1521,12 @@ struct BankEntry<'a> {
     ln_pi_ig: f64,
     /// Per-bp intergenic log-probability `ln(1 - q)`.
     ln_1m_q: f64,
+    /// Precomputed MAP adaptation prior (when adaptation is enabled).
+    adapt_prior: Option<AdaptPrior>,
 }
 
 impl<'a> BankEntry<'a> {
-    fn new(name: &'a str, trained: &'a TrainedModel, max_codons: usize) -> anyhow::Result<Self> {
+    fn new(name: &'a str, trained: &'a TrainedModel, max_codons: usize, do_adapt: bool, adapt_prior_genes: Option<f64>) -> anyhow::Result<Self> {
         let code = GeneticCode::new(trained.table)?;
         let model = build_model(trained, &code, max_codons);
         let (bg_codon_lp, bg_trans_lp) = trained.hexamers.bg_chain();
@@ -1478,6 +1538,7 @@ impl<'a> BankEntry<'a> {
         let q = 1.0 / (1.0 + mean_ig);
         let ln_pi_ig = (mean_ig / (mean_gene_bp + mean_ig)).ln();
         let ln_1m_q = (1.0 - q).ln();
+        let adapt_prior = do_adapt.then(|| AdaptPrior::new(trained, adapt_prior_genes));
         Ok(BankEntry {
             name,
             trained,
@@ -1491,6 +1552,7 @@ impl<'a> BankEntry<'a> {
             stops,
             ln_pi_ig,
             ln_1m_q,
+            adapt_prior,
         })
     }
 }
@@ -1525,28 +1587,27 @@ fn adapt_contig(
     p: &mut Prepared,
     local_counts: &[crate::coding::OrfLocalCounts],
     winner: &BankEntry,
-    override_genes: Option<f64>,
     genes: Vec<Scored>,
     prev_scores: StartScores,
     rounds: usize,
 ) -> Vec<Scored> {
-    adapt_contig_core(p, local_counts, winner.trained, &winner.code, &winner.stops, override_genes, genes, prev_scores, rounds)
+    let ap = winner.adapt_prior.as_ref().expect("adapt_prior populated when adapting");
+    adapt_contig_core(p, local_counts, ap, &winner.code, &winner.stops, genes, prev_scores, rounds)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn adapt_contig_core(
     p: &mut Prepared,
     local_counts: &[crate::coding::OrfLocalCounts],
-    base_trained: &TrainedModel,
+    adapt_prior: &AdaptPrior,
     code: &GeneticCode,
     stops: &[bool; 64],
-    override_genes: Option<f64>,
     mut genes: Vec<Scored>,
     mut prev_scores: StartScores,
     rounds: usize,
 ) -> Vec<Scored> {
     let max_codons = p.orfs.iter().map(|o| (o.end - o.begin) / 3).max().unwrap_or(0);
-    let (prior, prior_hex_trans) = base_trained.prior_for_adaptation(override_genes);
+    let prior = &adapt_prior.prior;
     let mut scores = Vec::new();
     // Contig background hexamers are invariant across adaptation rounds.
     let mut bg_obs = HexamerCounts::new();
@@ -1597,25 +1658,9 @@ fn adapt_contig_core(
                 }
             }
         }
-        let (coding, bg_stops, start_mass) = base_trained.hexamers.model_adapted(&obs_hex, prior_hex_trans, code);
+        let (coding, bg_stops, start_mass) = adapt_prior.coding.adapt(&obs_hex, code);
         let context = prior.context.as_ref().map(|c| c.adapt_with(&obs_ctx));
-        let adapted = TrainedModel {
-            table: prior.table,
-            features: prior.features,
-            learned: prior.learned,
-            hexamers: prior.hexamers.clone(),
-            stop_counts,
-            starts,
-            all_starts,
-            context,
-            length: lengths,
-            adjacency: pairs,
-            overlap_limit: prior.overlap_limit,
-            typical_share: prior.typical_share,
-            eb_prior: prior.eb_prior,
-            comment: prior.comment.clone(),
-        };
-        if adapted.features.stopfree {
+        if prior.features.stopfree {
             p.sf_rates.clear();
             p.sf_rates.extend(local_counts.iter().map(|lc| {
                 let (rate, p_loc) = coding.local_stopfree_from_counts(lc, stops);
@@ -1626,7 +1671,36 @@ fn adapt_contig_core(
                 (rate, adj)
             }));
         }
-        let model = build_model_with_coding(&adapted, code, max_codons, coding, bg_stops, start_mass);
+        let adjacency = if !prior.features.adjacency {
+            None
+        } else if pairs.all_pairs() == prior.adjacency.all_pairs() && pairs.pairs() == prior.adjacency.pairs() {
+            adapt_prior.prior_adj.clone()
+        } else if !prior.learned {
+            Some(Adjacency::zero())
+        } else if !prior.features.any_overlap {
+            Some(pairs.model())
+        } else if pairs.overlaps_equal(&prior.adjacency) {
+            Some(pairs.model_any_overlap_reusing(prior.overlap_limit, adapt_prior.prior_overlap_dists.as_ref()))
+        } else {
+            Some(pairs.model_any_overlap(prior.overlap_limit))
+        };
+        let model = build_model_parts(
+            prior.features,
+            prior.learned,
+            &stop_counts,
+            &starts,
+            &all_starts,
+            context.as_ref(),
+            &lengths,
+            &pairs,
+            prior.typical_share,
+            code,
+            max_codons,
+            coding,
+            bg_stops,
+            start_mass,
+            adjacency,
+        );
         scores.clear();
         let next = predict_contig(p, &model, &mut scores);
         let same = next.len() == genes.len()
@@ -1652,11 +1726,12 @@ pub fn predict_with_bank(
     if bank.models.is_empty() {
         anyhow::bail!("model bank is empty");
     }
+    let do_adapt = opts.adapt || opts.adapt_prior_genes.is_some();
     let max_codons = contigs.iter().map(|s| s.len() / 3).max().unwrap_or(0).max(2000);
     let entries: Vec<BankEntry> = bank
         .models
         .iter()
-        .map(|(name, m)| BankEntry::new(name, m, max_codons))
+        .map(|(name, m)| BankEntry::new(name, m, max_codons, do_adapt, opts.adapt_prior_genes))
         .collect::<anyhow::Result<_>>()?;
     let tables: Vec<u8> = {
         let mut ts: Vec<u8> = entries.iter().map(|e| e.trained.table).collect();
@@ -1782,7 +1857,7 @@ pub fn predict_with_bank(
         if do_adapt && has_complete {
             let (p, local_counts) = by_table.get_mut(&winner.trained.table).expect("prepared table");
             let rounds = if opts.adapt_rounds == 0 { 3 } else { opts.adapt_rounds };
-            best_genes = adapt_contig(p, local_counts, winner, opts.adapt_prior_genes, best_genes, best_start_scores, rounds);
+            best_genes = adapt_contig(p, local_counts, winner, best_genes, best_start_scores, rounds);
         }
 
         all_genes.push(best_genes);

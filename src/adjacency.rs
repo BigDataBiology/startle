@@ -164,6 +164,15 @@ impl Adjacency {
         self.overlap.as_ref().map(|o| &o[a.index()])
     }
 
+    /// Learned overlap distributions for all 3 arrangements, when fitted.
+    pub(crate) fn overlap_dists(&self) -> Option<[OverlapDist; 3]> {
+        let ov = self.overlap.as_ref()?;
+        let d0 = ov[0].dist()?.clone();
+        let d1 = ov[1].dist()?.clone();
+        let d2 = ov[2].dist()?.clone();
+        Some([d0, d1, d2])
+    }
+
     /// β for arrangement `a` at distance `d` (≥ −limit, if there is one).
     pub fn at(&self, a: Arrangement, d: isize) -> f64 {
         let i = match (self.limit, &self.overlap) {
@@ -563,6 +572,16 @@ impl AdjacencyCounts {
         self.pairs
     }
 
+    /// All legal consecutive pairs counted (including overlaps > `MAX_OVERLAP`).
+    pub fn all_pairs(&self) -> usize {
+        self.all_pairs
+    }
+
+    /// Whether the overlap-length histograms match `other` exactly.
+    pub fn overlaps_equal(&self, other: &Self) -> bool {
+        self.overlaps == other.overlaps
+    }
+
     /// Raw sufficient statistics for model export and pooling.
     #[allow(clippy::type_complexity)]
     pub fn raw(&self) -> (&[Vec<f64>; 3], usize, f64, [usize; 2], usize, &[Vec<f64>; 3], usize, f64) {
@@ -687,6 +706,14 @@ impl AdjacencyCounts {
     /// overlaps counted at all, [`Self::model`] (and limited: nothing says
     /// genes overlap).
     pub fn model_any_overlap(&self, limit: Option<usize>) -> Adjacency {
+        self.model_any_overlap_reusing(limit, None)
+    }
+
+    /// As [`Self::model_any_overlap`], optionally reusing pre-fitted
+    /// `cached_overlaps` when the overlap histograms and `limit` are unchanged
+    /// from a prior model (avoids refitting [`Geometrics`] and [`OverlapDist`]
+    /// on contigs with no new overlapping gene pairs).
+    pub(crate) fn model_any_overlap_reusing(&self, limit: Option<usize>, cached_overlaps: Option<&[OverlapDist; 3]>) -> Adjacency {
         if self.all_pairs < MIN_PAIRS {
             return Adjacency::zero();
         }
@@ -715,8 +742,13 @@ impl AdjacencyCounts {
                 .collect()
         });
         // One smooth shape, from all overlaps (some arrangements have few).
-        let shape = Geometrics::fit(&pooled, limit);
-        let dists = Arrangement::ALL.map(|a| OverlapDist::fit(&self.overlaps[a.index()], shape.clone(), limit));
+        let dists = match cached_overlaps {
+            Some(cached) => cached.clone(),
+            None => {
+                let shape = Geometrics::fit(&pooled, limit);
+                Arrangement::ALL.map(|a| OverlapDist::fit(&self.overlaps[a.index()], shape.clone(), limit))
+            }
+        };
         let levels = Arrangement::ALL.map(|a| {
             let d = &dists[a.index()];
             let v = self.overlaps[a.index()].iter().sum::<f64>() / d.seen_mass();

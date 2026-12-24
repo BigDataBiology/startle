@@ -154,13 +154,13 @@ impl HexamerCounts {
     pub fn bg_stop_probs(&self, code: &GeneticCode) -> [f64; 64] {
         let tb = self.background.iter().sum::<u64>() as f64 + N_HEXAMERS as f64;
         let mut out = [0.0f64; 64];
-        for c in 0..64 {
+        for (c, slot) in out.iter_mut().enumerate() {
             if code.is_stop(c) {
                 let mut sum = 0.0;
                 for b in 0..64 {
                     sum += self.background[(c << 6) | b] as f64 + 1.0;
                 }
-                out[c] = sum / tb;
+                *slot = sum / tb;
             }
         }
         out
@@ -253,6 +253,45 @@ impl HexamerCounts {
         }
     }
 
+    /// Precompute prior arrays for fast repeated conjugate MAP adaptation
+    /// against many contigs ([`AdaptedCodingPrior::adapt`]).
+    pub fn adaptation_prior(&self, prior_coding_transitions: f64) -> AdaptedCodingPrior {
+        let tc_p = self.n_coding() as f64 + N_HEXAMERS as f64;
+        let tb_p = self.background.iter().sum::<u64>() as f64 + N_HEXAMERS as f64;
+        let alpha_c = prior_coding_transitions.max(1.0);
+        let alpha_b = (alpha_c * (tb_p / tc_p)).max(1.0);
+        let inv_tc_p = 1.0 / tc_p;
+        let inv_tb_p = 1.0 / tb_p;
+        let mut c_prior = vec![0.0f64; N_HEXAMERS];
+        let mut b_prior = vec![0.0f64; N_HEXAMERS];
+        let mut base_hex_llr = vec![0.0f64; N_HEXAMERS];
+        for h in 0..N_HEXAMERS {
+            let cp = alpha_c * ((self.coding[h] as f64 + 1.0) * inv_tc_p);
+            let bp = alpha_b * ((self.background[h] as f64 + 1.0) * inv_tb_p);
+            c_prior[h] = cp;
+            b_prior[h] = bp;
+            base_hex_llr[h] = (cp / bp).ln();
+        }
+        let bt_p = self.bg_bases.iter().sum::<u64>() as f64 + 4.0;
+        let alpha_bases = (alpha_b * 1.5).max(4.0);
+        let bg_bases_prior = std::array::from_fn(|b| alpha_bases * ((self.bg_bases[b] as f64 + 1.0) / bt_p));
+        let bg_dinucs_prior = std::array::from_fn(|a| {
+            let rp = self.bg_dinucs[a].iter().sum::<u64>() as f64 + 4.0;
+            let ar = bg_bases_prior[a];
+            std::array::from_fn(|b| ar * ((self.bg_dinucs[a][b] as f64 + 1.0) / rp))
+        });
+        AdaptedCodingPrior {
+            alpha_c,
+            alpha_b,
+            c_prior: c_prior.try_into().expect("4096 hexamers"),
+            b_prior: b_prior.try_into().expect("4096 hexamers"),
+            base_hex_llr: base_hex_llr.try_into().expect("4096 hexamers"),
+            alpha_bases,
+            bg_bases_prior,
+            bg_dinucs_prior,
+        }
+    }
+
     /// Conjugate Dirichlet posterior coding model combining `self` (the crisp
     /// pooled cluster distribution) weighted by `prior_coding_transitions` with
     /// newly observed contig counts `obs`.
@@ -263,39 +302,62 @@ impl HexamerCounts {
     /// reproduces [`Self::model`] identically. Also returns posterior
     /// `(bg_stop_probs, coding_start_mass)` for generative mode.
     pub fn model_adapted(&self, obs: &HexamerCounts, prior_coding_transitions: f64, code: &GeneticCode) -> (CodingModel, [f64; 64], f64) {
-        let tc_p = self.n_coding() as f64 + N_HEXAMERS as f64;
-        let tb_p = self.background.iter().sum::<u64>() as f64 + N_HEXAMERS as f64;
-        let alpha_c = prior_coding_transitions.max(1.0);
-        // Preserve the prior's coding-to-background mass ratio.
-        let alpha_b = (alpha_c * (tb_p / tc_p)).max(1.0);
-        let tc = alpha_c + obs.n_coding() as f64;
-        let tb = alpha_b + obs.background.iter().sum::<u64>() as f64;
+        self.adaptation_prior(prior_coding_transitions).adapt(obs, code)
+    }
+}
+
+/// Precomputed conjugate Dirichlet prior for fast repeated MAP adaptation
+/// ([`HexamerCounts::adaptation_prior`]).
+#[derive(Clone, Debug)]
+pub struct AdaptedCodingPrior {
+    alpha_c: f64,
+    alpha_b: f64,
+    c_prior: Box<[f64; N_HEXAMERS]>,
+    b_prior: Box<[f64; N_HEXAMERS]>,
+    base_hex_llr: Box<[f64; N_HEXAMERS]>,
+    alpha_bases: f64,
+    bg_bases_prior: [f64; 4],
+    bg_dinucs_prior: [[f64; 4]; 4],
+}
+
+impl AdaptedCodingPrior {
+    /// Produce the conjugate posterior `(CodingModel, bg_stop_probs, coding_start_mass)`
+    /// by combining this prior with contig observations `obs`, avoiding `ln()`
+    /// on hexamers not observed on the contig.
+    pub fn adapt(&self, obs: &HexamerCounts, code: &GeneticCode) -> (CodingModel, [f64; 64], f64) {
+        let tc = self.alpha_c + obs.n_coding() as f64;
+        let tb = self.alpha_b + obs.background.iter().sum::<u64>() as f64;
+        let ratio_scale = tb / tc;
+        let ln_ratio_scale = ratio_scale.ln();
 
         let mut first_c = [0.0f64; 64];
         let mut first_b = [0.0f64; 64];
-        let mut hex_llr = vec![0.0f64; N_HEXAMERS];
-        let inv_tc_p = 1.0 / tc_p;
-        let inv_tb_p = 1.0 / tb_p;
-        let ratio_scale = tb / tc;
+        let mut hex_llr = [0.0f64; N_HEXAMERS];
         for h in 0..N_HEXAMERS {
-            let c_num = alpha_c * ((self.coding[h] as f64 + 1.0) * inv_tc_p) + obs.coding[h] as f64;
-            let b_num = alpha_b * ((self.background[h] as f64 + 1.0) * inv_tb_p) + obs.background[h] as f64;
+            let oc = obs.coding[h];
+            let ob = obs.background[h];
+            let c_num = self.c_prior[h] + oc as f64;
+            let b_num = self.b_prior[h] + ob as f64;
             first_c[h >> 6] += c_num;
             first_b[h >> 6] += b_num;
-            hex_llr[h] = (c_num / b_num * ratio_scale).ln();
+            hex_llr[h] = if (oc | ob) == 0 {
+                self.base_hex_llr[h] + ln_ratio_scale
+            } else {
+                (c_num / b_num * ratio_scale).ln()
+            };
         }
         let inv_tc = 1.0 / tc;
         let inv_tb = 1.0 / tb;
-        let codon_llr: Vec<f64> = (0..64)
-            .map(|c| {
-                first_c[c] *= inv_tc;
-                first_b[c] *= inv_tb;
-                (first_c[c] / first_b[c]).ln()
-            })
-            .collect();
-        let transition_llr: Vec<f64> = (0..N_HEXAMERS)
-            .map(|h| hex_llr[h] - codon_llr[h >> 6])
-            .collect();
+        let mut codon_llr = Box::new([0.0f64; 64]);
+        for c in 0..64 {
+            first_c[c] *= inv_tc;
+            first_b[c] *= inv_tb;
+            codon_llr[c] = (first_c[c] / first_b[c]).ln();
+        }
+        let mut transition_llr = Box::new([0.0f64; N_HEXAMERS]);
+        for h in 0..N_HEXAMERS {
+            transition_llr[h] = hex_llr[h] - codon_llr[h >> 6];
+        }
 
         let mut bg_stops = [0.0f64; 64];
         let mut start_mass = 0.0;
@@ -308,25 +370,16 @@ impl HexamerCounts {
             }
         }
 
-        // Conjugate update for background base and dinucleotide distributions.
-        let bt_p = self.bg_bases.iter().sum::<u64>() as f64 + 4.0;
-        let alpha_bases = (alpha_b * 1.5).max(4.0);
-        let bt = alpha_bases + obs.bg_bases.iter().sum::<u64>() as f64;
-        let bg_bases = std::array::from_fn(|b| {
-            (alpha_bases * ((self.bg_bases[b] as f64 + 1.0) / bt_p) + obs.bg_bases[b] as f64) / bt
-        });
+        let bt = self.alpha_bases + obs.bg_bases.iter().sum::<u64>() as f64;
+        let bg_bases = std::array::from_fn(|b| (self.bg_bases_prior[b] + obs.bg_bases[b] as f64) / bt);
         let bg_dinucs = std::array::from_fn(|a| {
-            let rp = self.bg_dinucs[a].iter().sum::<u64>() as f64 + 4.0;
-            let ar = alpha_bases * ((self.bg_bases[a] as f64 + 1.0) / bt_p);
-            let rt = ar + obs.bg_dinucs[a].iter().sum::<u64>() as f64;
-            std::array::from_fn(|b| {
-                (ar * ((self.bg_dinucs[a][b] as f64 + 1.0) / rp) + obs.bg_dinucs[a][b] as f64) / rt
-            })
+            let rt = self.bg_bases_prior[a] + obs.bg_dinucs[a].iter().sum::<u64>() as f64;
+            std::array::from_fn(|b| (self.bg_dinucs_prior[a][b] + obs.bg_dinucs[a][b] as f64) / rt)
         });
 
         let model = CodingModel {
-            codon_llr: codon_llr.try_into().expect("64 codons"),
-            transition_llr: transition_llr.try_into().expect("4096 hexamers"),
+            codon_llr,
+            transition_llr,
             bg_bases,
             bg_dinucs,
             stops: [false; 64],

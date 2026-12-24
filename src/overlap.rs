@@ -38,6 +38,8 @@
 //! the counts describe only the lengths up to `L`, and the lengths beyond
 //! take `G`'s own probability.
 
+use crate::coding::log_sum_exp2;
+
 /// A mixture of geometric distributions on lengths ≥ 1: component `k` has
 /// weight `pi[k]` and `P(o) = (1 − s) s^(o − 1)`, with mean `1 / (1 − s)`.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,8 +52,20 @@ impl Geometrics {
     /// `ln P(o)`, for `o ≥ 1`.
     pub fn ln_p(&self, o: usize) -> f64 {
         assert!(o >= 1);
-        let terms = [0, 1].map(|k| self.pi[k].ln() + (1.0 - self.s[k]).ln() + (o - 1) as f64 * self.s[k].ln());
-        log_sum_exp(terms)
+        let om1 = (o - 1) as f64;
+        let a = self.pi[0].ln() + (1.0 - self.s[0]).ln() + om1 * self.s[0].ln();
+        let b = self.pi[1].ln() + (1.0 - self.s[1]).ln() + om1 * self.s[1].ln();
+        log_sum_exp2(a, b)
+    }
+
+    #[inline]
+    fn ln_params(&self) -> (f64, f64, f64, f64) {
+        (
+            self.pi[0].ln() + (1.0 - self.s[0]).ln(),
+            self.pi[1].ln() + (1.0 - self.s[1]).ln(),
+            self.s[0].ln(),
+            self.s[1].ln(),
+        )
     }
 
     /// `P(o ≤ limit)`, or 1 without a limit.
@@ -64,32 +78,49 @@ impl Geometrics {
     /// one is given (the expected unseen lengths of each component are
     /// filled in by the E step). At least one positive weight is needed.
     pub fn fit(hist: &[f64], limit: Option<usize>) -> Self {
-        let total: f64 = hist.iter().sum();
+        let nz: Vec<(f64, f64)> = hist
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &h)| (h > 0.0).then_some(((i + 1) as f64, h)))
+            .collect();
+        let total: f64 = nz.iter().map(|&(_, h)| h).sum();
         assert!(total > 0.0, "no overlaps to fit");
-        let mean = hist.iter().enumerate().map(|(i, w)| (i + 1) as f64 * w).sum::<f64>() / total;
+        let mean = nz.iter().map(|&(o, h)| o * h).sum::<f64>() / total;
         // Start from one short and one long component around the mean.
         let s_of = |m: f64| 1.0 - 1.0 / m.max(1.0 + 1e-6);
         let mut g = Geometrics { pi: [0.5, 0.5], s: [s_of(0.5 * mean), s_of(2.0 * mean)] };
         for _ in 0..1000 {
             let z = [0, 1].map(|k| limit.map_or(1.0, |l| 1.0 - g.s[k].powi(l as i32)));
+            // Hoist loop-invariant logs out of the histogram scan.
+            let (ln_c0, ln_c1, ln_s0, ln_s1) = g.ln_params();
+            let d_c = ln_c1 - ln_c0;
+            let d_s = ln_s1 - ln_s0;
+            let finite = d_c.is_finite() && d_s.is_finite();
             // Responsibilities of each component for the seen lengths.
-            let mut w = [0.0; 2];
-            let mut wo = [0.0; 2];
-            for (i, &h) in hist.iter().enumerate().filter(|(_, h)| **h > 0.0) {
-                let o = i + 1;
-                let lt = [0, 1].map(|k| g.pi[k].ln() + (1.0 - g.s[k]).ln() + (o - 1) as f64 * g.s[k].ln());
-                let m = lt[0].max(lt[1]);
-                if !m.is_finite() {
-                    continue;
-                }
-                let e = [0, 1].map(|k| (lt[k] - m).exp());
-                let sum = e[0] + e[1];
-                for k in 0..2 {
-                    let r = e[k] / sum;
-                    w[k] += h * r;
-                    wo[k] += h * r * o as f64;
+            let mut w0 = 0.0;
+            let mut w1 = 0.0;
+            let mut wo0 = 0.0;
+            let mut wo1 = 0.0;
+            if finite {
+                for &(o, h) in &nz {
+                    let diff = d_c + (o - 1.0) * d_s;
+                    let r0 = if diff >= 40.0 {
+                        0.0
+                    } else if diff <= -40.0 {
+                        1.0
+                    } else {
+                        1.0 / (1.0 + diff.exp())
+                    };
+                    let hr0 = h * r0;
+                    let hr1 = h - hr0;
+                    w0 += hr0;
+                    w1 += hr1;
+                    wo0 += hr0 * o;
+                    wo1 += hr1 * o;
                 }
             }
+            let mut w = [w0, w1];
+            let mut wo = [wo0, wo1];
             // The unseen lengths (> limit): per seen one, component k has
             // pi_k (1 − z_k) / Σ pi_j z_j of them, of mean limit + 1 / (1 − s_k)
             // (geometric: no memory).
@@ -108,7 +139,7 @@ impl Geometrics {
             };
             let change = (0..2).map(|k| (next.pi[k] - g.pi[k]).abs() + (next.s[k] - g.s[k]).abs()).fold(0.0, f64::max);
             g = next;
-            if change < 1e-12 {
+            if change < 1e-10 {
                 break;
             }
         }
@@ -119,14 +150,6 @@ impl Geometrics {
         }
         g
     }
-}
-
-fn log_sum_exp<const N: usize>(x: [f64; N]) -> f64 {
-    let m = x.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if m == f64::NEG_INFINITY {
-        return m;
-    }
-    m + x.iter().map(|v| (v - m).exp()).sum::<f64>().ln()
 }
 
 /// A learned overlap-length distribution ([module docs](self)).
@@ -172,7 +195,7 @@ impl OverlapDist {
         // cannot underflow `exp(g)` to 0 and produce `-inf`.
         let ln_seen = self.seen_mass.ln();
         let ln_cg = c.ln() + g - ln_seen;
-        let ln_num = if n > 0.0 { log_sum_exp([n.ln(), ln_cg]) } else { ln_cg };
+        let ln_num = if n > 0.0 { log_sum_exp2(n.ln(), ln_cg) } else { ln_cg };
         ln_seen + ln_num - ((self.total - 1.0).max(0.0) + c).ln()
     }
 
@@ -194,31 +217,37 @@ impl OverlapDist {
 /// on a fine grid in `ln c`; with fewer than two counts, the largest value
 /// (the shape alone).
 fn best_concentration(counts: &[f64], total: f64, shape: &Geometrics, seen_mass: f64) -> f64 {
-    let grid = (-40..=200).map(|i| (i as f64 * 0.1).exp());
     if total < 2.0 {
         return (200.0f64 * 0.1).exp();
     }
     let ln_seen = seen_mass.ln();
+    let (ln_c0, ln_c1, ln_s0, ln_s1) = shape.ln_params();
     let g: Vec<(f64, f64, f64)> = counts
         .iter()
         .enumerate()
         .filter(|(_, n)| **n > 0.0)
-        .map(|(i, &n)| (n, (n - 1.0).max(0.0), shape.ln_p(i + 1) - ln_seen))
+        .map(|(i, &n)| {
+            let n_loo = (n - 1.0).max(0.0);
+            let ln_n_loo = if n_loo > 0.0 { n_loo.ln() } else { f64::NEG_INFINITY };
+            let om1 = i as f64;
+            let ln_p = log_sum_exp2(ln_c0 + om1 * ln_s0, ln_c1 + om1 * ln_s1);
+            (n, ln_n_loo, ln_p - ln_seen)
+        })
         .collect();
-    let loo = |c: f64| {
-        let ln_c = c.ln();
-        let ln_den = ((total - 1.0).max(0.0) + c).ln();
-        g.iter()
-            .map(|&(n, n_loo, ln_g)| {
+    let total_m1 = (total - 1.0).max(0.0);
+    let mut best = (f64::NEG_INFINITY, (200.0f64 * 0.1).exp());
+    for i in -40..=200 {
+        let ln_c = i as f64 * 0.1;
+        let c = ln_c.exp();
+        let ln_den = (total_m1 + c).ln();
+        let v: f64 = g
+            .iter()
+            .map(|&(n, ln_n_loo, ln_g)| {
                 let ln_cg = ln_c + ln_g;
-                let ln_num = if n_loo > 0.0 { log_sum_exp([n_loo.ln(), ln_cg]) } else { ln_cg };
+                let ln_num = log_sum_exp2(ln_n_loo, ln_cg);
                 n * (ln_num - ln_den)
             })
-            .sum::<f64>()
-    };
-    let mut best = (f64::NEG_INFINITY, (200.0f64 * 0.1).exp());
-    for c in grid {
-        let v = loo(c);
+            .sum();
         if v > best.0 {
             best = (v, c);
         }
