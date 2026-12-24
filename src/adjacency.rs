@@ -105,14 +105,22 @@ pub struct Adjacency {
 pub struct OverlapWeights {
     table: Vec<f64>,
     tail: Option<(OverlapDist, f64)>,
+    tail_fast: Option<(f64, f64, f64, f64)>,
 }
 
 impl OverlapWeights {
+    #[inline]
     fn weight(&self, o: usize) -> f64 {
-        match (self.table.get(o - 1), &self.tail) {
-            (Some(&w), _) => w,
-            (None, Some((dist, offset))) => dist.ln_p(o) + offset,
-            (None, None) => *self.table.last().expect("empty overlap table"),
+        if let Some(&w) = self.table.get(o - 1) {
+            return w;
+        }
+        if let Some((a0, a1, s0, s1)) = self.tail_fast {
+            let om1 = (o - 1) as f64;
+            return crate::coding::log_sum_exp2(a0 + om1 * s0, a1 + om1 * s1);
+        }
+        match &self.tail {
+            Some((dist, offset)) => dist.ln_p(o) + offset,
+            None => *self.table.last().expect("empty overlap table"),
         }
     }
 
@@ -149,6 +157,7 @@ impl Adjacency {
         let overlap = Arrangement::ALL.map(|a| OverlapWeights {
             table: (1..=longest).map(|o| f(a, Some(-(o as isize)))).collect(),
             tail: None,
+            tail_fast: None,
         });
         let far = Arrangement::ALL.map(|a| f(a, None));
         Adjacency { near, far, limit: None, overlap: Some(overlap) }
@@ -174,6 +183,7 @@ impl Adjacency {
     }
 
     /// β for arrangement `a` at distance `d` (≥ −limit, if there is one).
+    #[inline]
     pub fn at(&self, a: Arrangement, d: isize) -> f64 {
         let i = match (self.limit, &self.overlap) {
             (None, Some(overlap)) if d < 0 => return overlap[a.index()].weight(d.unsigned_abs()),
@@ -278,15 +288,19 @@ impl SharedBases<'_> {
         s.shared_drop_with_all(e.first, m, three_prime, e.mix_all)
     }
 
-    /// What to take off the score of `left` (with evidence `el`) and
-    /// `right` (`er`), consecutive, for the `o` bp they share: the smaller
-    /// of the two genes' coding scores of those bases (clamped to ≥ 0 when
-    /// `nonneg`), plus the saved-intergenic term of the shared bases.
-    fn shared(&self, left: &Gene, el: &Evidence, right: &Gene, er: &Evidence, o: usize) -> f64 {
-        let l = self.end_score(el, o, left.strand == Strand::Forward);
-        let r = self.end_score(er, o, right.strand == Strand::Reverse);
+    /// What to take off the score of `left` (on strand `left_fwd`) and `right`
+    /// (on strand `right_rev`), consecutive, for the `o` bp they share: the
+    /// smaller of the two genes' coding scores of those bases (clamped to ≥ 0
+    /// when `nonneg`), plus the saved-intergenic term of the shared bases.
+    #[inline]
+    fn shared_coding(&self, left_fwd: bool, el: &Evidence, right_rev: bool, er: &Evidence, o: usize) -> f64 {
+        let l = self.end_score(el, o, left_fwd);
+        if self.nonneg && l <= 0.0 {
+            return 0.0;
+        }
+        let r = self.end_score(er, o, right_rev);
         let sh = l.min(r);
-        (if self.nonneg { sh.max(0.0) } else { sh }) + self.saved_ig_per_bp * o as f64
+        if self.nonneg { sh.max(0.0) } else { sh }
     }
 }
 
@@ -315,39 +329,43 @@ fn decode_impl(cands: Vec<Scored>, shared: Option<&SharedBases>, beta: &Adjacenc
             assert!(c.gene.len() > l, "gene shorter than the overlap limit");
         }
     }
-    let key = |c: &Scored| (c.gene.right, c.gene.left, c.gene.strand == Strand::Reverse);
-    let mut order: Vec<usize> = (0..cands.len()).collect();
-    order.sort_by_key(|&i| key(&cands[i]));
-    let evidence: Option<Vec<Evidence>> = shared.map(|sh| order.iter().map(|&i| sh.evidence[i]).collect());
-    let cands: Vec<Scored> = order.iter().map(|&i| cands[i].clone()).collect();
-    let ends: Vec<usize> = cands.iter().map(|c| c.gene.right).collect();
-    let lefts: Vec<usize> = cands.iter().map(|c| c.gene.left).collect();
-    // β by arrangement and distance, from `lo` up to NEAR (the distances of
-    // the predecessors scanned one by one: an overlap is shorter than the
-    // genes, and no longer than the limit if there is one), each computed
-    // the first time it is needed (NaN until then).
-    let lo = -(limit.unwrap_or_else(|| cands.iter().map(|c| c.gene.len()).max().unwrap_or(0)) as isize);
-    let mut table: [Vec<f64>; 3] = std::array::from_fn(|_| vec![f64::NAN; (NEAR as isize - lo) as usize]);
-    let mut weight = |a: Arrangement, d: isize| match table[a.index()].get_mut(d.wrapping_sub(lo) as usize) {
-        Some(w) if !w.is_nan() => *w,
-        Some(w) => {
-            *w = beta.at(a, d);
-            *w
-        }
-        None => beta.at(a, d),
-    };
-    let strand_ix = |s: Strand| usize::from(s == Strand::Reverse);
     let n = cands.len();
+    // Sort compact keys directly without indirect `cands[i]` dereferences.
+    let mut keyed: Vec<(usize, usize, u8, usize)> = cands
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.gene.right, c.gene.left, u8::from(c.gene.strand == Strand::Reverse), i))
+        .collect();
+    keyed.sort_unstable();
+    let evidence: Option<Vec<Evidence>> = shared.map(|sh| keyed.iter().map(|&(_, _, _, i)| sh.evidence[i]).collect());
+    let mut ends = Vec::with_capacity(n);
+    let mut lefts = Vec::with_capacity(n);
+    let mut strands = Vec::with_capacity(n);
+    let mut scores = Vec::with_capacity(n);
+    for &(r, l, s, i) in &keyed {
+        ends.push(r);
+        lefts.push(l);
+        strands.push(s);
+        scores.push(cands[i].score);
+    }
     let mut f = vec![0.0f64; n];
     let mut back: Vec<Option<usize>> = vec![None; n];
-    // run[s][i]: the best F (and its candidate) among the first i candidates
-    // on strand s.
-    let mut run: [Vec<Option<(f64, usize)>>; 2] = [vec![None; n + 1], vec![None; n + 1]];
+    // run_val[s][i] / run_idx[s][i]: the best F (and its sorted index) among
+    // the first i candidates on strand s.
+    let mut run_val: [Vec<f64>; 2] = [vec![f64::NEG_INFINITY; n + 1], vec![f64::NEG_INFINITY; n + 1]];
+    let mut run_idx: [Vec<usize>; 2] = [vec![0usize; n + 1], vec![0usize; n + 1]];
+    let far_w = [
+        [beta.far(Arrangement::Tandem), beta.far(Arrangement::Divergent)],
+        [beta.far(Arrangement::Convergent), beta.far(Arrangement::Tandem)],
+    ];
     // The candidates ending before the current one's end (ends are sorted).
     let mut before = 0;
-    for (i, c) in cands.iter().enumerate() {
-        let g = &c.gene;
-        while ends[before] < g.right {
+    for i in 0..n {
+        let g_right = ends[i];
+        let g_left = lefts[i];
+        let g_s = strands[i] as usize;
+        let g_rev = g_s == 1;
+        while ends[before] < g_right {
             before += 1;
         }
         // Possible predecessors: the candidates that end before g (and, with
@@ -355,48 +373,94 @@ fn decode_impl(cands: Vec<Scored>, shared: Option<&SharedBases>, beta: &Adjacenc
         // before g are skipped below.
         let legal = match limit {
             None => before,
-            Some(l) => count_at_most(&ends, before, g.left + l),
+            Some(l) => count_at_most(&ends, before, g_left + l),
         };
         // Of those, the first `far` are at distance ≥ NEAR (and start before g).
-        let far = if g.left >= NEAR { count_at_most(&ends, legal, g.left - NEAR) } else { 0 };
+        let far = if g_left >= NEAR { count_at_most(&ends, legal, g_left - NEAR) } else { 0 };
         let mut best = 0.0;
         let mut arg = None;
-        for s in [Strand::Forward, Strand::Reverse] {
-            if let Some((v, j)) = run[strand_ix(s)][far] {
-                let v = v + beta.far(Arrangement::of(s, g.strand));
+        for s in 0..2 {
+            let rv = run_val[s][far];
+            if rv > f64::NEG_INFINITY {
+                let v = rv + far_w[g_s][s];
                 if v > best {
                     best = v;
-                    arg = Some(j);
+                    arg = Some(run_idx[s][far]);
                 }
             }
         }
-        // The arrangement with g of a predecessor on each strand.
-        let arrangement = [Arrangement::of(Strand::Forward, g.strand), Arrangement::of(Strand::Reverse, g.strand)];
-        for j in far..legal {
-            if lefts[j] >= g.left {
-                continue;
+        // The arrangement with g of a predecessor on each strand: [Forward, Reverse].
+        let arr_ix = if g_rev {
+            [Arrangement::Convergent.index(), Arrangement::Tandem.index()]
+        } else {
+            [Arrangement::Tandem.index(), Arrangement::Divergent.index()]
+        };
+        match (shared, &evidence, &beta.overlap) {
+            (Some(sh), Some(ev), Some(ov)) => {
+                // Split `far..legal` into non-overlapping (`ends[j] <= g_left`)
+                // and overlapping (`ends[j] > g_left`) so neither inner loop
+                // branches on `d < 0` or `beta.limit`.
+                let split = count_at_most(&ends, legal, g_left);
+                let near_s = [&beta.near[arr_ix[0]][..], &beta.near[arr_ix[1]][..]];
+                for j in far..split {
+                    let d = g_left - ends[j];
+                    let v = f[j] + near_s[strands[j] as usize][d];
+                    if v > best {
+                        best = v;
+                        arg = Some(j);
+                    }
+                }
+                let ev_i = &ev[i];
+                let nonneg = sh.nonneg;
+                let saved_ig = sh.saved_ig_per_bp;
+                let ov_s = [&ov[arr_ix[0]], &ov[arr_ix[1]]];
+                for j in split..legal {
+                    if lefts[j] >= g_left {
+                        continue;
+                    }
+                    let o = ends[j] - g_left;
+                    let hs = strands[j] as usize;
+                    let mut v = f[j] + ov_s[hs].weight(o) - saved_ig * o as f64;
+                    // Exact upper-bound prune: with `nonneg`, shared_coding >= 0.
+                    if nonneg && v <= best {
+                        continue;
+                    }
+                    v -= sh.shared_coding(hs == 0, &ev[j], g_rev, ev_i, o);
+                    if v > best {
+                        best = v;
+                        arg = Some(j);
+                    }
+                }
             }
-            let h = &cands[j].gene;
-            let d = g.left as isize - ends[j] as isize;
-            let mut v = f[j] + weight(arrangement[strand_ix(h.strand)], d);
-            if let (Some(sh), Some(ev)) = (shared, &evidence)
-                && d < 0
-            {
-                v -= sh.shared(h, &ev[j], g, &ev[i], d.unsigned_abs());
-            }
-            if v > best {
-                best = v;
-                arg = Some(j);
+            _ => {
+                let arrangement = if g_rev {
+                    [Arrangement::Convergent, Arrangement::Tandem]
+                } else {
+                    [Arrangement::Tandem, Arrangement::Divergent]
+                };
+                for j in far..legal {
+                    if lefts[j] >= g_left {
+                        continue;
+                    }
+                    let d = g_left as isize - ends[j] as isize;
+                    let v = f[j] + beta.at(arrangement[strands[j] as usize], d);
+                    if v > best {
+                        best = v;
+                        arg = Some(j);
+                    }
+                }
             }
         }
-        f[i] = c.score + best;
+        let fi = scores[i] + best;
+        f[i] = fi;
         back[i] = arg;
-        for r in &mut run {
-            r[i + 1] = r[i];
+        for s in 0..2 {
+            run_val[s][i + 1] = run_val[s][i];
+            run_idx[s][i + 1] = run_idx[s][i];
         }
-        let s = strand_ix(g.strand);
-        if run[s][i].is_none_or(|(v, _)| f[i] > v) {
-            run[s][i + 1] = Some((f[i], i));
+        if fi > run_val[g_s][i] {
+            run_val[g_s][i + 1] = fi;
+            run_idx[g_s][i + 1] = i;
         }
     }
     // The best call ends in the candidate with the largest F, if positive.
@@ -410,7 +474,7 @@ fn decode_impl(cands: Vec<Scored>, shared: Option<&SharedBases>, beta: &Adjacenc
     }
     let mut out = Vec::new();
     while let Some(i) = last {
-        out.push(cands[i].clone());
+        out.push(cands[keyed[i].3].clone());
         last = back[i];
     }
     out.sort_by_key(|c| (c.gene.left, c.gene.right, c.gene.strand == Strand::Reverse));
@@ -756,21 +820,30 @@ impl AdjacencyCounts {
             let v = self.overlaps[a.index()].iter().sum::<f64>() / d.seen_mass();
             (v + PSEUDO_COUNT).ln() - (n * self.arrangement_p(a) * (1.0 - s)).ln()
         });
-        let overlap_w = |a: Arrangement, o: usize| levels[a.index()] + dists[a.index()].ln_p(o);
+        let overlap_w_tables: [Vec<f64>; 3] = Arrangement::ALL.map(|a| dists[a.index()].tabulate(len, levels[a.index()]));
         let sum_w = Arrangement::ALL
             .iter()
             .map(|&a| {
-                let o: f64 = self.overlaps[a.index()].iter().enumerate().filter(|(_, c)| **c > 0.0).map(|(i, c)| c * overlap_w(a, i + 1)).sum();
+                let tbl = &overlap_w_tables[a.index()];
+                let o: f64 = self.overlaps[a.index()]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| **c > 0.0)
+                    .map(|(i, c)| c * tbl[i])
+                    .sum();
                 o + (first..=N_BINS).map(|b| self.n[a.index()][b] * spacing[a.index()][b - first]).sum::<f64>()
             })
             .sum::<f64>();
         let mean_w = sum_w / n;
-        let longest = len.max(limit.unwrap_or(0)).max(1);
+        let longest = len.max(limit.unwrap_or(0)).max(2048);
         let near = Arrangement::ALL.map(|a| (0..NEAR).map(|d| spacing[a.index()][self.bins[d + MAX_OVERLAP] - first] - mean_w).collect());
         let far = Arrangement::ALL.map(|a| spacing[a.index()][N_BINS - first] - mean_w);
-        let overlap = Arrangement::ALL.map(|a| OverlapWeights {
-            table: (1..=longest).map(|o| overlap_w(a, o) - mean_w).collect(),
-            tail: Some((dists[a.index()].clone(), levels[a.index()] - mean_w)),
+        let overlap = Arrangement::ALL.map(|a| {
+            let dist = dists[a.index()].clone();
+            let offset = levels[a.index()] - mean_w;
+            let tail_fast = Some(dist.tail_params(offset));
+            let table = dist.tabulate(longest, offset);
+            OverlapWeights { table, tail: Some((dist, offset)), tail_fast }
         });
         Adjacency { near, far, limit: None, overlap: Some(overlap) }
     }

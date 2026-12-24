@@ -192,6 +192,49 @@ impl OverlapDist {
         ln_seen + ln_num - ((self.total - 1.0).max(0.0) + c).ln()
     }
 
+    /// Precomputed `(a0, a1, ln_s0, ln_s1)` for fast tail evaluation
+    /// `offset + ln_p(o) = log_sum_exp2(a0 + (o-1)*ln_s0, a1 + (o-1)*ln_s1)`
+    /// valid for every `o > max(counts.len(), limit.unwrap_or(0))`.
+    pub(crate) fn tail_params(&self, offset: f64) -> (f64, f64, f64, f64) {
+        let (ln_c0, ln_c1, ln_s0, ln_s1) = self.shape.ln_params();
+        let extra = if self.limit.is_some() {
+            0.0
+        } else {
+            self.concentration.ln() - ((self.total - 1.0).max(0.0) + self.concentration).ln()
+        };
+        let shift = offset + extra;
+        (ln_c0 + shift, ln_c1 + shift, ln_s0, ln_s1)
+    }
+
+    /// Tabulate `offset + ln_p(o)` for `o = 1..=len` in one pass, hoisting all
+    /// loop-invariant logarithms out of the loop.
+    pub(crate) fn tabulate(&self, len: usize, offset: f64) -> Vec<f64> {
+        let (ln_c0, ln_c1, ln_s0, ln_s1) = self.shape.ln_params();
+        let ln_seen = self.seen_mass.ln();
+        let ln_c = self.concentration.ln();
+        let ln_den = ((self.total - 1.0).max(0.0) + self.concentration).ln();
+        let tail_shift = offset + ln_c - ln_den;
+        let seen_shift = offset + ln_seen - ln_den;
+        let lim = self.limit.unwrap_or(usize::MAX);
+        let mut out = Vec::with_capacity(len);
+        for o in 1..=len {
+            let om1 = (o - 1) as f64;
+            let g = log_sum_exp2(ln_c0 + om1 * ln_s0, ln_c1 + om1 * ln_s1);
+            if o > lim {
+                out.push(offset + g);
+            } else {
+                let n = (self.counts.get(o - 1).copied().unwrap_or(0.0) - 1.0).max(0.0);
+                if n > 0.0 {
+                    let ln_cg = ln_c + g - ln_seen;
+                    out.push(seen_shift + log_sum_exp2(n.ln(), ln_cg));
+                } else {
+                    out.push(tail_shift + g);
+                }
+            }
+        }
+        out
+    }
+
     /// `P(o ≤ limit)` under the shape: the share of overlaps the counts
     /// could see (1 without a limit).
     pub fn seen_mass(&self) -> f64 {
