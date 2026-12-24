@@ -38,7 +38,7 @@
 //! the counts describe only the lengths up to `L`, and the lengths beyond
 //! take `G`'s own probability.
 
-use crate::coding::log_sum_exp2;
+use crate::coding::{log_sum_exp2, sigmoid_fast};
 
 /// A mixture of geometric distributions on lengths ≥ 1: component `k` has
 /// weight `pi[k]` and `P(o) = (1 − s) s^(o − 1)`, with mean `1 / (1 − s)`.
@@ -103,14 +103,7 @@ impl Geometrics {
             let mut wo1 = 0.0;
             if finite {
                 for &(o, h) in &nz {
-                    let diff = d_c + (o - 1.0) * d_s;
-                    let r0 = if diff >= 40.0 {
-                        0.0
-                    } else if diff <= -40.0 {
-                        1.0
-                    } else {
-                        1.0 / (1.0 + diff.exp())
-                    };
+                    let r0 = sigmoid_fast(-(d_c + (o - 1.0) * d_s));
                     let hr0 = h * r0;
                     let hr1 = h - hr0;
                     w0 += hr0;

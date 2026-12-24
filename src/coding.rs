@@ -390,7 +390,111 @@ impl AdaptedCodingPrior {
     }
 }
 
-/// `ln(e^a + e^b)`, handling `-∞`.
+/// Compile-time `exp(-x)` for `x >= 0` (exact to full `f64` precision via
+/// range reduction by `ln 2` and an 18-term Taylor polynomial).
+const fn const_exp_neg(x: f64) -> f64 {
+    const LN2: f64 = core::f64::consts::LN_2;
+    let k = (x / LN2 + 0.5) as i32;
+    let r = x - (k as f64) * LN2;
+    // e^(-r) = sum_{n=0}^{18} (-r)^n / n!
+    let mut term = 1.0;
+    let mut sum = 1.0;
+    let mut n = 1;
+    while n <= 18 {
+        term *= -r / (n as f64);
+        sum += term;
+        n += 1;
+    }
+    let mut scale = 1.0;
+    let mut i = 0;
+    while i < k {
+        scale *= 0.5;
+        i += 1;
+    }
+    sum * scale
+}
+
+/// Compile-time `ln(1 + y)` for `y in [0, 1]` (exact to full `f64` precision
+/// via `u = y / (2 + y)` and odd-power series).
+const fn const_ln_1p(y: f64) -> f64 {
+    let u = y / (2.0 + y);
+    let u2 = u * u;
+    let mut pow = u;
+    let mut sum = 0.0;
+    let mut k = 1;
+    while k <= 35 {
+        sum += pow / (k as f64);
+        pow *= u2;
+        k += 2;
+    }
+    2.0 * sum
+}
+
+const SOFTPLUS_N: usize = 320;
+const SOFTPLUS_INV_H: f64 = 16.0;
+const SOFTPLUS_H: f64 = 1.0 / SOFTPLUS_INV_H;
+const SOFTPLUS_MAX: f64 = (SOFTPLUS_N as f64) * SOFTPLUS_H; // 20.0
+
+/// Piecewise midpoint cubic Taylor table for `ln(1 + e^(-d))` on `d in [0, 20)`
+/// (`h = 1/16`, max error < 5e-9, 10 KB in L1 cache). Pure IEEE-754 arithmetic,
+/// bit-for-bit identical across all platforms and WASM.
+const SOFTPLUS_TABLE: [[f64; 4]; SOFTPLUS_N] = {
+    let mut t = [[0.0; 4]; SOFTPLUS_N];
+    let mut i = 0;
+    while i < SOFTPLUS_N {
+        let x = (i as f64 + 0.5) * SOFTPLUS_H;
+        let e = const_exp_neg(x);
+        let f0 = const_ln_1p(e);
+        let p = e / (1.0 + e);
+        let q = 1.0 - p;
+        t[i] = [
+            f0,
+            -p * SOFTPLUS_H,
+            0.5 * p * q * SOFTPLUS_H * SOFTPLUS_H,
+            -(1.0 / 6.0) * p * q * (q - p) * SOFTPLUS_H * SOFTPLUS_H * SOFTPLUS_H,
+        ];
+        i += 1;
+    }
+    t
+};
+
+/// Fast, cross-platform bit-deterministic `ln(1 + e^(-d))` for `d >= 0`
+/// (max absolute error < 5e-9; returns `0.0` for `d >= 20.0`).
+#[inline]
+pub fn softplus_neg(d: f64) -> f64 {
+    if d >= SOFTPLUS_MAX {
+        return 0.0;
+    }
+    let scaled = d * SOFTPLUS_INV_H;
+    let i = scaled as usize;
+    let u = scaled - (i as f64 + 0.5);
+    let [c0, c1, c2, c3] = SOFTPLUS_TABLE[i];
+    c0 + u * (c1 + u * (c2 + u * c3))
+}
+
+/// Fast, cross-platform bit-deterministic logistic sigmoid `1 / (1 + e^(-x))`
+/// reusing [`SOFTPLUS_TABLE`] (max absolute error < 6.5e-7; exact symmetry
+/// `sigmoid_fast(x) + sigmoid_fast(-x) == 1.0`).
+#[inline]
+pub fn sigmoid_fast(x: f64) -> f64 {
+    if x == 0.0 {
+        return 0.5;
+    }
+    let d = x.abs();
+    let s_neg = if d >= SOFTPLUS_MAX {
+        0.0
+    } else {
+        let scaled = d * SOFTPLUS_INV_H;
+        let i = scaled as usize;
+        let u = scaled - (i as f64 + 0.5);
+        let [_, c1, c2, c3] = SOFTPLUS_TABLE[i];
+        -SOFTPLUS_INV_H * (c1 + u * (2.0 * c2 + u * 3.0 * c3))
+    };
+    if x > 0.0 { 1.0 - s_neg } else { s_neg }
+}
+
+/// `ln(e^a + e^b)`, handling `-∞` (fast pure-Rust table, max error < 5e-9,
+/// bit-for-bit identical across platforms and WASM).
 #[inline]
 pub fn log_sum_exp2(a: f64, b: f64) -> f64 {
     if b == f64::NEG_INFINITY {
@@ -400,11 +504,7 @@ pub fn log_sum_exp2(a: f64, b: f64) -> f64 {
         return b;
     }
     let m = a.max(b);
-    let d = (a - b).abs();
-    if d >= 37.0 {
-        return m;
-    }
-    m + (1.0 + (-d).exp()).ln()
+    m + softplus_neg((a - b).abs())
 }
 
 /// Per-ORF suffix scores for the typical coding chain and, when a stop-free
@@ -453,6 +553,14 @@ impl OrfSuffixScores {
     /// codons without one.
     #[inline]
     pub fn shared_drop(&self, first: usize, m: usize, three_prime: bool) -> f64 {
+        let mix_all = if self.has_stopfree() { self.score_at(first) } else { 0.0 };
+        self.shared_drop_with_all(first, m, three_prime, mix_all)
+    }
+
+    /// As [`Self::shared_drop`], using a precomputed `mix_all = self.score_at(first)`
+    /// so overlapping pairs avoid recomputing the whole-gene mixture score.
+    #[inline]
+    pub fn shared_drop_with_all(&self, first: usize, m: usize, three_prime: bool, mix_all: f64) -> f64 {
         let n = self.typical.len() - 1;
         let m = m.min(n - first);
         let typ_sh = if three_prime {
@@ -466,7 +574,6 @@ impl OrfSuffixScores {
         let typ_all = self.typical[first];
         let sf_all = (n - first) as f64 * self.sf_rate + self.sf_stop_adj;
         let sf_sh = m as f64 * self.sf_rate;
-        let mix_all = log_sum_exp2(self.ln_pi + typ_all, self.ln_1m_pi + sf_all);
         let mix_un = log_sum_exp2(self.ln_pi + (typ_all - typ_sh), self.ln_1m_pi + (sf_all - sf_sh));
         mix_all - mix_un
     }
@@ -975,12 +1082,12 @@ mod tests {
         assert!((plain.shared_drop(1, 2, true) - 3.0).abs() < 1e-12);
         assert!((plain.shared_drop(1, 2, false) - 6.0).abs() < 1e-12);
 
-        // score_span_encoded matches suffix_scores_encoded[0], and log_sum_exp2
-        // short-circuit at d >= 37 is exact in f64.
+        // score_span_encoded matches suffix_scores_encoded[0], and fast
+        // log_sum_exp2 / sigmoid_fast stay within tight bounds across [0, 30].
         let enc = Encoded::new(b"ATGAAAGGGCCCTTT");
         assert_eq!(m.score_span_encoded(&enc, 0, 15).to_bits(), m.suffix_scores_encoded(&enc, 0, 15)[0].to_bits());
         assert_eq!(m.score_span_encoded(&enc, 0, 0), 0.0);
-        for (a, b) in [(0.0, 0.0), (10.0, -30.0), (-30.0, 10.0), (10.0, 10.0 - 37.0), (10.0, 10.0 - 36.9), (5.0, f64::NEG_INFINITY), (f64::NEG_INFINITY, 5.0)] {
+        for (a, b) in [(0.0, 0.0), (10.0, -30.0), (-30.0, 10.0), (10.0, 10.0 - 20.0), (10.0, 10.0 - 19.9), (5.0, 4.97), (5.0, f64::NEG_INFINITY), (f64::NEG_INFINITY, 5.0)] {
             let direct = if b == f64::NEG_INFINITY {
                 a
             } else if a == f64::NEG_INFINITY {
@@ -989,7 +1096,15 @@ mod tests {
                 let mx = a.max(b);
                 mx + ((a - mx).exp() + (b - mx).exp()).ln()
             };
-            assert_eq!(log_sum_exp2(a, b).to_bits(), direct.to_bits(), "{a} {b}");
+            assert!((log_sum_exp2(a, b) - direct).abs() < 1e-8, "{a} {b}: {} vs {direct}", log_sum_exp2(a, b));
+        }
+        for step in 0..=2500 {
+            let d = step as f64 * 0.01;
+            let sp_ref = (1.0 + (-d).exp()).ln();
+            assert!((softplus_neg(d) - sp_ref).abs() < 1e-8, "d={d}: {} vs {sp_ref}", softplus_neg(d));
+            let sig_ref = 1.0 / (1.0 + (-d).exp());
+            assert!((sigmoid_fast(d) - sig_ref).abs() < 1e-6, "d={d}: {} vs {sig_ref}", sigmoid_fast(d));
+            assert_eq!(sigmoid_fast(d) + sigmoid_fast(-d), 1.0);
         }
         // local_stopfree_and_stop_prob: TAA is much rarer in GC-rich than AT-rich sequence.
         let taa = codon_index(b"TAA", 0).unwrap();

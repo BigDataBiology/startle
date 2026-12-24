@@ -237,12 +237,14 @@ pub fn decode_with_score(cands: Vec<Scored>, beta: &Adjacency) -> (Vec<Scored>, 
 /// Where a candidate's coding evidence is: its ORF's suffix scores (an
 /// index into [`SharedBases::scores`]; see
 /// [`crate::coding::CodingModel::suffix_scores`]), the gene's first codon
-/// in them, and whether it ends in a stop codon.
+/// in them, whether it ends in a stop codon, and its cached whole-gene coding
+/// mixture score (`scores[orf].score_at(first)`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Evidence {
     pub orf: usize,
     pub first: usize,
     pub stop: bool,
+    pub mix_all: f64,
 }
 
 /// The coding evidence of the candidates, so that two overlapping genes
@@ -273,7 +275,7 @@ impl SharedBases<'_> {
         } else {
             o.div_ceil(3)
         };
-        s.shared_drop(e.first, m, three_prime)
+        s.shared_drop_with_all(e.first, m, three_prime, e.mix_all)
     }
 
     /// What to take off the score of `left` (with evidence `el`) and

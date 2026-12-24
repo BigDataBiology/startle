@@ -801,7 +801,7 @@ impl ContextModel {
             let up = lane_sums_batch(t, xs);
             let down = down_sums_batch(&self.w, xs);
             for (&[s0, s1, so, _], d) in up.iter().zip(down).take(xs.len()) {
-                let up = log_sum_exp([lw0 + s0, lw1 + s1].into_iter()) - so;
+                let up = crate::coding::log_sum_exp2(lw0 + s0, lw1 + s1) - so;
                 out.push((up + d) - self.offset);
             }
         }
@@ -838,7 +838,7 @@ impl ContextModel {
         if let (Some(t), [(lw0, _), (lw1, _)]) = (&m.lanes, &m.classes[..]) {
             // Two classes: the three upstream sums in one pass.
             let [s0, s1, so, _] = lane_sums(t, x);
-            let up = log_sum_exp([lw0 + s0, lw1 + s1].into_iter()) - so;
+            let up = crate::coding::log_sum_exp2(lw0 + s0, lw1 + s1) - so;
             return up + log_lik(&self.w, x, UP..LEN);
         }
         let l: Vec<f64> = m.classes.iter().map(|(lw, lp)| lw + log_lik(lp, x, 0..UP)).collect();
@@ -1070,7 +1070,7 @@ mod tests {
                     let general = log_sum_exp(m.classes.iter().map(|(lw, lp)| lw + log_lik(lp, &x, 0..UP)))
                         - log_lik(&m.other, &x, 0..UP)
                         + log_lik(&model.w, &x, UP..LEN);
-                    assert_eq!(model.window_weight(&x).to_bits(), general.to_bits(), "{pos}");
+                    assert!((model.window_weight(&x) - general).abs() < 1e-8, "{pos}: {} vs {general}", model.window_weight(&x));
                 }
             }
         }

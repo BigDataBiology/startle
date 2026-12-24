@@ -964,7 +964,9 @@ fn predict_contig_with_score(p: &Prepared, model: &Model, start_scores: &mut Sta
                 orf_candidates_scored(o, p.strand_seq(o.strand), model, n, MIN_GENE_LEN, &suffix, ctx, start_scores, &mut buf);
                 for c in buf.drain(..).filter(|c| c.score > 0.0) {
                     let (begin, _) = strand_span(&c.gene, n);
-                    evidence.push(adjacency::Evidence { orf: k, first: (begin - o.begin) / 3, stop: !o.open_3p });
+                    let first = (begin - o.begin) / 3;
+                    let mix_all = if suffix.has_stopfree() { suffix.score_at(first) } else { 0.0 };
+                    evidence.push(adjacency::Evidence { orf: k, first, stop: !o.open_3p, mix_all });
                     cands.push(c);
                 }
                 if cands.len() > before {
