@@ -16,14 +16,19 @@ use std::io::{BufRead, Write};
 use anyhow::{Context, Result, bail};
 
 use crate::adjacency::{AdjacencyCounts, N_BINS};
+use crate::baseline::MAX_OVERLAP;
 use crate::coding::{HexamerCounts, N_HEXAMERS};
-use crate::context::{ContextStats, LEN as CTX_LEN, UP as CTX_UP};
+use crate::context::{ContextStats, LEN as CTX_LEN, UP as CTX_UP, UPSTREAM_CLASSES};
 use crate::length::LengthCounts;
 use crate::predict::Features;
 use crate::starts::StartCounts;
 
 const HEADER: &str = "startle-model v1";
 const BANK_HEADER: &str = "startle-bank v1";
+
+/// Largest total accepted for a list of counts in a file: up to it `f64`, in
+/// which the models are computed, holds every integer exactly.
+const MAX_TOTAL: u64 = 1 << f64::MANTISSA_DIGITS;
 
 /// A named bank of pre-trained models (for metagenomic mode).
 #[derive(Clone, Debug, Default)]
@@ -108,7 +113,8 @@ impl TrainedBank {
             break;
         }
         let comment = (!comment_lines.is_empty()).then(|| comment_lines.join("\n"));
-        let mut models = Vec::with_capacity(n);
+        // Not `with_capacity(n)`: `n` is whatever the file says.
+        let mut models = Vec::new();
         for i in 0..n {
             let mline = if i == 0 {
                 first_member.take().ok_or_else(|| anyhow::anyhow!("unexpected EOF before bank member 0"))?
@@ -558,10 +564,16 @@ impl TrainedModel {
         let ov_line = next(&mut r, &mut line)?;
         let ov_val = strip_key(&ov_line, "overlap_limit")?;
         let overlap_limit = if ov_val == "none" { None } else { Some(ov_val.parse().context("invalid overlap_limit")?) };
+        if overlap_limit.is_some_and(|l| !(1..=MAX_OVERLAP).contains(&l)) {
+            bail!("overlap_limit must be none or 1 to {MAX_OVERLAP}, not {ov_val}");
+        }
 
         let pi_line = next(&mut r, &mut line)?;
         let pi_val = strip_key(&pi_line, "typical_share")?;
-        let typical_share = if pi_val == "none" { None } else { Some(pi_val.parse().context("invalid typical_share")?) };
+        let typical_share = if pi_val == "none" { None } else { Some(parse_amount(pi_val, "typical_share")?) };
+        if typical_share.is_some_and(|pi| pi > 1.0) {
+            bail!("typical_share must be a proportion, not {pi_val}");
+        }
 
         let coding = read_u64_grid(&mut r, &mut line, "hexamers_coding", N_HEXAMERS)?;
         let background = read_u64_grid(&mut r, &mut line, "hexamers_background", N_HEXAMERS)?;
@@ -586,7 +598,11 @@ impl TrainedModel {
         if lp.len() != 4 || lp[0] != "length" {
             bail!("invalid length line: {lline:?}");
         }
-        let length = LengthCounts::from_raw(lp[1].parse()?, lp[2].parse()?, lp[3].parse()?);
+        let length = LengthCounts::from_raw(
+            parse_count(lp[1], "length")?,
+            parse_amount(lp[2], "length")?,
+            parse_amount(lp[3], "length")?,
+        );
 
         let cline = next(&mut r, &mut line)?;
         let context = if cline == "context none" {
@@ -596,16 +612,22 @@ impl TrainedModel {
             if cp.len() != 4 || cp[0] != "context" {
                 bail!("invalid context line: {cline:?}");
             }
-            let n_chosen: u64 = cp[1].parse()?;
+            let n_chosen = parse_count(cp[1], "context")? as u64;
             let n_classes: usize = cp[2].parse()?;
+            if n_classes != 0 && n_classes != UPSTREAM_CLASSES {
+                bail!("context: expected 0 or {UPSTREAM_CLASSES} classes, got {n_classes}");
+            }
             let offset: f64 = cp[3].parse()?;
+            if !offset.is_finite() {
+                bail!("context: invalid offset {offset}");
+            }
             let chosen = read_u64_rows4(&mut r, &mut line, CTX_LEN)?;
             let upstream = read_u64_rows4(&mut r, &mut line, CTX_LEN)?;
             let downstream = read_u64_rows4(&mut r, &mut line, CTX_LEN)?;
             let mut classes = Vec::with_capacity(n_classes);
             for _ in 0..n_classes {
                 let sh_line = next(&mut r, &mut line)?;
-                let share: f64 = parse_kv(&sh_line, "class")?;
+                let share = parse_amount(strip_key(&sh_line, "class")?, "class")?;
                 let slots = read_f64_rows4(&mut r, &mut line, CTX_UP)?;
                 classes.push((share, slots));
             }
@@ -617,12 +639,13 @@ impl TrainedModel {
         if ap.len() != 8 || ap[0] != "adjacency" {
             bail!("invalid adjacency line: {aline:?}");
         }
-        let pairs: usize = ap[1].parse()?;
-        let sum_x: f64 = ap[2].parse()?;
-        let strands = [ap[3].parse()?, ap[4].parse()?];
-        let all_pairs: usize = ap[5].parse()?;
-        let apart: usize = ap[6].parse()?;
-        let apart_sum: f64 = ap[7].parse()?;
+        let count = |i: usize| parse_count(ap[i], "adjacency");
+        let pairs = count(1)?;
+        let sum_x = parse_amount(ap[2], "adjacency")?;
+        let strands = [count(3)?, count(4)?];
+        let all_pairs = count(5)?;
+        let apart = count(6)?;
+        let apart_sum = parse_amount(ap[7], "adjacency")?;
 
         let mut bins_vec: Vec<Vec<f64>> = Vec::with_capacity(3);
         for a in 0..3 {
@@ -631,7 +654,7 @@ impl TrainedModel {
             if bp.len() != 2 + N_BINS + 1 || bp[0] != "adj_bins" || bp[1].parse::<usize>()? != a {
                 bail!("invalid adj_bins line for arrangement {a}");
             }
-            let row: Vec<f64> = bp[2..].iter().map(|s| s.parse()).collect::<std::result::Result<_, _>>()?;
+            let row = bp[2..].iter().map(|s| parse_amount(s, "adj_bins")).collect::<Result<_>>()?;
             bins_vec.push(row);
         }
         let bins: [Vec<f64>; 3] = bins_vec.try_into().expect("3 arrangements");
@@ -644,10 +667,10 @@ impl TrainedModel {
                 bail!("invalid adj_overlaps line for arrangement {a}");
             }
             let len: usize = op[2].parse()?;
-            if op.len() != 3 + len {
+            if op.len() - 3 != len {
                 bail!("adj_overlaps {a}: expected {len} values, got {}", op.len() - 3);
             }
-            let row: Vec<f64> = op[3..].iter().map(|s| s.parse()).collect::<std::result::Result<_, _>>()?;
+            let row = op[3..].iter().map(|s| parse_amount(s, "adj_overlaps")).collect::<Result<_>>()?;
             ov_vec.push(row);
         }
         let overlaps: [Vec<f64>; 3] = ov_vec.try_into().expect("3 arrangements");
@@ -657,7 +680,7 @@ impl TrainedModel {
         loop {
             let tail = next(&mut r, &mut line)?;
             if let Some(rest) = tail.strip_prefix("eb_prior ") {
-                let p: Vec<f64> = rest.split_whitespace().map(|s| s.parse()).collect::<std::result::Result<_, _>>()?;
+                let p: Vec<f64> = rest.split_whitespace().map(|s| parse_amount(s, "eb_prior")).collect::<Result<_>>()?;
                 if p.len() != 4 {
                     bail!("invalid eb_prior line: {tail:?}");
                 }
@@ -1098,12 +1121,39 @@ where
     strip_key(line, key)?.parse().with_context(|| format!("invalid value for {key:?}"))
 }
 
+/// Parse a non-negative, finite amount (a fractional count, a sum of lengths
+/// or a share): `str::parse` alone takes `NaN`, `inf` and negative numbers.
+fn parse_amount(s: &str, what: &str) -> Result<f64> {
+    let v: f64 = s.parse().with_context(|| format!("{what}: invalid number {s:?}"))?;
+    if !(0.0..=MAX_TOTAL as f64).contains(&v) {
+        bail!("{what}: {s} is out of range");
+    }
+    Ok(v)
+}
+
+/// Parse a single count, at most [`MAX_TOTAL`].
+fn parse_count(s: &str, what: &str) -> Result<usize> {
+    let v: u64 = s.parse().with_context(|| format!("{what}: invalid count {s:?}"))?;
+    check_total(&[v], what)?;
+    Ok(usize::try_from(v)?)
+}
+
+/// Check that `counts` add up to at most [`MAX_TOTAL`] (so later sums over
+/// them cannot overflow).
+fn check_total(counts: &[u64], what: &str) -> Result<()> {
+    match counts.iter().try_fold(0u64, |t, &c| t.checked_add(c)) {
+        Some(t) if t <= MAX_TOTAL => Ok(()),
+        _ => bail!("{what}: counts out of range"),
+    }
+}
+
 fn parse_u64_list(line: &str, key: &str, expected: usize) -> Result<Vec<u64>> {
     let rest = strip_key(line, key)?;
     let vals: Vec<u64> = rest.split_whitespace().map(|s| s.parse()).collect::<std::result::Result<_, _>>()?;
     if vals.len() != expected {
         bail!("{key}: expected {expected} values, got {}", vals.len());
     }
+    check_total(&vals, key)?;
     Ok(vals)
 }
 
@@ -1149,6 +1199,7 @@ fn read_u64_grid<R: BufRead>(r: &mut R, buf: &mut String, name: &str, expected: 
     if out.len() != expected {
         bail!("{name}: expected {expected} values, got {}", out.len());
     }
+    check_total(&out, name)?;
     Ok(out)
 }
 
@@ -1167,6 +1218,7 @@ fn read_u64_rows4<R: BufRead>(r: &mut R, buf: &mut String, n: usize) -> Result<V
         if p.len() != 4 {
             bail!("expected 4 values in context row, got {}", p.len());
         }
+        check_total(&p, "context")?;
         out.push([p[0], p[1], p[2], p[3]]);
     }
     Ok(out)
@@ -1183,7 +1235,7 @@ fn read_f64_rows4<R: BufRead>(r: &mut R, buf: &mut String, n: usize) -> Result<V
         if s.is_empty() || s.starts_with('#') {
             continue;
         }
-        let p: Vec<f64> = s.split_whitespace().map(|x| x.parse()).collect::<std::result::Result<_, _>>()?;
+        let p: Vec<f64> = s.split_whitespace().map(|x| parse_amount(x, "class")).collect::<Result<_>>()?;
         if p.len() != 4 {
             bail!("expected 4 values in context class row, got {}", p.len());
         }

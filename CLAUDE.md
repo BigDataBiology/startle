@@ -273,6 +273,10 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   round.
 - Tests: unit tests per module, including invariants checked on random
   sequences in `orfs.rs`; CLI tests in `tests/cli.rs` run the built binary.
+  `src/mutation_tests.rs` damages valid FASTA, model, bank and stop-list files
+  from a fixed seed: any input must give `Ok` or `Err`, never a panic. When a
+  field is added to the model format, check its range in `from_reader`
+  (`parse_amount`, `parse_count`) and never allocate from a count in the file.
   A synthetic test genome must use all sense codons: one built from a few
   codons has long antisense ORFs over every gene, and the `longest` seed
   then locks self-training onto the shadow strand.

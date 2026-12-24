@@ -805,7 +805,7 @@ impl ContextCounts {
                         slot[b.min(NONE) as usize] += r0;
                     }
                 }
-                sh1 = n_f - sh0;
+                sh1 = (n_f - sh0).max(0.0); // rounding could make it negative
                 for k in 0..UP {
                     for b in 0..4 {
                         counts0[k][b] = c0[k][b];

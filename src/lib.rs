@@ -24,6 +24,9 @@ pub mod predict;
 pub mod recoding;
 pub mod starts;
 
+#[cfg(test)]
+mod mutation_tests;
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
