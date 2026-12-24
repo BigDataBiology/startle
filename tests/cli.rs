@@ -537,13 +537,15 @@ fn prodigal_subcommand_busybox_and_bank_cli() {
     assert!(std::fs::read_to_string(&faa_path).unwrap().contains(">g1_1 # "));
     assert!(std::fs::read_to_string(&fna_path).unwrap().contains(">g1_1 # "));
 
-    // 2. Prodigal `-t` train-then-predict workflow.
+    // 2. Prodigal `-t` train-then-predict workflow (encodes original genome in comment).
     assert!(Command::new(env!("CARGO_BIN_EXE_startle"))
         .args(["prodigal", "-q", "-i", fa.to_str().unwrap(), "-t", trn_path.to_str().unwrap()])
         .status()
         .unwrap()
         .success());
     assert!(trn_path.exists());
+    let trn_txt = std::fs::read_to_string(&trn_path).unwrap();
+    assert!(trn_txt.starts_with("startle-model v1\ncomment genome=g.fa\n"), "expected genome comment:\n{}", &trn_txt[..trn_txt.len().min(120)]);
     assert!(Command::new(env!("CARGO_BIN_EXE_startle"))
         .args(["prodigal", "-q", "-i", fa.to_str().unwrap(), "-t", trn_path.to_str().unwrap(), "-f", "gff", "-o", gff_path.to_str().unwrap()])
         .status()
@@ -551,14 +553,14 @@ fn prodigal_subcommand_busybox_and_bank_cli() {
         .success());
     assert!(std::fs::read_to_string(&gff_path).unwrap().contains("\tCDS\t"));
 
-    // 3. `startle bank build` (deterministic `.bank.gz`) + `startle bank info` + `startle prodigal -p meta`.
+    // 3. `startle bank build` (deterministic `.bank.gz` with comment) + `startle bank info` + `startle prodigal -p meta`.
     let bank1 = dir.join("b1.bank.gz");
     let bank2 = dir.join("b2.bank.gz");
     let spec = dir.join("spec.tsv");
     std::fs::write(&spec, format!("cl0\t{}\n", trn_path.display())).unwrap();
     for b in [&bank1, &bank2] {
         assert!(Command::new(env!("CARGO_BIN_EXE_startle"))
-            .args(["bank", "build", "-o", b.to_str().unwrap(), "--spec", spec.to_str().unwrap()])
+            .args(["bank", "build", "-o", b.to_str().unwrap(), "--spec", spec.to_str().unwrap(), "--comment", "unit-test bank"])
             .status()
             .unwrap()
             .success());
@@ -569,7 +571,9 @@ fn prodigal_subcommand_busybox_and_bank_cli() {
         .output()
         .unwrap();
     assert!(info.status.success());
-    assert!(String::from_utf8(info.stdout).unwrap().contains("cl0\t11\t"));
+    let info_s = String::from_utf8(info.stdout).unwrap();
+    assert!(info_s.contains("# comment: unit-test bank\n"), "{info_s}");
+    assert!(info_s.contains("cl0\t11\t") && info_s.contains("genome=g.fa"), "{info_s}");
 
     let meta_gff = dir.join("meta.gff");
     assert!(Command::new(env!("CARGO_BIN_EXE_startle"))

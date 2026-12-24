@@ -190,6 +190,9 @@ struct PredictArgs {
     /// Save the trained model (`startle-model v1`) to this file.
     #[arg(long, value_name = "FILE")]
     save_model: Option<PathBuf>,
+    /// Optional comment stored in `--save-model` (defaults to `genome=<input>`).
+    #[arg(long, value_name = "TEXT")]
+    model_comment: Option<String>,
     /// Predict using a saved `startle-model v1` file (skips self-training).
     #[arg(long, value_name = "FILE")]
     load_model: Option<PathBuf>,
@@ -295,6 +298,9 @@ enum BankCommand {
         /// Output bank path (`.bank` or `.bank.gz`).
         #[arg(short, long, value_name = "FILE")]
         output: PathBuf,
+        /// Optional provenance comment stored in the bank header.
+        #[arg(long, value_name = "TEXT")]
+        comment: Option<String>,
         /// Two-column tab-separated cluster spec (`cluster_name\tmodel_path`, no header).
         #[arg(short = 's', long = "spec", value_name = "TSV")]
         spec: Option<PathBuf>,
@@ -410,11 +416,12 @@ fn run_predict(args: PredictArgs) -> Result<()> {
     };
 
     if let Some(path) = &args.save_model {
-        let trained = calls
+        let mut trained = calls
             .model
-            .as_ref()
+            .clone()
             .ok_or_else(|| anyhow::anyhow!("--save-model requires a self-trained coding model"))?;
-        startle::save_model(trained, path)?;
+        trained.comment = Some(args.model_comment.clone().unwrap_or_else(|| default_genome_comment(input_path)));
+        startle::save_model(&trained, path)?;
     }
 
     if args.verbose {
@@ -562,11 +569,12 @@ fn run_prodigal(args: ProdigalArgs) -> Result<()> {
                 )?;
                 let mut only_train = false;
                 if let Some(tpath) = &args.training_file {
-                    let trained = calls
+                    let mut trained = calls
                         .model
-                        .as_ref()
+                        .clone()
                         .ok_or_else(|| anyhow::anyhow!("training failed to produce a model"))?;
-                    startle::save_model(trained, tpath)?;
+                    trained.comment = Some(default_genome_comment(args.input.as_deref()));
+                    startle::save_model(&trained, tpath)?;
                     only_train = args.output.is_none() && args.proteins.is_none() && args.nucleotides.is_none();
                 }
                 (calls, "Single", only_train)
@@ -626,7 +634,7 @@ fn run_prodigal(args: ProdigalArgs) -> Result<()> {
 
 fn run_bank(args: BankArgs) -> Result<()> {
     match args.command {
-        BankCommand::Build { output, spec, models } => {
+        BankCommand::Build { output, comment, spec, models } => {
             if spec.is_none() && models.is_empty() {
                 bail!("provide --spec CLUSTER_SPEC.tsv and/or model file paths");
             }
@@ -664,13 +672,15 @@ fn run_bank(args: BankArgs) -> Result<()> {
             if clusters.is_empty() {
                 bail!("no models specified for bank");
             }
+            let total_members: usize = clusters.values().map(Vec::len).sum();
             let mut bank_models = Vec::with_capacity(clusters.len());
             for (name, paths) in clusters {
                 let loaded: Vec<TrainedModel> = paths.iter().map(|p| startle::load_model(p)).collect::<Result<_>>()?;
                 let pooled = TrainedModel::pool(&loaded).with_context(|| format!("pooling cluster {name}"))?;
                 bank_models.push((name, pooled));
             }
-            let bank = TrainedBank { models: bank_models };
+            let bank_comment = comment.unwrap_or_else(|| format!("clusters={} members={total_members}", bank_models.len()));
+            let bank = TrainedBank { comment: Some(bank_comment), models: bank_models };
             startle::save_bank(&bank, &output)?;
             eprintln!("startle: wrote {} cluster models to {}", bank.models.len(), output.display());
             Ok(())
@@ -678,20 +688,41 @@ fn run_bank(args: BankArgs) -> Result<()> {
         BankCommand::Info { bank } => {
             let loaded = startle::load_bank(&bank)?;
             let mut out = BufWriter::new(std::io::stdout());
-            writeln!(out, "name\ttable\tgc\tn_genes\teb_hex\teb_starts\teb_ctx\teb_struct")?;
+            if let Some(c) = &loaded.comment {
+                for line in c.lines() {
+                    writeln!(out, "# comment: {line}")?;
+                }
+            }
+            writeln!(out, "name\ttable\tgc\tn_genes\teb_hex\teb_starts\teb_ctx\teb_struct\tcomment")?;
             for (name, m) in &loaded.models {
+                let c_str = m
+                    .comment
+                    .as_deref()
+                    .map(|c| c.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("; "))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "-".to_string());
                 match m.eb_prior {
                     Some(eb) => writeln!(
                         out,
-                        "{name}\t{}\t{:.4}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.1}",
+                        "{name}\t{}\t{:.4}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{c_str}",
                         m.table, m.gc(), m.n_genes(), eb.hexamer_transitions, eb.starts_genes, eb.context_genes, eb.structure_genes
                     )?,
-                    None => writeln!(out, "{name}\t{}\t{:.4}\t{}\tNA\tNA\tNA\tNA", m.table, m.gc(), m.n_genes())?,
+                    None => writeln!(out, "{name}\t{}\t{:.4}\t{}\tNA\tNA\tNA\tNA\t{c_str}", m.table, m.gc(), m.n_genes())?,
                 }
             }
             out.flush()?;
             Ok(())
         }
+    }
+}
+
+fn default_genome_comment(input: Option<&Path>) -> String {
+    match input {
+        Some(p) if p != Path::new("-") => {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("unknown");
+            format!("genome={name}")
+        }
+        _ => "genome=stdin".to_string(),
     }
 }
 

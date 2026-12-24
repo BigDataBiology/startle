@@ -787,6 +787,7 @@ fn train_masked(
         overlap_limit: limit,
         typical_share,
         eb_prior: None,
+        comment: None,
     };
     let mut model = build_model(&trained, code, max_codons);
     // Keep the exact fitted ContextModel (avoids +1/-1 float round-trip drift).
@@ -1612,6 +1613,7 @@ fn adapt_contig_core(
             overlap_limit: prior.overlap_limit,
             typical_share: prior.typical_share,
             eb_prior: prior.eb_prior,
+            comment: prior.comment.clone(),
         };
         if adapted.features.stopfree {
             p.sf_rates.clear();
@@ -2215,7 +2217,7 @@ mod tests {
         let pooled = TrainedModel::pool(&[m1.clone(), m1.clone()]).unwrap();
         assert!((pooled.gc() - m1.gc()).abs() < 1e-6);
 
-        let bank = TrainedBank { models: vec![("t4".into(), m4), ("t11".into(), pooled)] };
+        let bank = TrainedBank { comment: None, models: vec![("t4".into(), m4), ("t11".into(), pooled)] };
         let mut buf = Vec::new();
         bank.to_writer(&mut buf).unwrap();
         let loaded = TrainedBank::from_reader(std::io::BufReader::new(buf.as_slice())).unwrap();

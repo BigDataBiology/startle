@@ -76,6 +76,7 @@ startle bank info models.bank.gz
 | `--stops` | oracle-stop mode: one gene per stop in this TSV (`seqid\tstrand\tstop`, 1-based; no length limit, no overlap resolution) |
 | `--max-rounds` | maximum rounds of self-training (default 20, stops early at fixed point) |
 | `--save-model` | save the trained model's additive sufficient statistics (`startle-model v1`) |
+| `--model-comment` | optional provenance comment stored in `--save-model` (defaults to `genome=<input>`) |
 | `--load-model` | predict directly using a saved `startle-model v1` file (skips self-training) |
 | `-v`, `--verbose` / `-q`, `--quiet` | print training/heterogeneity/bank diagnostics to stderr, or suppress warnings |
 

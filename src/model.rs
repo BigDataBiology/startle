@@ -28,12 +28,18 @@ const BANK_HEADER: &str = "startle-bank v1";
 /// A named bank of pre-trained models (for metagenomic mode).
 #[derive(Clone, Debug, Default)]
 pub struct TrainedBank {
+    /// Optional free-form provenance comment (serialized as `comment ...` lines
+    /// after `startle-bank v1`).
+    pub comment: Option<String>,
     pub models: Vec<(String, TrainedModel)>,
 }
 
 impl TrainedBank {
     pub fn to_writer<W: Write>(&self, w: &mut W) -> Result<()> {
         writeln!(w, "{BANK_HEADER} {}", self.models.len())?;
+        if let Some(c) = &self.comment {
+            write_comment(w, c)?;
+        }
         for (name, m) in &self.models {
             writeln!(w, "member {name}")?;
             m.to_writer(w)?;
@@ -55,23 +61,49 @@ impl TrainedBank {
         };
         let rest = hdr.strip_prefix(&format!("{BANK_HEADER} ")).ok_or_else(|| anyhow::anyhow!("unsupported bank header {hdr:?}"))?;
         let n: usize = rest.trim().parse().context("invalid bank model count")?;
+        let mut comment_lines = Vec::new();
+        let mut first_member: Option<String> = None;
+        loop {
+            line.clear();
+            if r.read_line(&mut line)? == 0 {
+                if n == 0 {
+                    break;
+                }
+                bail!("unexpected EOF before bank member 0");
+            }
+            let s = line.trim();
+            if s.is_empty() || s.starts_with('#') {
+                continue;
+            }
+            if let Some(c) = parse_comment_line(s) {
+                comment_lines.push(c.to_string());
+                continue;
+            }
+            first_member = Some(s.to_string());
+            break;
+        }
+        let comment = (!comment_lines.is_empty()).then(|| comment_lines.join("\n"));
         let mut models = Vec::with_capacity(n);
         for i in 0..n {
-            let mline = loop {
-                line.clear();
-                if r.read_line(&mut line)? == 0 {
-                    bail!("unexpected EOF before bank member {i}");
-                }
-                let s = line.trim();
-                if !s.is_empty() && !s.starts_with('#') {
-                    break s.to_string();
+            let mline = if i == 0 {
+                first_member.take().ok_or_else(|| anyhow::anyhow!("unexpected EOF before bank member 0"))?
+            } else {
+                loop {
+                    line.clear();
+                    if r.read_line(&mut line)? == 0 {
+                        bail!("unexpected EOF before bank member {i}");
+                    }
+                    let s = line.trim();
+                    if !s.is_empty() && !s.starts_with('#') {
+                        break s.to_string();
+                    }
                 }
             };
             let name = strip_key(&mline, "member")?.to_string();
             let model = TrainedModel::from_reader(&mut r)?;
             models.push((name, model));
         }
-        Ok(TrainedBank { models })
+        Ok(TrainedBank { comment, models })
     }
 
     /// Deserialize a bank from raw bytes, transparently decompressing gzip
@@ -128,6 +160,10 @@ pub struct TrainedModel {
     /// Empirical Bayes prior strengths estimated from within-cluster dispersion
     /// (populated by [`Self::pool`]).
     pub eb_prior: Option<EmpiricalPrior>,
+    /// Optional free-form provenance comment (e.g. source genome or pooled
+    /// cluster members), serialized as optional `comment ...` lines after
+    /// `startle-model v1`.
+    pub comment: Option<String>,
 }
 
 impl TrainedModel {
@@ -162,6 +198,7 @@ impl TrainedModel {
             overlap_limit: self.overlap_limit,
             typical_share: self.typical_share,
             eb_prior: self.eb_prior,
+            comment: self.comment.clone(),
         }
     }
 
@@ -220,6 +257,7 @@ impl TrainedModel {
             overlap_limit: self.overlap_limit,
             typical_share: self.typical_share,
             eb_prior: self.eb_prior,
+            comment: self.comment.clone(),
         };
         (prior, hex_trans)
     }
@@ -271,12 +309,30 @@ impl TrainedModel {
             acc.merge(&m.scaled_to_genes(1000.0))?;
         }
         acc.eb_prior = estimate_empirical_prior(models);
+        acc.comment = if models.len() == 1 {
+            first.comment.clone()
+        } else {
+            let member_comments: Vec<String> = models
+                .iter()
+                .filter_map(|m| m.comment.as_deref())
+                .map(|c| c.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" "))
+                .filter(|c| !c.is_empty())
+                .collect();
+            if member_comments.is_empty() {
+                None
+            } else {
+                Some(format!("pooled({}): {}", models.len(), member_comments.join("; ")))
+            }
+        };
         Ok(acc)
     }
 
     /// Serialize the model to a writer in the `startle-model v1` text format.
     pub fn to_writer<W: Write>(&self, w: &mut W) -> Result<()> {
         writeln!(w, "{HEADER}")?;
+        if let Some(c) = &self.comment {
+            write_comment(w, c)?;
+        }
         writeln!(w, "table {}", self.table)?;
         let f = &self.features;
         writeln!(
@@ -404,7 +460,17 @@ impl TrainedModel {
         if hdr != HEADER {
             bail!("unsupported model header {hdr:?} (expected {HEADER:?})");
         }
-        let table: u8 = parse_kv(&next(&mut r, &mut line)?, "table")?;
+        let mut comment_lines = Vec::new();
+        let table_line = loop {
+            let l = next(&mut r, &mut line)?;
+            if let Some(c) = parse_comment_line(&l) {
+                comment_lines.push(c.to_string());
+                continue;
+            }
+            break l;
+        };
+        let comment = (!comment_lines.is_empty()).then(|| comment_lines.join("\n"));
+        let table: u8 = parse_kv(&table_line, "table")?;
         crate::GeneticCode::new(table)?;
 
         let fline = next(&mut r, &mut line)?;
@@ -570,6 +636,7 @@ impl TrainedModel {
             overlap_limit,
             typical_share,
             eb_prior,
+            comment,
         })
     }
 }
@@ -753,6 +820,26 @@ fn estimate_empirical_prior(models: &[TrainedModel]) -> Option<EmpiricalPrior> {
     })
 }
 
+fn write_comment<W: Write>(w: &mut W, comment: &str) -> Result<()> {
+    for line in comment.split('\n') {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            writeln!(w, "comment")?;
+        } else {
+            writeln!(w, "comment {line}")?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_comment_line(line: &str) -> Option<&str> {
+    if line == "comment" {
+        Some("")
+    } else {
+        line.strip_prefix("comment ")
+    }
+}
+
 fn strip_key<'a>(line: &'a str, key: &str) -> Result<&'a str> {
     let mut it = line.splitn(2, ' ');
     let k = it.next().unwrap_or("");
@@ -862,4 +949,55 @@ fn read_f64_rows4<R: BufRead>(r: &mut R, buf: &mut String, n: usize) -> Result<V
         out.push([p[0], p[1], p[2], p[3]]);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::code::GeneticCode;
+    use crate::predict::{self, Features};
+
+    #[test]
+    fn model_and_bank_comments_roundtrip_and_pool() {
+        let mut seq = Vec::new();
+        for _ in 0..30 {
+            seq.extend_from_slice(b"TTAATTAATTAAATG");
+            seq.extend_from_slice(&b"GCCGCTGCG".repeat(25));
+            seq.extend_from_slice(b"TAA");
+        }
+        let code = GeneticCode::new(11).unwrap();
+        let mut m1 = predict::predict(&[&seq], &code, Features::full(), 3).model.unwrap();
+        let mut m2 = m1.clone();
+        m1.comment = Some("genome=alpha.fna\nline2".to_string());
+        m2.comment = Some("genome=beta.fna".to_string());
+
+        // Single model multi-line comment roundtrip.
+        let mut buf = Vec::new();
+        m1.to_writer(&mut buf).unwrap();
+        let txt = String::from_utf8(buf.clone()).unwrap();
+        assert!(txt.starts_with("startle-model v1\ncomment genome=alpha.fna\ncomment line2\ntable 11\n"));
+        let m1_rt = TrainedModel::from_reader(std::io::Cursor::new(&buf)).unwrap();
+        assert_eq!(m1_rt.comment.as_deref(), Some("genome=alpha.fna\nline2"));
+
+        // Pooled model summarizes member comments; bank comment roundtrips too.
+        let pooled = TrainedModel::pool(&[m1, m2]).unwrap();
+        assert_eq!(pooled.comment.as_deref(), Some("pooled(2): genome=alpha.fna line2; genome=beta.fna"));
+        let bank = TrainedBank {
+            comment: Some("test-bank v1\nsecond line".to_string()),
+            models: vec![("c0".to_string(), pooled)],
+        };
+        let mut bbuf = Vec::new();
+        bank.to_writer(&mut bbuf).unwrap();
+        let btxt = String::from_utf8(bbuf.clone()).unwrap();
+        assert!(btxt.starts_with("startle-bank v1 1\ncomment test-bank v1\ncomment second line\nmember c0\n"));
+        let bank_rt = TrainedBank::from_bytes(&bbuf).unwrap();
+        assert_eq!(bank_rt.comment.as_deref(), Some("test-bank v1\nsecond line"));
+        assert_eq!(bank_rt.models[0].1.comment.as_deref(), Some("pooled(2): genome=alpha.fna line2; genome=beta.fna"));
+
+        // Backwards compatibility: bank and model without comment lines parse as None.
+        let no_comment_bank: String = btxt.lines().filter(|l| !l.starts_with("comment")).collect::<Vec<_>>().join("\n") + "\n";
+        let bank_nc = TrainedBank::from_bytes(no_comment_bank.as_bytes()).unwrap();
+        assert!(bank_nc.comment.is_none());
+        assert!(bank_nc.models[0].1.comment.is_none());
+    }
 }
