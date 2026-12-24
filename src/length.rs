@@ -180,7 +180,7 @@ impl LengthModel {
 
     fn compute_uncentred(&self, codons: usize, partial: bool) -> f64 {
         let Some((mu, sigma)) = self.params else { return 0.0 };
-        let x = (codons.max(1) as f64).ln();
+        let x = crate::coding::fast_ln(codons.max(1) as f64);
         let z = (x - mu) / sigma;
         if partial {
             // ln P(length ≥ L) − ln E[length].

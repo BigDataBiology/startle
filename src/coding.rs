@@ -382,9 +382,10 @@ impl HexamerCounts {
         for h in 0..N_HEXAMERS {
             first_b[h >> 6] += self.background[h] as f64 + 1.0;
         }
-        let codon_lp: Vec<f64> = (0..64).map(|c| (first_b[c] / tb).ln()).collect();
+        let inv_tb = 1.0 / tb;
+        let codon_lp: Vec<f64> = (0..64).map(|c| fast_ln(first_b[c] * inv_tb)).collect();
         let trans_lp: Vec<f64> = (0..N_HEXAMERS)
-            .map(|h| ((self.background[h] as f64 + 1.0) / first_b[h >> 6]).ln())
+            .map(|h| fast_ln((self.background[h] as f64 + 1.0) / first_b[h >> 6]))
             .collect();
         (codon_lp.try_into().expect("64 codons"), trans_lp.try_into().expect("4096 hexamers"))
     }
@@ -395,11 +396,13 @@ impl HexamerCounts {
     pub fn model(&self) -> CodingModel {
         let tc = self.n_coding() as f64 + N_HEXAMERS as f64;
         let tb = self.background.iter().sum::<u64>() as f64 + N_HEXAMERS as f64;
+        let inv_tc = 1.0 / tc;
+        let inv_tb = 1.0 / tb;
         let hexamer_llr: Vec<f64> = self
             .coding
             .iter()
             .zip(&self.background)
-            .map(|(&c, &b)| ((c as f64 + 1.0) / tc).ln() - ((b as f64 + 1.0) / tb).ln())
+            .map(|(&c, &b)| fast_ln((c as f64 + 1.0) * inv_tc) - fast_ln((b as f64 + 1.0) * inv_tb))
             .collect();
         let mut first_c = [0.0f64; 64];
         let mut first_b = [0.0f64; 64];
@@ -407,7 +410,7 @@ impl HexamerCounts {
             first_c[h >> 6] += self.coding[h] as f64 + 1.0;
             first_b[h >> 6] += self.background[h] as f64 + 1.0;
         }
-        let codon_llr: Vec<f64> = (0..64).map(|c| (first_c[c] / tc).ln() - (first_b[c] / tb).ln()).collect();
+        let codon_llr: Vec<f64> = (0..64).map(|c| fast_ln(first_c[c] * inv_tc) - fast_ln(first_b[c] * inv_tb)).collect();
         let transition_llr: Vec<f64> = hexamer_llr.iter().enumerate().map(|(h, &l)| l - codon_llr[h >> 6]).collect();
         let bt = self.bg_bases.iter().sum::<u64>() as f64 + 4.0;
         let bg_bases = std::array::from_fn(|b| (self.bg_bases[b] as f64 + 1.0) / bt);
@@ -516,7 +519,7 @@ impl AdaptedCodingPrior {
             hex_llr[h] = if (oc | ob) == 0 {
                 self.base_hex_llr[h] + ln_ratio_scale
             } else {
-                (c_num / b_num * ratio_scale).ln()
+                fast_ln(c_num / b_num * ratio_scale)
             };
         }
         let inv_tc = 1.0 / tc;
@@ -525,7 +528,7 @@ impl AdaptedCodingPrior {
         for c in 0..64 {
             first_c[c] *= inv_tc;
             first_b[c] *= inv_tb;
-            codon_llr[c] = (first_c[c] / first_b[c]).ln();
+            codon_llr[c] = fast_ln(first_c[c] / first_b[c]);
         }
         let mut transition_llr = Box::new([0.0f64; N_HEXAMERS]);
         for h in 0..N_HEXAMERS {
@@ -630,6 +633,40 @@ const SOFTPLUS_TABLE: [[f64; 4]; SOFTPLUS_N] = {
     }
     t
 };
+
+/// Compile-time 128-entry table for [`fast_ln`]: `(1 / c_i, ln(c_i))` where
+/// `c_i = 1 + (i + 0.5) / 128`, reducing any positive normal `f64` mantissa to
+/// `r = m / c_i - 1` with `|r| <= 1/256` (max error < 2e-13, 2 KB in L1).
+const LN_TABLE: [(f64, f64); 128] = {
+    let mut t = [(0.0, 0.0); 128];
+    let mut i = 0usize;
+    while i < 128 {
+        let delta = (i as f64 + 0.5) / 128.0;
+        let c = 1.0 + delta;
+        t[i] = (1.0 / c, const_ln_1p(delta));
+        i += 1;
+    }
+    t
+};
+
+/// Fast, cross-platform bit-deterministic natural logarithm for positive `f64`
+/// (max absolute error < 2e-13 across all normal positive values, 2 KB table,
+/// zero `libm` calls on normal inputs).
+#[inline]
+pub fn fast_ln(x: f64) -> f64 {
+    let bits = x.to_bits();
+    // Fall back on subnormals, zero, negative, or non-finite values.
+    if !((1u64 << 52)..0x7ff0_0000_0000_0000).contains(&bits) {
+        return x.ln();
+    }
+    let exp = ((bits >> 52) as i32) - 1023;
+    let m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+    let idx = ((bits >> 45) & 127) as usize;
+    let (inv_c, ln_c) = LN_TABLE[idx];
+    let r = m * inv_c - 1.0;
+    let poly = r * (1.0 + r * (-0.5 + r * (1.0 / 3.0 - 0.25 * r)));
+    (exp as f64) * core::f64::consts::LN_2 + ln_c + poly
+}
 
 /// Fast, cross-platform bit-deterministic `ln(1 + e^(-d))` for `d >= 0`
 /// (max absolute error < 5e-9; returns `0.0` for `d >= 20.0`).
@@ -1550,6 +1587,11 @@ mod tests {
             let sig_ref = 1.0 / (1.0 + (-d).exp());
             assert!((sigmoid_fast(d) - sig_ref).abs() < 1e-6, "d={d}: {} vs {sig_ref}", sigmoid_fast(d));
             assert_eq!(sigmoid_fast(d) + sigmoid_fast(-d), 1.0);
+        }
+        for &x in &[1e-12, 1e-6, 0.001, 0.25, 0.5, 1.0, 1.0039, 1.5, 1.9999, 2.0, 7.3, 1234.5, 1e12] {
+            let got = fast_ln(x);
+            let want = x.ln();
+            assert!((got - want).abs() < 1e-12, "fast_ln({x})={got} vs {want}");
         }
         // local_stopfree_and_stop_prob: TAA is much rarer in GC-rich than AT-rich sequence.
         let taa = codon_index(b"TAA", 0).unwrap();

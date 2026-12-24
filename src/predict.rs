@@ -992,6 +992,7 @@ fn build_model_parts(
 fn populate_sf_rates(prepared: &mut [Prepared], bg: &HexamerCounts, code: &GeneticCode) {
     let bg_model = bg.model();
     let bg_stops = bg.bg_stop_probs(code);
+    let ln_bg_stops: [f64; 64] = bg_stops.map(|p| if p > 0.0 { crate::coding::fast_ln(p) } else { f64::NEG_INFINITY });
     let stops = crate::coding::StopCodons::from_code(code);
     for p in prepared.iter_mut() {
         if p.dinuc_prefix.is_none() {
@@ -1014,7 +1015,7 @@ fn populate_sf_rates(prepared: &mut [Prepared], bg: &HexamerCounts, code: &Genet
                 };
                 let (rate, p_loc) = bg_model.local_stopfree_from_counts_fast(&lc, &stops);
                 let adj = match sc {
-                    Some(c) if p_loc > 0.0 && bg_stops[c] > 0.0 => (bg_stops[c] / p_loc).ln(),
+                    Some(c) if p_loc > 0.0 && bg_stops[c] > 0.0 => ln_bg_stops[c] - crate::coding::fast_ln(p_loc),
                     _ => 0.0,
                 };
                 (rate, adj)
@@ -1532,7 +1533,7 @@ pub fn predict_with_options(
             };
             let old_genes = std::mem::take(&mut pred.genes[i]);
             let old_scores = std::mem::take(&mut prev_scores[i]);
-            let adapt_prior = AdaptPrior::new(&prior_model, None);
+            let adapt_prior = AdaptPrior::new(&prior_model, None, None);
             let new_genes = adapt_contig_core(p, &local_counts, &adapt_prior, code, &stops, old_genes.clone(), old_scores, 5);
             let changed = new_genes.len() != old_genes.len()
                 || new_genes.iter().zip(&old_genes).any(|(a, b)| a.gene != b.gene);
@@ -1610,13 +1611,13 @@ struct AdaptPrior {
 }
 
 impl AdaptPrior {
-    fn new(base_trained: &TrainedModel, override_genes: Option<f64>) -> Self {
+    fn new(base_trained: &TrainedModel, override_genes: Option<f64>, shape_init: Option<crate::overlap::Geometrics>) -> Self {
         let (prior, prior_hex_trans) = base_trained.prior_for_adaptation(override_genes);
         let coding = base_trained.hexamers.adaptation_prior(prior_hex_trans);
         let prior_adj = prior.features.adjacency.then(|| match (prior.learned, prior.features.any_overlap) {
             (false, _) => Adjacency::zero(),
             (true, false) => prior.adjacency.model(),
-            (true, true) => prior.adjacency.model_any_overlap(prior.overlap_limit),
+            (true, true) => prior.adjacency.model_any_overlap_with(prior.overlap_limit, None, shape_init),
         });
         let prior_overlap_dists = prior_adj.as_ref().and_then(Adjacency::overlap_dists);
         AdaptPrior { prior, coding, prior_adj, prior_overlap_dists }
@@ -1632,8 +1633,8 @@ struct BankEntry<'a> {
     gc: f64,
     bg_codon_lp: Box<[f64; 64]>,
     bg_trans_lp: Box<[f64; crate::coding::N_HEXAMERS]>,
-    bg_model: CodingModel,
     bg_stops: [f64; 64],
+    ln_bg_stops: [f64; 64],
     stops: crate::coding::StopCodons,
     /// Stationary log-probability `ln(I / (G + I))` of starting in intergenic DNA.
     ln_pi_ig: f64,
@@ -1648,15 +1649,16 @@ impl<'a> BankEntry<'a> {
         let code = GeneticCode::new(trained.table)?;
         let model = build_model(trained, &code, max_codons);
         let (bg_codon_lp, bg_trans_lp) = trained.hexamers.bg_chain();
-        let bg_model = trained.hexamers.model();
         let bg_stops = trained.hexamers.bg_stop_probs(&code);
+        let ln_bg_stops = bg_stops.map(|p| if p > 0.0 { crate::coding::fast_ln(p) } else { f64::NEG_INFINITY });
         let stops = crate::coding::StopCodons::from_code(&code);
         let mean_ig = trained.adjacency.mean_apart();
         let mean_gene_bp = model.length.params().map_or(900.0, |(mu, sigma)| 3.0 * (mu + 0.5 * sigma * sigma).exp() + 3.0);
         let q = 1.0 / (1.0 + mean_ig);
         let ln_pi_ig = (mean_ig / (mean_gene_bp + mean_ig)).ln();
         let ln_1m_q = (1.0 - q).ln();
-        let adapt_prior = do_adapt.then(|| AdaptPrior::new(trained, adapt_prior_genes));
+        let shape_init = model.adjacency.as_ref().and_then(Adjacency::overlap_dists).map(|d| d[0].shape.clone());
+        let adapt_prior = do_adapt.then(|| AdaptPrior::new(trained, adapt_prior_genes, shape_init));
         Ok(BankEntry {
             name,
             trained,
@@ -1665,8 +1667,8 @@ impl<'a> BankEntry<'a> {
             gc: trained.gc(),
             bg_codon_lp,
             bg_trans_lp,
-            bg_model,
             bg_stops,
+            ln_bg_stops,
             stops,
             ln_pi_ig,
             ln_1m_q,
@@ -1781,11 +1783,12 @@ fn adapt_contig_core(
         let (coding, bg_stops, start_mass) = adapt_prior.coding.adapt(&obs_hex, code);
         let context = prior.context.as_ref().map(|c| c.adapt_with(&obs_ctx));
         if prior.features.stopfree {
+            let ln_bg_stops: [f64; 64] = bg_stops.map(|p| if p > 0.0 { crate::coding::fast_ln(p) } else { f64::NEG_INFINITY });
             p.sf_rates.clear();
             p.sf_rates.extend(local_counts.iter().map(|lc| {
                 let (rate, p_loc) = coding.local_stopfree_from_counts_fast(lc, stops);
                 let adj = match lc.stop_codon() {
-                    Some(c) if p_loc > 0.0 && bg_stops[c] > 0.0 => (bg_stops[c] / p_loc).ln(),
+                    Some(c) if p_loc > 0.0 && bg_stops[c] > 0.0 => ln_bg_stops[c] - crate::coding::fast_ln(p_loc),
                     _ => 0.0,
                 };
                 (rate, adj)
@@ -1952,9 +1955,9 @@ pub fn predict_with_bank(
             if e.trained.features.stopfree {
                 p.sf_rates.clear();
                 p.sf_rates.extend(local_counts.iter().map(|lc| {
-                    let (rate, p_loc) = e.bg_model.local_stopfree_from_counts_fast(lc, &e.stops);
+                    let (rate, p_loc) = e.model.coding.local_stopfree_from_counts_fast(lc, &e.stops);
                     let adj = match lc.stop_codon() {
-                        Some(c) if p_loc > 0.0 && e.bg_stops[c] > 0.0 => (e.bg_stops[c] / p_loc).ln(),
+                        Some(c) if p_loc > 0.0 && e.bg_stops[c] > 0.0 => e.ln_bg_stops[c] - crate::coding::fast_ln(p_loc),
                         _ => 0.0,
                     };
                     (rate, adj)
