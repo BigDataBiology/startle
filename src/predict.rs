@@ -569,8 +569,7 @@ fn strand_span(g: &Gene, n: usize) -> (usize, usize) {
 fn background(prepared: &[Prepared]) -> HexamerCounts {
     let mut counts = HexamerCounts::new();
     for p in prepared {
-        counts.add_background_encoded(&p.enc[0]);
-        counts.add_background_encoded(&p.enc[1]);
+        counts.add_background_both_strands(&p.enc[0]);
     }
     counts
 }
@@ -921,7 +920,9 @@ fn build_model_parts(
 fn populate_sf_rates(prepared: &mut [Prepared], bg: &HexamerCounts, code: &GeneticCode) {
     let bg_model = bg.model();
     let bg_stops = bg.bg_stop_probs(code);
+    let stops = crate::coding::StopCodons::from_code(code);
     for p in prepared.iter_mut() {
+        let dp = crate::coding::DinucPrefix::new(&p.enc[0]);
         p.sf_rates = p
             .orfs
             .iter()
@@ -929,7 +930,11 @@ fn populate_sf_rates(prepared: &mut [Prepared], bg: &HexamerCounts, code: &Genet
                 let seq = p.strand_seq(o.strand);
                 let be = body_end(o);
                 let sc = (!o.open_3p).then(|| seq.codon(o.end - 3)).flatten();
-                let (rate, p_loc) = bg_model.local_stopfree_and_stop_prob(seq, o.begin, be, code, sc);
+                let lc = match &dp {
+                    Some(prefix) => prefix.span_counts(o.strand == Strand::Reverse, o.begin, be, sc),
+                    None => crate::coding::OrfLocalCounts::from_span(seq, o.begin, be, sc),
+                };
+                let (rate, p_loc) = bg_model.local_stopfree_from_counts_fast(&lc, &stops);
                 let adj = match sc {
                     Some(c) if p_loc > 0.0 && bg_stops[c] > 0.0 => (bg_stops[c] / p_loc).ln(),
                     _ => 0.0,
@@ -1286,16 +1291,17 @@ pub fn predict_with_options(
                 if !is_host[i] {
                     continue;
                 }
-                host_bg.add_background_encoded(&p.enc[0]);
-                host_bg.add_background_encoded(&p.enc[1]);
+                host_bg.add_background_both_strands(&p.enc[0]);
             }
             if features.stopfree {
                 let bg_model = host_bg.model();
                 let bg_stops = host_bg.bg_stop_probs(code);
+                let stops = crate::coding::StopCodons::from_code(code);
                 for (i, p) in prepared.iter_mut().enumerate() {
                     if !is_host[i] {
                         continue;
                     }
+                    let dp = crate::coding::DinucPrefix::new(&p.enc[0]);
                     p.sf_rates = p
                         .orfs
                         .iter()
@@ -1303,7 +1309,11 @@ pub fn predict_with_options(
                             let seq = p.strand_seq(o.strand);
                             let be = body_end(o);
                             let sc = (!o.open_3p).then(|| seq.codon(o.end - 3)).flatten();
-                            let (rate, p_loc) = bg_model.local_stopfree_and_stop_prob(seq, o.begin, be, code, sc);
+                            let lc = match &dp {
+                                Some(prefix) => prefix.span_counts(o.strand == Strand::Reverse, o.begin, be, sc),
+                                None => crate::coding::OrfLocalCounts::from_span(seq, o.begin, be, sc),
+                            };
+                            let (rate, p_loc) = bg_model.local_stopfree_from_counts_fast(&lc, &stops);
                             let adj = match sc {
                                 Some(c) if p_loc > 0.0 && bg_stops[c] > 0.0 => (bg_stops[c] / p_loc).ln(),
                                 _ => 0.0,
@@ -1366,7 +1376,7 @@ pub fn predict_with_options(
 
         // 2. Per-contig James-Stein Empirical Bayes MAP adaptation on each
         //    discordant contig that has at least one complete gene.
-        let stops: [bool; 64] = std::array::from_fn(|c| code.is_stop(c));
+        let stops = crate::coding::StopCodons::from_code(code);
         for i in 0..prepared.len() {
             if is_host[i] {
                 continue;
@@ -1378,8 +1388,7 @@ pub fn predict_with_options(
             let p = &mut prepared[i];
             let n = p.seq.len();
             let mut obs_hex = HexamerCounts::new();
-            obs_hex.add_background_encoded(&p.enc[0]);
-            obs_hex.add_background_encoded(&p.enc[1]);
+            obs_hex.add_background_both_strands(&p.enc[0]);
             let mut obs_starts = StartCounts::new();
             let mut obs_ctx = ContextCounts::new();
             let mut obs_lengths = LengthCounts::new();
@@ -1415,13 +1424,17 @@ pub fn predict_with_options(
             let mut prior_model = host_trained.clone();
             prior_model.eb_prior = Some(eb);
             let local_counts: Vec<crate::coding::OrfLocalCounts> = if features.stopfree {
+                let dp = crate::coding::DinucPrefix::new(&p.enc[0]);
                 p.orfs
                     .iter()
                     .map(|o| {
                         let s = p.strand_seq(o.strand);
                         let be = body_end(o);
                         let sc = (!o.open_3p).then(|| s.codon(o.end - 3)).flatten();
-                        crate::coding::OrfLocalCounts::from_span(s, o.begin, be, sc)
+                        match &dp {
+                            Some(prefix) => prefix.span_counts(o.strand == Strand::Reverse, o.begin, be, sc),
+                            None => crate::coding::OrfLocalCounts::from_span(s, o.begin, be, sc),
+                        }
                     })
                     .collect()
             } else {
@@ -1531,7 +1544,7 @@ struct BankEntry<'a> {
     bg_trans_lp: Box<[f64; crate::coding::N_HEXAMERS]>,
     bg_model: CodingModel,
     bg_stops: [f64; 64],
-    stops: [bool; 64],
+    stops: crate::coding::StopCodons,
     /// Stationary log-probability `ln(I / (G + I))` of starting in intergenic DNA.
     ln_pi_ig: f64,
     /// Per-bp intergenic log-probability `ln(1 - q)`.
@@ -1547,7 +1560,7 @@ impl<'a> BankEntry<'a> {
         let (bg_codon_lp, bg_trans_lp) = trained.hexamers.bg_chain();
         let bg_model = trained.hexamers.model();
         let bg_stops = trained.hexamers.bg_stop_probs(&code);
-        let stops = std::array::from_fn(|c| code.is_stop(c));
+        let stops = crate::coding::StopCodons::from_code(&code);
         let mean_ig = trained.adjacency.mean_apart();
         let mean_gene_bp = model.length.params().map_or(900.0, |(mu, sigma)| 3.0 * (mu + 0.5 * sigma * sigma).exp() + 3.0);
         let q = 1.0 / (1.0 + mean_ig);
@@ -1616,7 +1629,7 @@ fn adapt_contig_core(
     local_counts: &[crate::coding::OrfLocalCounts],
     adapt_prior: &AdaptPrior,
     code: &GeneticCode,
-    stops: &[bool; 64],
+    stops: &crate::coding::StopCodons,
     mut genes: Vec<Scored>,
     mut prev_scores: StartScores,
     rounds: usize,
@@ -1626,8 +1639,7 @@ fn adapt_contig_core(
     let mut scores = Vec::new();
     // Contig background hexamers are invariant across adaptation rounds.
     let mut bg_obs = HexamerCounts::new();
-    bg_obs.add_background_encoded(&p.enc[0]);
-    bg_obs.add_background_encoded(&p.enc[1]);
+    bg_obs.add_background_both_strands(&p.enc[0]);
 
     for _ in 0..rounds.max(1) {
         let mut obs_hex = bg_obs.clone();
@@ -1678,7 +1690,7 @@ fn adapt_contig_core(
         if prior.features.stopfree {
             p.sf_rates.clear();
             p.sf_rates.extend(local_counts.iter().map(|lc| {
-                let (rate, p_loc) = coding.local_stopfree_from_counts(lc, stops);
+                let (rate, p_loc) = coding.local_stopfree_from_counts_fast(lc, stops);
                 let adj = match lc.stop_codon() {
                     Some(c) if p_loc > 0.0 && bg_stops[c] > 0.0 => (bg_stops[c] / p_loc).ln(),
                     _ => 0.0,
@@ -1815,6 +1827,7 @@ pub fn predict_with_bank(
                 (p, Vec::new())
             });
             if need_sf && entry.1.is_empty() && !entry.0.orfs.is_empty() {
+                let dp = crate::coding::DinucPrefix::new(&entry.0.enc[0]);
                 entry.1 = entry
                     .0
                     .orfs
@@ -1823,7 +1836,10 @@ pub fn predict_with_bank(
                         let s = entry.0.strand_seq(o.strand);
                         let be = body_end(o);
                         let sc = (!o.open_3p).then(|| s.codon(o.end - 3)).flatten();
-                        crate::coding::OrfLocalCounts::from_span(s, o.begin, be, sc)
+                        match &dp {
+                            Some(prefix) => prefix.span_counts(o.strand == Strand::Reverse, o.begin, be, sc),
+                            None => crate::coding::OrfLocalCounts::from_span(s, o.begin, be, sc),
+                        }
                     })
                     .collect();
             }
@@ -1841,7 +1857,7 @@ pub fn predict_with_bank(
             if e.trained.features.stopfree {
                 p.sf_rates.clear();
                 p.sf_rates.extend(local_counts.iter().map(|lc| {
-                    let (rate, p_loc) = e.bg_model.local_stopfree_from_counts(lc, &e.stops);
+                    let (rate, p_loc) = e.bg_model.local_stopfree_from_counts_fast(lc, &e.stops);
                     let adj = match lc.stop_codon() {
                         Some(c) if p_loc > 0.0 && e.bg_stops[c] > 0.0 => (e.bg_stops[c] / p_loc).ln(),
                         _ => 0.0,

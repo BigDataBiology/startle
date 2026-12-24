@@ -93,8 +93,7 @@ pub fn readthrough(seqs: &[&[u8]], genes: &[Vec<Gene>]) -> Readthrough {
     // The coding model: the call's complete genes against all six frames.
     let mut counts = HexamerCounts::new();
     for e in &enc {
-        counts.add_background_encoded(&e[0]);
-        counts.add_background_encoded(&e[1]);
+        counts.add_background_both_strands(&e[0]);
     }
     for ((e, gs), s) in enc.iter().zip(genes).zip(seqs) {
         for g in gs.iter().filter(|g| !g.partial_5p && !g.partial_3p) {

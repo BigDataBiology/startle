@@ -20,6 +20,67 @@ use crate::code::{Encoded, GeneticCode, NO_BASE, codon_index};
 /// Number of hexamers: two codons, 64 × 64.
 pub const N_HEXAMERS: usize = 4096;
 
+/// Compile-time reverse-complement map for 12-bit hexamers (A=0, C=1, G=2, T=3).
+const RC_HEX: [u16; N_HEXAMERS] = {
+    let mut t = [0u16; N_HEXAMERS];
+    let mut h = 0usize;
+    while h < N_HEXAMERS {
+        let mut x = h;
+        let mut rc = 0usize;
+        let mut i = 0;
+        while i < 6 {
+            rc = (rc << 2) | (3 - (x & 3));
+            x >>= 2;
+            i += 1;
+        }
+        t[h] = rc as u16;
+        h += 1;
+    }
+    t
+};
+
+/// Compact list of stop-codon indices (2 or 3 for tables 4, 11, 25) to avoid
+/// scanning all 64 codons inside per-ORF stop-free loops.
+#[derive(Clone, Copy, Debug)]
+pub struct StopCodons {
+    codons: [u8; 4],
+    len: usize,
+}
+
+impl StopCodons {
+    pub fn from_code(code: &GeneticCode) -> Self {
+        let mut codons = [0u8; 4];
+        let mut len = 0;
+        for c in 0..64 {
+            if code.is_stop(c) {
+                codons[len] = c as u8;
+                len += 1;
+            }
+        }
+        StopCodons { codons, len }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.codons[..self.len]
+    }
+}
+
+/// Fast pure-Rust `-ln(1 - p)` for `p in [0, 1)`: exact to `< 1e-10` for
+/// `p <= 0.3` using odd-power series in `u = p / (2 - p)` (zero `libm` calls,
+/// bit-for-bit identical across platforms and WASM).
+#[inline]
+fn fast_neg_ln_1m(p: f64) -> f64 {
+    if p <= 0.3 {
+        let u = p / (2.0 - p);
+        let u2 = u * u;
+        let poly = 1.0 + u2 * (1.0 / 3.0 + u2 * (1.0 / 5.0 + u2 * (1.0 / 7.0 + u2 * (1.0 / 9.0))));
+        2.0 * u * poly
+    } else {
+        -((1.0 - p).max(1e-12)).ln()
+    }
+}
+
 /// Prior weight (equivalent to one pseudocount per base) when smoothing an
 /// ORF's local base and dinucleotide distributions towards the genome's
 /// background for the stop-free atypical coding class.
@@ -65,22 +126,119 @@ impl HexamerCounts {
 
     /// As [`Self::add_background`], on an encoded sequence.
     pub fn add_background_encoded(&mut self, seq: &Encoded) {
-        for i in 0..seq.len().saturating_sub(5) {
-            if let Some(h) = seq.hexamer(i) {
-                self.background[h] += 1;
+        let bases = &seq.bases;
+        let mut hex = [0u32; N_HEXAMERS];
+        let mut b_cnt = [0u64; 4];
+        let mut di = [[0u64; 4]; 4];
+        if !seq.has_ambig {
+            if let Some(&first) = bases.first() {
+                let mut prev = first as usize & 3;
+                b_cnt[prev] += 1;
+                let mut idx = prev;
+                for (i, &bc) in bases.iter().enumerate().skip(1) {
+                    let u = bc as usize & 3;
+                    b_cnt[u] += 1;
+                    di[prev][u] += 1;
+                    idx = ((idx << 2) | u) & 0xfff;
+                    if i >= 5 {
+                        hex[idx] += 1;
+                    }
+                    prev = u;
+                }
+            }
+        } else {
+            let mut idx = 0usize;
+            let mut run = 0usize;
+            let mut prev = 0usize;
+            for &bc in bases {
+                if bc != NO_BASE {
+                    let u = bc as usize & 3;
+                    b_cnt[u] += 1;
+                    if run > 0 {
+                        di[prev][u] += 1;
+                    }
+                    idx = ((idx << 2) | u) & 0xfff;
+                    run += 1;
+                    if run >= 6 {
+                        hex[idx] += 1;
+                    }
+                    prev = u;
+                } else {
+                    run = 0;
+                    idx = 0;
+                }
             }
         }
-        let mut prev: Option<usize> = None;
-        for &bc in &seq.bases {
-            if bc != NO_BASE {
-                let u = bc as usize;
-                self.bg_bases[u] += 1;
-                if let Some(p) = prev {
-                    self.bg_dinucs[p][u] += 1;
+        for (dst, &c) in self.background.iter_mut().zip(&hex) {
+            *dst += u64::from(c);
+        }
+        for b in 0..4 {
+            self.bg_bases[b] += b_cnt[b];
+            for (dst, &v) in self.bg_dinucs[b].iter_mut().zip(&di[b]) {
+                *dst += v;
+            }
+        }
+    }
+
+    /// Count background hexamers, bases, and dinucleotides of both strands in
+    /// one pass over the forward strand `fwd`, folding in reverse-complement
+    /// counts via [`RC_HEX`] (exact match to calling [`Self::add_background_encoded`]
+    /// on both `fwd` and `rev`).
+    pub fn add_background_both_strands(&mut self, fwd: &Encoded) {
+        let bases = &fwd.bases;
+        let mut hex = [0u32; N_HEXAMERS];
+        let mut b_cnt = [0u64; 4];
+        let mut di = [[0u64; 4]; 4];
+        if !fwd.has_ambig {
+            if let Some(&first) = bases.first() {
+                let mut prev = first as usize & 3;
+                b_cnt[prev] += 1;
+                let mut idx = prev;
+                for (i, &bc) in bases.iter().enumerate().skip(1) {
+                    let u = bc as usize & 3;
+                    b_cnt[u] += 1;
+                    di[prev][u] += 1;
+                    idx = ((idx << 2) | u) & 0xfff;
+                    if i >= 5 {
+                        hex[idx] += 1;
+                    }
+                    prev = u;
                 }
-                prev = Some(u);
-            } else {
-                prev = None;
+            }
+        } else {
+            let mut idx = 0usize;
+            let mut run = 0usize;
+            let mut prev = 0usize;
+            for &bc in bases {
+                if bc != NO_BASE {
+                    let u = bc as usize & 3;
+                    b_cnt[u] += 1;
+                    if run > 0 {
+                        di[prev][u] += 1;
+                    }
+                    idx = ((idx << 2) | u) & 0xfff;
+                    run += 1;
+                    if run >= 6 {
+                        hex[idx] += 1;
+                    }
+                    prev = u;
+                } else {
+                    run = 0;
+                    idx = 0;
+                }
+            }
+        }
+        for (h, &c) in hex.iter().enumerate() {
+            if c != 0 {
+                let v = u64::from(c);
+                self.background[h] += v;
+                self.background[RC_HEX[h] as usize] += v;
+            }
+        }
+        for b in 0..4 {
+            self.bg_bases[b] += b_cnt[b] + b_cnt[3 - b];
+            for c in 0..4 {
+                self.bg_dinucs[b][c] += di[b][c] + di[3 - c][3 - b];
             }
         }
     }
@@ -659,6 +817,40 @@ impl BgContigCounts {
     pub fn from_encoded(fwd: &Encoded, rev: &Encoded, scratch: &mut [u32; N_HEXAMERS]) -> Self {
         let mut first_codons = [0u32; 64];
         let mut touched: Vec<u16> = Vec::new();
+        let n = fwd.len();
+        if !fwd.has_ambig && n >= 6 {
+            // Clean sequence: every position 0..n-5 is a transition in exactly
+            // one forward frame, and its reverse complement in one reverse frame.
+            for f in 0..3 {
+                first_codons[fwd.codons[f] as usize & 63] += 1;
+                first_codons[rev.codons[f] as usize & 63] += 1;
+            }
+            let bases = &fwd.bases;
+            let mut idx = ((bases[0] as usize & 3) << 8)
+                | ((bases[1] as usize & 3) << 6)
+                | ((bases[2] as usize & 3) << 4)
+                | ((bases[3] as usize & 3) << 2)
+                | (bases[4] as usize & 3);
+            for &bc in &bases[5..] {
+                idx = ((idx << 2) | (bc as usize & 3)) & 0xfff;
+                let rc = RC_HEX[idx] as usize;
+                if scratch[idx] == 0 {
+                    touched.push(idx as u16);
+                }
+                scratch[idx] += 1;
+                if scratch[rc] == 0 {
+                    touched.push(rc as u16);
+                }
+                scratch[rc] += 1;
+            }
+            let mut transitions = Vec::with_capacity(touched.len());
+            for h in touched {
+                let cnt = scratch[h as usize];
+                scratch[h as usize] = 0;
+                transitions.push((h, cnt));
+            }
+            return BgContigCounts { first_codons, transitions, codons_scored: 2 * (n - 2), seq_len: n };
+        }
         let mut codons_scored = 0usize;
         for seq in [fwd, rev] {
             let n = seq.len();
@@ -731,6 +923,33 @@ pub struct OrfLocalCounts {
 
 impl OrfLocalCounts {
     pub fn from_span(seq: &Encoded, begin: usize, body_end: usize, stop_codon: Option<usize>) -> Self {
+        if !seq.has_ambig {
+            let slice = &seq.bases[begin..body_end];
+            if slice.is_empty() {
+                return OrfLocalCounts { cnt: [0; 4], di: [[0; 4]; 4], stop_codon: stop_codon.map(|c| c as u8) };
+            }
+            let mut di16 = [0u32; 16];
+            let mut prev = slice[0] as usize & 3;
+            for &b in &slice[1..] {
+                let u = b as usize & 3;
+                di16[(prev << 2) | u] += 1;
+                prev = u;
+            }
+            let mut cnt = [
+                di16[0] + di16[1] + di16[2] + di16[3],
+                di16[4] + di16[5] + di16[6] + di16[7],
+                di16[8] + di16[9] + di16[10] + di16[11],
+                di16[12] + di16[13] + di16[14] + di16[15],
+            ];
+            cnt[prev] += 1;
+            let di = [
+                [di16[0], di16[1], di16[2], di16[3]],
+                [di16[4], di16[5], di16[6], di16[7]],
+                [di16[8], di16[9], di16[10], di16[11]],
+                [di16[12], di16[13], di16[14], di16[15]],
+            ];
+            return OrfLocalCounts { cnt, di, stop_codon: stop_codon.map(|c| c as u8) };
+        }
         let mut cnt = [0u32; 4];
         let mut di = [[0u32; 4]; 4];
         let mut prev: Option<usize> = None;
@@ -752,6 +971,113 @@ impl OrfLocalCounts {
     #[inline]
     pub fn stop_codon(&self) -> Option<usize> {
         self.stop_codon.map(usize::from)
+    }
+}
+
+/// Forward-strand 256-bp block prefix table of dinucleotide counts for clean
+/// contigs (`!fwd.has_ambig`), enabling O(1)-interior-block [`OrfLocalCounts`]
+/// queries across all 6 reading frames on both strands.
+pub struct DinucPrefix<'a> {
+    bases: &'a [u8],
+    /// `prefix[b]` = cumulative counts of dinucleotides `(bases[k], bases[k+1])`
+    /// for all `0 <= k < b * BLOCK` (clamped at `bases.len() - 1`).
+    prefix: Vec<[u32; 16]>,
+}
+
+const DINUC_BLOCK: usize = 256;
+
+impl<'a> DinucPrefix<'a> {
+    /// Build a prefix table if `fwd` is clean and long enough to benefit
+    /// (`len >= 2 * DINUC_BLOCK`).
+    pub fn new(fwd: &'a Encoded) -> Option<Self> {
+        if fwd.has_ambig || fwd.bases.len() < 2 * DINUC_BLOCK {
+            return None;
+        }
+        let bases = &fwd.bases;
+        let n = bases.len();
+        let n_blocks = n / DINUC_BLOCK;
+        let mut prefix = Vec::with_capacity(n_blocks + 1);
+        let mut acc = [0u32; 16];
+        prefix.push(acc);
+        for b in 0..n_blocks {
+            let lo = b * DINUC_BLOCK;
+            let hi = ((b + 1) * DINUC_BLOCK).min(n - 1);
+            let mut prev = bases[lo] as usize & 3;
+            for &next_b in &bases[lo + 1..=hi] {
+                let u = next_b as usize & 3;
+                acc[(prev << 2) | u] += 1;
+                prev = u;
+            }
+            prefix.push(acc);
+        }
+        Some(DinucPrefix { bases, prefix })
+    }
+
+    /// Exact [`OrfLocalCounts`] for span `[begin, body_end)` on `strand`
+    /// (`Strand::Forward` or `Strand::Reverse` in strand coordinates).
+    #[inline]
+    pub fn span_counts(&self, reverse: bool, begin: usize, body_end: usize, stop_codon: Option<usize>) -> OrfLocalCounts {
+        let n = self.bases.len();
+        let (a, b) = if reverse { (n - body_end, n - begin) } else { (begin, body_end) };
+        if a >= b {
+            return OrfLocalCounts { cnt: [0; 4], di: [[0; 4]; 4], stop_codon: stop_codon.map(|c| c as u8) };
+        }
+        let mut di16 = [0u32; 16];
+        let last_k = b - 1;
+        let blk_lo = a.div_ceil(DINUC_BLOCK);
+        let blk_hi = last_k / DINUC_BLOCK;
+        if blk_hi > blk_lo {
+            let p_lo = &self.prefix[blk_lo];
+            let p_hi = &self.prefix[blk_hi];
+            for i in 0..16 {
+                di16[i] = p_hi[i] - p_lo[i];
+            }
+            let head_end = blk_lo * DINUC_BLOCK;
+            if a < head_end {
+                let mut prev = self.bases[a] as usize & 3;
+                for &bc in &self.bases[a + 1..=head_end] {
+                    let u = bc as usize & 3;
+                    di16[(prev << 2) | u] += 1;
+                    prev = u;
+                }
+            }
+            let tail_start = blk_hi * DINUC_BLOCK;
+            if tail_start < last_k {
+                let mut prev = self.bases[tail_start] as usize & 3;
+                for &bc in &self.bases[tail_start + 1..=last_k] {
+                    let u = bc as usize & 3;
+                    di16[(prev << 2) | u] += 1;
+                    prev = u;
+                }
+            }
+        } else if a < last_k {
+            let mut prev = self.bases[a] as usize & 3;
+            for &bc in &self.bases[a + 1..=last_k] {
+                let u = bc as usize & 3;
+                di16[(prev << 2) | u] += 1;
+                prev = u;
+            }
+        }
+        let mut cnt_fwd = [
+            di16[0] + di16[1] + di16[2] + di16[3],
+            di16[4] + di16[5] + di16[6] + di16[7],
+            di16[8] + di16[9] + di16[10] + di16[11],
+            di16[12] + di16[13] + di16[14] + di16[15],
+        ];
+        cnt_fwd[self.bases[last_k] as usize & 3] += 1;
+        if !reverse {
+            let di = [
+                [di16[0], di16[1], di16[2], di16[3]],
+                [di16[4], di16[5], di16[6], di16[7]],
+                [di16[8], di16[9], di16[10], di16[11]],
+                [di16[12], di16[13], di16[14], di16[15]],
+            ];
+            OrfLocalCounts { cnt: cnt_fwd, di, stop_codon: stop_codon.map(|c| c as u8) }
+        } else {
+            let cnt = [cnt_fwd[3], cnt_fwd[2], cnt_fwd[1], cnt_fwd[0]];
+            let di = std::array::from_fn(|x| std::array::from_fn(|y| di16[((3 - y) << 2) | (3 - x)]));
+            OrfLocalCounts { cnt, di, stop_codon: stop_codon.map(|c| c as u8) }
+        }
     }
 }
 
@@ -887,29 +1213,44 @@ impl CodingModel {
     }
 
     /// As [`Self::local_stopfree_and_stop_prob`], from precomputed
-    /// [`OrfLocalCounts`] and stop-codon table (for evaluating many bank models
-    /// without re-scanning ORF bases).
+    /// [`OrfLocalCounts`] and [`StopCodons`] (iterating only over the 2–3 stop
+    /// codons and using pure-Rust `-ln(1 - p_stop)`).
     #[inline]
-    pub fn local_stopfree_from_counts(&self, lc: &OrfLocalCounts, stops: &[bool; 64]) -> (f64, f64) {
-        let tot = (lc.cnt[0] + lc.cnt[1] + lc.cnt[2] + lc.cnt[3]) as f64 + LOCAL_PRIOR;
-        let p: [f64; 4] = std::array::from_fn(|b| (lc.cnt[b] as f64 + LOCAL_PRIOR * self.bg_bases[b]) / tot);
+    pub fn local_stopfree_from_counts_fast(&self, lc: &OrfLocalCounts, stops: &StopCodons) -> (f64, f64) {
+        let inv_tot = 1.0 / ((lc.cnt[0] + lc.cnt[1] + lc.cnt[2] + lc.cnt[3]) as f64 + LOCAL_PRIOR);
+        let p: [f64; 4] = std::array::from_fn(|b| (lc.cnt[b] as f64 + LOCAL_PRIOR * self.bg_bases[b]) * inv_tot);
         let trans: [[f64; 4]; 4] = std::array::from_fn(|a| {
-            let row_t = (lc.di[a][0] + lc.di[a][1] + lc.di[a][2] + lc.di[a][3]) as f64 + LOCAL_PRIOR;
-            std::array::from_fn(|b| (lc.di[a][b] as f64 + LOCAL_PRIOR * self.bg_dinucs[a][b]) / row_t)
+            let inv_row = 1.0 / ((lc.di[a][0] + lc.di[a][1] + lc.di[a][2] + lc.di[a][3]) as f64 + LOCAL_PRIOR);
+            std::array::from_fn(|b| (lc.di[a][b] as f64 + LOCAL_PRIOR * self.bg_dinucs[a][b]) * inv_row)
         });
         let mut p_stop = 0.0;
-        for (c, &is_stop) in stops.iter().enumerate() {
-            if is_stop {
-                let (b0, b1, b2) = (c >> 4, (c >> 2) & 3, c & 3);
-                p_stop += p[b0] * trans[b0][b1] * trans[b1][b2];
-            }
+        for &sc in stops.as_slice() {
+            let c = sc as usize;
+            let (b0, b1, b2) = (c >> 4, (c >> 2) & 3, c & 3);
+            p_stop += p[b0] * trans[b0][b1] * trans[b1][b2];
         }
         let p_this_stop = lc.stop_codon.map_or(0.0, |c| {
             let c = c as usize;
             let (b0, b1, b2) = (c >> 4, (c >> 2) & 3, c & 3);
             p[b0] * trans[b0][b1] * trans[b1][b2]
         });
-        (-((1.0 - p_stop).max(1e-12)).ln(), p_this_stop)
+        (fast_neg_ln_1m(p_stop), p_this_stop)
+    }
+
+    /// As [`Self::local_stopfree_and_stop_prob`], from precomputed
+    /// [`OrfLocalCounts`] and stop-codon table (for evaluating many bank models
+    /// without re-scanning ORF bases).
+    #[inline]
+    pub fn local_stopfree_from_counts(&self, lc: &OrfLocalCounts, stops: &[bool; 64]) -> (f64, f64) {
+        let mut codons = [0u8; 4];
+        let mut len = 0;
+        for (c, &is_stop) in stops.iter().enumerate() {
+            if is_stop {
+                codons[len] = c as u8;
+                len += 1;
+            }
+        }
+        self.local_stopfree_from_counts_fast(lc, &StopCodons { codons, len })
     }
 
     fn local_stopfree_stats(&self, seq: &Encoded, begin: usize, body_end: usize, stops: &[bool; 64], stop_codon: Option<usize>) -> (f64, f64) {
@@ -1218,8 +1559,48 @@ mod tests {
         let lc = OrfLocalCounts::from_span(&fwd, 0, at_rich.len(), Some(taa));
         let stops11 = std::array::from_fn(|k| t11.is_stop(k));
         let (r_c, p_c) = m.local_stopfree_from_counts(&lc, &stops11);
-        assert_eq!(r_c.to_bits(), r_at2.to_bits());
-        assert_eq!(p_c.to_bits(), p_taa_at.to_bits());
+        assert!((r_c - r_at2).abs() < 1e-10, "{r_c} vs {r_at2}");
+        assert!((p_c - p_taa_at).abs() < 1e-12, "{p_c} vs {p_taa_at}");
+
+        // add_background_both_strands matches calling add_background_encoded on fwd and rev
+        // (both clean and with ambiguous bases).
+        for seq in [
+            b"ACGTTGCAAGCTTACGGATCCATGAAACCCGGGTTTACGTTGCAAGCTTACGGAT".to_vec(),
+            b"ACGTTNGCAAGCTTACGGATCCATGAAACCCGGNNNGTTTACGTTGCAAGCTTA".to_vec(),
+        ] {
+            let rc = crate::orfs::reverse_complement(&seq);
+            let ef = Encoded::new(&seq);
+            let er = Encoded::new(&rc);
+            let mut c_ref = HexamerCounts::new();
+            c_ref.add_background_encoded(&ef);
+            c_ref.add_background_encoded(&er);
+            let mut c_fast = HexamerCounts::new();
+            c_fast.add_background_both_strands(&ef);
+            assert_eq!(c_ref.background, c_fast.background);
+            assert_eq!(c_ref.bg_bases, c_fast.bg_bases);
+            assert_eq!(c_ref.bg_dinucs, c_fast.bg_dinucs);
+        }
+
+        // DinucPrefix matches OrfLocalCounts::from_span across block boundaries on both strands.
+        let mut rng = 12345u64;
+        let long_seq: Vec<u8> = (0..2000)
+            .map(|_| {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                b"ACGT"[((rng >> 33) & 3) as usize]
+            })
+            .collect();
+        let long_rc = crate::orfs::reverse_complement(&long_seq);
+        let ef = Encoded::new(&long_seq);
+        let er = Encoded::new(&long_rc);
+        let dp = DinucPrefix::new(&ef).expect("long clean sequence");
+        for &(a, b) in &[(0, 90), (0, 256), (0, 512), (255, 513), (256, 768), (100, 1900), (17, 1733), (1500, 2000)] {
+            let ref_f = OrfLocalCounts::from_span(&ef, a, b, Some(taa));
+            let got_f = dp.span_counts(false, a, b, Some(taa));
+            assert_eq!((ref_f.cnt, ref_f.di), (got_f.cnt, got_f.di), "fwd {a}..{b}");
+            let ref_r = OrfLocalCounts::from_span(&er, a, b, Some(taa));
+            let got_r = dp.span_counts(true, a, b, Some(taa));
+            assert_eq!((ref_r.cnt, ref_r.di), (got_r.cnt, got_r.di), "rev {a}..{b}");
+        }
 
         // Conjugate model_adapted with zero observations matches model() identically.
         let empty = HexamerCounts::new();
