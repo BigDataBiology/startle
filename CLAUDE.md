@@ -54,6 +54,7 @@ GitHub Actions (`.github/workflows/`):
   x86-64) and macOS, and attaches `.tar.gz` archives with SHA-256 files to a
   **draft** release, to be published by hand. Run by hand, it only builds.
   It has never run yet (no tag exists): run it by hand before the first tag.
+- `fuzz.yml`: weekly, 10 minutes per fuzz target.
 
 The code is not rustfmt-formatted and CI does not check fmt, so don't reformat
 whole files.
@@ -277,6 +278,9 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   from a fixed seed: any input must give `Ok` or `Err`, never a panic. When a
   field is added to the model format, check its range in `from_reader`
   (`parse_amount`, `parse_count`) and never allocate from a count in the file.
+  `fuzz/` (its own crate, for `cargo +nightly fuzz`; see `fuzz/README.md`)
+  fuzzes the same inputs; `tests/fuzz_seeds.rs` runs `fuzz/seeds/`, past
+  failures included, through its checks in `cargo test`.
   A synthetic test genome must use all sense codons: one built from a few
   codons has long antisense ORFs over every gene, and the `longest` seed
   then locks self-training onto the shadow strand.

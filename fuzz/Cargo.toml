@@ -1,0 +1,58 @@
+[package]
+name = "startle-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+anyhow = "1"
+libfuzzer-sys = "0.4"
+startle = { path = ".." }
+
+# Not part of startle's own build: libfuzzer-sys compiles C++.
+[workspace]
+
+[[bin]]
+name = "decompress"
+path = "fuzz_targets/decompress.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "roundtrip"
+path = "fuzz_targets/roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fasta"
+path = "fuzz_targets/fasta.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "model"
+path = "fuzz_targets/model.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bank"
+path = "fuzz_targets/bank.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stops"
+path = "fuzz_targets/stops.rs"
+test = false
+doc = false
+bench = false

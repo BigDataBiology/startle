@@ -83,7 +83,7 @@ pub fn read_fasta(path: &Path) -> Result<Vec<Contig>> {
 
 /// Read all FASTA records of `input` (optionally compressed), called `name`
 /// in error messages.
-fn read_fasta_from<R: Read + Send>(input: R, name: &str) -> Result<Vec<Contig>> {
+pub fn read_fasta_from<R: Read + Send>(input: R, name: &str) -> Result<Vec<Contig>> {
     let input = compress::reader(input).with_context(|| format!("cannot read {name}"))?;
     let mut reader = needletail::parse_fastx_reader(input).with_context(|| format!("cannot read FASTA from {name}"))?;
     let mut contigs = Vec::new();
