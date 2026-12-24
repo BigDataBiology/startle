@@ -688,6 +688,7 @@ fn run_bank(args: BankArgs) -> Result<()> {
         BankCommand::Info { bank } => {
             let loaded = startle::load_bank(&bank)?;
             let mut out = BufWriter::new(std::io::stdout());
+            writeln!(out, "# checksum: crc32:{:08x}", loaded.crc32())?;
             if let Some(c) = &loaded.comment {
                 for line in c.lines() {
                     writeln!(out, "# comment: {line}")?;

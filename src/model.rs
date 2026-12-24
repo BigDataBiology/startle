@@ -36,18 +36,36 @@ pub struct TrainedBank {
 
 impl TrainedBank {
     pub fn to_writer<W: Write>(&self, w: &mut W) -> Result<()> {
-        writeln!(w, "{BANK_HEADER} {}", self.models.len())?;
+        let mut cw = CrcWriter::new(w);
+        writeln!(cw, "{BANK_HEADER} {}", self.models.len())?;
         if let Some(c) = &self.comment {
-            write_comment(w, c)?;
+            write_comment(&mut cw, c)?;
         }
         for (name, m) in &self.models {
-            writeln!(w, "member {name}")?;
-            m.to_writer(w)?;
+            writeln!(cw, "member {name}")?;
+            m.to_writer(&mut cw)?;
         }
+        let sum = cw.finish_crc();
+        writeln!(cw.into_inner(), "checksum crc32:{sum:08x}")?;
         Ok(())
     }
 
-    pub fn from_reader<R: BufRead>(mut r: R) -> Result<Self> {
+    /// Compute the IEEE CRC32 checksum of this bank (excluding `comment` lines).
+    pub fn crc32(&self) -> u32 {
+        let mut cw = CrcWriter::new(std::io::sink());
+        let _ = writeln!(cw, "{BANK_HEADER} {}", self.models.len());
+        if let Some(c) = &self.comment {
+            let _ = write_comment(&mut cw, c);
+        }
+        for (name, m) in &self.models {
+            let _ = writeln!(cw, "member {name}");
+            let _ = m.to_writer(&mut cw);
+        }
+        cw.finish_crc()
+    }
+
+    pub fn from_reader<R: BufRead>(r: R) -> Result<Self> {
+        let mut r = CrcBufRead::new(r);
         let mut line = String::new();
         let hdr = loop {
             line.clear();
@@ -63,6 +81,7 @@ impl TrainedBank {
         let n: usize = rest.trim().parse().context("invalid bank model count")?;
         let mut comment_lines = Vec::new();
         let mut first_member: Option<String> = None;
+        let mut trailing_checksum: Option<u32> = None;
         loop {
             line.clear();
             if r.read_line(&mut line)? == 0 {
@@ -78,6 +97,12 @@ impl TrainedBank {
             if let Some(c) = parse_comment_line(s) {
                 comment_lines.push(c.to_string());
                 continue;
+            }
+            if n == 0
+                && let Some(cs) = s.strip_prefix("checksum ")
+            {
+                trailing_checksum = Some(parse_crc32(cs)?);
+                break;
             }
             first_member = Some(s.to_string());
             break;
@@ -102,6 +127,29 @@ impl TrainedBank {
             let name = strip_key(&mline, "member")?.to_string();
             let model = TrainedModel::from_reader(&mut r)?;
             models.push((name, model));
+        }
+        if trailing_checksum.is_none() {
+            loop {
+                line.clear();
+                if r.read_line(&mut line)? == 0 {
+                    break;
+                }
+                let s = line.trim();
+                if s.is_empty() || s.starts_with('#') {
+                    continue;
+                }
+                if let Some(cs) = s.strip_prefix("checksum ") {
+                    trailing_checksum = Some(parse_crc32(cs)?);
+                    break;
+                }
+                bail!("unexpected trailing line in model bank: {s:?}");
+            }
+        }
+        if let Some(expected) = trailing_checksum {
+            let actual = r.finish_crc();
+            if expected != actual {
+                bail!("bank checksum mismatch: expected crc32:{expected:08x}, computed crc32:{actual:08x}");
+            }
         }
         Ok(TrainedBank { comment, models })
     }
@@ -327,8 +375,11 @@ impl TrainedModel {
         Ok(acc)
     }
 
-    /// Serialize the model to a writer in the `startle-model v1` text format.
+    /// Serialize the model to a writer in the `startle-model v1` text format,
+    /// including an IEEE CRC32 checksum over all non-comment lines.
     pub fn to_writer<W: Write>(&self, w: &mut W) -> Result<()> {
+        let mut cw = CrcWriter::new(w);
+        let w = &mut cw;
         writeln!(w, "{HEADER}")?;
         if let Some(c) = &self.comment {
             write_comment(w, c)?;
@@ -435,14 +486,19 @@ impl TrainedModel {
                 eb.hexamer_transitions, eb.starts_genes, eb.context_genes, eb.structure_genes
             )?;
         }
-        writeln!(w, "end")?;
+        let sum = cw.finish_crc();
+        let inner = cw.into_inner();
+        writeln!(inner, "checksum crc32:{sum:08x}")?;
+        writeln!(inner, "end")?;
         Ok(())
     }
 
-    /// Deserialize a model from a buffered reader.
-    pub fn from_reader<R: BufRead>(mut r: R) -> Result<Self> {
+    /// Deserialize a model from a buffered reader, verifying its optional
+    /// `checksum crc32:...` line if present.
+    pub fn from_reader<R: BufRead>(r: R) -> Result<Self> {
+        let mut r = CrcBufRead::new(r);
         let mut line = String::new();
-        let next = |r: &mut R, buf: &mut String| -> Result<String> {
+        let next = |r: &mut CrcBufRead<R>, buf: &mut String| -> Result<String> {
             loop {
                 buf.clear();
                 let n = r.read_line(buf)?;
@@ -602,24 +658,31 @@ impl TrainedModel {
         let overlaps: [Vec<f64>; 3] = ov_vec.try_into().expect("3 arrangements");
         let adjacency = AdjacencyCounts::from_raw(bins, pairs, sum_x, strands, all_pairs, overlaps, apart, apart_sum);
 
-        let tail = next(&mut r, &mut line)?;
-        let (eb_prior, end) = if let Some(rest) = tail.strip_prefix("eb_prior ") {
-            let p: Vec<f64> = rest.split_whitespace().map(|s| s.parse()).collect::<std::result::Result<_, _>>()?;
-            if p.len() != 4 {
-                bail!("invalid eb_prior line: {tail:?}");
+        let mut eb_prior = None;
+        loop {
+            let tail = next(&mut r, &mut line)?;
+            if let Some(rest) = tail.strip_prefix("eb_prior ") {
+                let p: Vec<f64> = rest.split_whitespace().map(|s| s.parse()).collect::<std::result::Result<_, _>>()?;
+                if p.len() != 4 {
+                    bail!("invalid eb_prior line: {tail:?}");
+                }
+                eb_prior = Some(EmpiricalPrior {
+                    hexamer_transitions: p[0],
+                    starts_genes: p[1],
+                    context_genes: p[2],
+                    structure_genes: p[3],
+                });
+            } else if let Some(rest) = tail.strip_prefix("checksum ") {
+                let expected = parse_crc32(rest)?;
+                let actual = r.finish_crc();
+                if expected != actual {
+                    bail!("model checksum mismatch: expected crc32:{expected:08x}, computed crc32:{actual:08x}");
+                }
+            } else if tail == "end" {
+                break;
+            } else {
+                bail!("expected 'end' trailer, got {tail:?}");
             }
-            let eb = EmpiricalPrior {
-                hexamer_transitions: p[0],
-                starts_genes: p[1],
-                context_genes: p[2],
-                structure_genes: p[3],
-            };
-            (Some(eb), next(&mut r, &mut line)?)
-        } else {
-            (None, tail)
-        };
-        if end != "end" {
-            bail!("expected 'end' trailer, got {end:?}");
         }
 
         Ok(TrainedModel {
@@ -820,6 +883,189 @@ fn estimate_empirical_prior(models: &[TrainedModel]) -> Option<EmpiricalPrior> {
     })
 }
 
+/// Pure-Rust IEEE 802.3 CRC32 (polynomial `0xEDB8_8320`, same as gzip/zlib).
+struct Crc32 {
+    state: u32,
+}
+
+impl Crc32 {
+    const TABLE: [u32; 256] = {
+        let mut t = [0u32; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            let mut c = i as u32;
+            let mut k = 0;
+            while k < 8 {
+                c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+                k += 1;
+            }
+            t[i] = c;
+            i += 1;
+        }
+        t
+    };
+
+    fn new() -> Self {
+        Crc32 { state: 0xffff_ffff }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        let mut c = self.state;
+        for &b in bytes {
+            c = Self::TABLE[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
+        }
+        self.state = c;
+    }
+
+    fn finish(&self) -> u32 {
+        !self.state
+    }
+}
+
+/// Update `crc` with one normalized line, skipping blank lines, `#` comments,
+/// `comment` metadata lines, and `checksum` lines.
+fn hash_line(crc: &mut Crc32, raw: &[u8]) {
+    let Ok(s) = std::str::from_utf8(raw) else {
+        crc.update(raw);
+        crc.update(b"\n");
+        return;
+    };
+    let s = s.trim();
+    if s.is_empty()
+        || s.starts_with('#')
+        || parse_comment_line(s).is_some()
+        || s.starts_with("checksum ")
+    {
+        return;
+    }
+    crc.update(s.as_bytes());
+    crc.update(b"\n");
+}
+
+struct CrcWriter<W> {
+    inner: W,
+    crc: Crc32,
+    line_buf: Vec<u8>,
+}
+
+impl<W> CrcWriter<W> {
+    fn new(inner: W) -> Self {
+        CrcWriter { inner, crc: Crc32::new(), line_buf: Vec::new() }
+    }
+
+    fn feed(&mut self, data: &[u8]) {
+        for &b in data {
+            if b == b'\n' {
+                hash_line(&mut self.crc, &self.line_buf);
+                self.line_buf.clear();
+            } else {
+                self.line_buf.push(b);
+            }
+        }
+    }
+
+    fn finish_crc(&mut self) -> u32 {
+        if !self.line_buf.is_empty() {
+            hash_line(&mut self.crc, &self.line_buf);
+            self.line_buf.clear();
+        }
+        self.crc.finish()
+    }
+
+    fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+impl<W: Write> Write for CrcWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.feed(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct CrcBufRead<R> {
+    inner: R,
+    crc: Crc32,
+    line_buf: Vec<u8>,
+}
+
+impl<R> CrcBufRead<R> {
+    fn new(inner: R) -> Self {
+        CrcBufRead { inner, crc: Crc32::new(), line_buf: Vec::new() }
+    }
+
+    fn feed(&mut self, data: &[u8]) {
+        for &b in data {
+            if b == b'\n' {
+                hash_line(&mut self.crc, &self.line_buf);
+                self.line_buf.clear();
+            } else {
+                self.line_buf.push(b);
+            }
+        }
+    }
+
+    fn finish_crc(&mut self) -> u32 {
+        if !self.line_buf.is_empty() {
+            hash_line(&mut self.crc, &self.line_buf);
+            self.line_buf.clear();
+        }
+        self.crc.finish()
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for CrcBufRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.feed(&buf[..n]);
+        Ok(n)
+    }
+}
+
+impl<R: BufRead> BufRead for CrcBufRead<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        if amt > 0 {
+            if let Ok(avail) = self.inner.fill_buf() {
+                let n = amt.min(avail.len());
+                // Copy slice out of `avail` into `line_buf` without holding borrow across consume.
+                let mut i = 0;
+                while i < n {
+                    let b = avail[i];
+                    if b == b'\n' {
+                        hash_line(&mut self.crc, &self.line_buf);
+                        self.line_buf.clear();
+                    } else {
+                        self.line_buf.push(b);
+                    }
+                    i += 1;
+                }
+            }
+            self.inner.consume(amt);
+        }
+    }
+}
+
+fn parse_crc32(spec: &str) -> Result<u32> {
+    let hex = spec
+        .trim()
+        .strip_prefix("crc32:")
+        .ok_or_else(|| anyhow::anyhow!("unsupported checksum format {spec:?} (expected crc32:<8-hex>)"))?;
+    if hex.len() != 8 {
+        bail!("invalid crc32 checksum length in {spec:?}");
+    }
+    u32::from_str_radix(hex, 16).with_context(|| format!("invalid crc32 hex in {spec:?}"))
+}
+
 fn write_comment<W: Write>(w: &mut W, comment: &str) -> Result<()> {
     for line in comment.split('\n') {
         let line = line.trim_end_matches('\r');
@@ -994,10 +1240,40 @@ mod tests {
         assert_eq!(bank_rt.comment.as_deref(), Some("test-bank v1\nsecond line"));
         assert_eq!(bank_rt.models[0].1.comment.as_deref(), Some("pooled(2): genome=alpha.fna line2; genome=beta.fna"));
 
-        // Backwards compatibility: bank and model without comment lines parse as None.
-        let no_comment_bank: String = btxt.lines().filter(|l| !l.starts_with("comment")).collect::<Vec<_>>().join("\n") + "\n";
-        let bank_nc = TrainedBank::from_bytes(no_comment_bank.as_bytes()).unwrap();
+        // Backwards compatibility: bank and model without comment or checksum lines parse cleanly.
+        let no_meta_bank: String = btxt
+            .lines()
+            .filter(|l| !l.starts_with("comment") && !l.starts_with("checksum "))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let bank_nc = TrainedBank::from_bytes(no_meta_bank.as_bytes()).unwrap();
         assert!(bank_nc.comment.is_none());
         assert!(bank_nc.models[0].1.comment.is_none());
+
+        // Editing a comment line does NOT invalidate the CRC32 checksum.
+        let edited_comment = btxt.replace("test-bank v1", "edited-bank-comment").replace("alpha.fna", "renamed.fna");
+        let bank_ed = TrainedBank::from_bytes(edited_comment.as_bytes()).unwrap();
+        assert_eq!(bank_ed.comment.as_deref(), Some("edited-bank-comment\nsecond line"));
+        assert_eq!(bank_ed.crc32(), bank_rt.crc32());
+
+        // Flipping a data line inside the model triggers model checksum mismatch.
+        let bad_model = txt.replacen("table 11", "table 4", 1);
+        assert_ne!(bad_model, txt);
+        let err = TrainedModel::from_reader(std::io::Cursor::new(bad_model.as_bytes())).unwrap_err();
+        assert!(err.to_string().contains("model checksum mismatch"), "{err}");
+
+        // Flipping a bank-level line (`member c0` -> `member c1`) triggers bank checksum mismatch.
+        let bad_bank = btxt.replacen("member c0", "member c1", 1);
+        assert_ne!(bad_bank, btxt);
+        let err = TrainedBank::from_bytes(bad_bank.as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("bank checksum mismatch"), "{err}");
+    }
+
+    #[test]
+    fn crc32_matches_ieee_standard_vector() {
+        let mut c = Crc32::new();
+        c.update(b"123456789");
+        assert_eq!(c.finish(), 0xcbf4_3926);
     }
 }
