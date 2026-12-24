@@ -831,6 +831,9 @@ impl SuffixArena {
 
     #[inline]
     pub fn shared_drop_with_all(&self, idx: usize, first: usize, m: usize, three_prime: bool, mix_all: f64) -> f64 {
+        if m == 0 {
+            return 0.0;
+        }
         let meta = &self.meta[idx];
         let typical = &self.data[meta.offset..meta.offset + meta.len];
         let n = typical.len() - 1;
