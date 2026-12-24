@@ -1555,6 +1555,12 @@ pub struct BankOptions {
     /// If `Some(w)`, evaluate only bank models whose GC is within `w` of the
     /// contig's GC (always keeping the closest model per translation table).
     pub gc_window: Option<f64>,
+    /// If `Some(m)` (with `m >= 1`), run two-stage bank screening: rank all
+    /// GC-eligible models within each translation table by exact null-model
+    /// log-likelihood `ln P_null(contig | M_k)` and run full DP evaluation only
+    /// on the top `m` models per translation table (deterministic tie-break by
+    /// bank index). `None` evaluates every GC-eligible model with full DP.
+    pub screen_top: Option<usize>,
     /// Adapt the winning bank model to each contig (with at least one complete
     /// gene) via MAP-EM.
     pub adapt: bool,
@@ -1571,12 +1577,14 @@ pub struct BankOptions {
 
 impl BankOptions {
     /// Default metagenomic mode settings: GC pre-filter window of 0.12 (always
-    /// retaining the closest model per translation table) and threshold-free
-    /// Empirical Bayes MAP adaptation for 3 rounds on any contig with at least
-    /// one complete gene.
+    /// retaining the closest model per translation table), two-stage null-model
+    /// screening keeping the top 8 models per translation table for full DP
+    /// evaluation, and threshold-free Empirical Bayes MAP adaptation for 3
+    /// rounds on any contig with at least one complete gene.
     pub fn meta_default() -> Self {
         BankOptions {
             gc_window: Some(0.12),
+            screen_top: Some(8),
             adapt: true,
             adapt_prior_genes: None,
             adapt_rounds: 3,
@@ -1689,9 +1697,11 @@ impl<'a> BankEntry<'a> {
     }
 
     fn ensure_model(&mut self, max_codons: usize) -> &BankModel {
+        let trained = self.trained;
+        let code = &self.code;
         self.built.get_or_insert_with(|| {
-            let model = build_model(self.trained, &self.code, max_codons);
-            let bg_stops = self.trained.hexamers.bg_stop_probs(&self.code);
+            let model = build_model(trained, code, max_codons);
+            let bg_stops = trained.hexamers.bg_stop_probs(code);
             let ln_bg_stops = bg_stops.map(|p| if p > 0.0 { crate::coding::fast_ln(p) } else { f64::NEG_INFINITY });
             BankModel { model, bg_stops, ln_bg_stops }
         })
@@ -1948,12 +1958,44 @@ pub fn predict_with_bank(
         };
         selected.dedup();
 
+        // Stage-1 screening: when `opts.screen_top = Some(m)` (with m >= 1),
+        // rank GC-eligible models within each translation table by exact
+        // null-model log-likelihood `ln P_null(contig | M_k)` and retain the
+        // top `m` per table for exact Stage-2 DP evaluation (caching `bg_ll` so
+        // it is never computed twice).
+        let mut stage2: Vec<(usize, Option<f64>)> = Vec::with_capacity(selected.len());
+        if let Some(top_m) = opts.screen_top.filter(|&m| m > 0) {
+            for &t in &tables {
+                let mut tbl_scores: Vec<(f64, usize, f64)> = Vec::new();
+                for &idx in &selected {
+                    if entries[idx].trained.table != t {
+                        continue;
+                    }
+                    let e = &mut entries[idx];
+                    let ln_pi_ig = e.ln_pi_ig;
+                    let ln_1m_q = e.ln_1m_q;
+                    let (c_lp, t_lp) = e.ensure_bg();
+                    let bg_ll = bg_counts.log_lik(c_lp, t_lp);
+                    let null_ll = ln_pi_ig + seq.len() as f64 * ln_1m_q + bg_ll;
+                    tbl_scores.push((null_ll, idx, bg_ll));
+                }
+                if tbl_scores.len() > top_m {
+                    tbl_scores.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    tbl_scores.truncate(top_m);
+                }
+                stage2.extend(tbl_scores.into_iter().map(|(_, idx, bg_ll)| (idx, Some(bg_ll))));
+            }
+            stage2.sort_unstable_by_key(|&(idx, _)| idx);
+        } else {
+            stage2.extend(selected.iter().map(|&idx| (idx, None)));
+        }
+
         // Prepare one `(table, Prepared, Vec<OrfLocalCounts>)` per distinct
-        // translation table needed for this contig (at most 2-3 tables, so a
-        // small Vec avoids per-contig HashMap allocation/hashing and moves the
+        // translation table needed for Stage 2 (at most 2-3 tables, so a small
+        // Vec avoids per-contig HashMap allocation/hashing and moves the
         // encoded strands into the last table without an extra clone).
         let mut needed_tables: Vec<(u8, usize, bool)> = Vec::with_capacity(tables.len());
-        for &idx in &selected {
+        for &(idx, _) in &stage2 {
             let t = entries[idx].trained.table;
             let need_sf = entries[idx].trained.features.stopfree;
             if let Some(slot) = needed_tables.iter_mut().find(|(tbl, _, _)| *tbl == t) {
@@ -1994,20 +2036,23 @@ pub fn predict_with_bank(
         }
 
         let mut best_ll = f64::NEG_INFINITY;
-        let mut best_idx = selected[0];
+        let mut best_idx = stage2[0].0;
         let mut best_genes = Vec::new();
         let mut best_start_scores = Vec::new();
 
-        for &idx in &selected {
+        for &(idx, cached_bg_ll) in &stage2 {
             let e = &mut entries[idx];
             let table = e.trained.table;
             let stopfree = e.trained.features.stopfree;
             let stops = e.stops;
             let ln_pi_ig = e.ln_pi_ig;
             let ln_1m_q = e.ln_1m_q;
-            let bg_ll = {
-                let (c_lp, t_lp) = e.ensure_bg();
-                bg_counts.log_lik(c_lp, t_lp)
+            let bg_ll = match cached_bg_ll {
+                Some(v) => v,
+                None => {
+                    let (c_lp, t_lp) = e.ensure_bg();
+                    bg_counts.log_lik(c_lp, t_lp)
+                }
             };
             let bm = e.ensure_model(max_codons);
             let (_, p, local_counts) = by_table.iter_mut().find(|(t, _, _)| *t == table).expect("prepared table");
@@ -2503,7 +2548,7 @@ mod tests {
         let (gs_ad, _) = predict_with_bank(
             &[&seq1],
             &loaded,
-            BankOptions { gc_window: Some(0.1), adapt: true, adapt_prior_genes: Some(50.0), adapt_rounds: 2, closed: false },
+            BankOptions { gc_window: Some(0.1), screen_top: Some(8), adapt: true, adapt_prior_genes: Some(50.0), adapt_rounds: 2, closed: false },
         )
         .unwrap();
         assert!(!gs_ad[0].is_empty());

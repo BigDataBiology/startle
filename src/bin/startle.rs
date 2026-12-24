@@ -748,7 +748,7 @@ fn run_bank_mode(
     let defaults = if use_meta_defaults {
         predict::BankOptions::meta_default()
     } else {
-        predict::BankOptions { adapt_rounds: 3, ..Default::default() }
+        predict::BankOptions { screen_top: Some(8), adapt_rounds: 3, ..Default::default() }
     };
     let (adapt, adapt_prior_genes) = match adapt_prior {
         Some(p) if p <= 0.0 => (false, None),
@@ -757,6 +757,7 @@ fn run_bank_mode(
     };
     let opts = predict::BankOptions {
         gc_window: gc_window.or(defaults.gc_window),
+        screen_top: defaults.screen_top,
         adapt,
         adapt_prior_genes,
         adapt_rounds: defaults.adapt_rounds,
