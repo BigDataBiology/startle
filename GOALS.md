@@ -15,6 +15,8 @@ For a set of \alpha and \beta values, the result is given by maximizing the obje
 
 # Notes on startle as a gene predictor
 
+- It should be deterministic, so that the same input will always produce the same outputs
+- It should aim for as few magic constants as possible and instead aim for self-training as much as possible
 - It should have a few different modes, including simple ones like fna2faa (and fq2faa) that just do translations of nucleotide sequences to amino acid sequences.
 - It should have a --fast-optimistic mode that is faster but potentially less accurate, where the errors are mostly false positives and longer-than-real ORFs. The intended usage is for tools that will then use the results as inputs to homology searches
 - It should have a smorfs mode (accepting that its false positive rate will go higher)
