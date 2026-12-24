@@ -593,13 +593,23 @@ impl AdjacencyCounts {
     /// [`MAX_OVERLAP`] are skipped; for [`Self::model_any_overlap`], pairs
     /// where one gene lies within the other (not a legal call).
     pub fn add_contig(&mut self, genes: &[Gene]) {
-        for g in genes {
-            self.strands[usize::from(g.strand == Strand::Reverse)] += 1;
+        self.add_contig_with(genes.len(), |i| &genes[i]);
+    }
+
+    /// As [`Self::add_contig`], directly from [`Scored`] genes without cloning.
+    pub(crate) fn add_scored_contig(&mut self, genes: &[Scored]) {
+        self.add_contig_with(genes.len(), |i| &genes[i].gene);
+    }
+
+    fn add_contig_with<'a>(&mut self, len: usize, gene: impl Fn(usize) -> &'a Gene) {
+        for i in 0..len {
+            self.strands[usize::from(gene(i).strand == Strand::Reverse)] += 1;
         }
-        for w in genes.windows(2) {
-            let d = distance(&w[0], &w[1]);
-            let a = Arrangement::of(w[0].strand, w[1].strand);
-            if w[0].left < w[1].left && w[0].right < w[1].right {
+        for i in 0..len.saturating_sub(1) {
+            let (g0, g1) = (gene(i), gene(i + 1));
+            let d = distance(g0, g1);
+            let a = Arrangement::of(g0.strand, g1.strand);
+            if g0.left < g1.left && g0.right < g1.right {
                 self.all_pairs += 1;
                 if d < 0 {
                     let o = d.unsigned_abs();

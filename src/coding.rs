@@ -251,6 +251,21 @@ impl HexamerCounts {
 
     /// As [`Self::add_coding`], on an encoded sequence.
     pub fn add_coding_encoded(&mut self, seq: &Encoded, begin: usize, body_end: usize) {
+        if !seq.has_ambig {
+            let mut i = begin;
+            if i + 6 <= body_end {
+                let codons = &seq.codons;
+                let mut a = codons[i] as usize & 63;
+                i += 3;
+                while i + 3 <= body_end {
+                    let b = codons[i] as usize & 63;
+                    self.coding[(a << 6) | b] += 1;
+                    a = b;
+                    i += 3;
+                }
+            }
+            return;
+        }
         let mut i = begin;
         while i + 6 <= body_end {
             if let Some(h) = seq.hexamer(i) {
@@ -977,8 +992,8 @@ impl OrfLocalCounts {
 /// Forward-strand 256-bp block prefix table of dinucleotide counts for clean
 /// contigs (`!fwd.has_ambig`), enabling O(1)-interior-block [`OrfLocalCounts`]
 /// queries across all 6 reading frames on both strands.
-pub struct DinucPrefix<'a> {
-    bases: &'a [u8],
+#[derive(Clone, Debug)]
+pub struct DinucPrefix {
     /// `prefix[b]` = cumulative counts of dinucleotides `(bases[k], bases[k+1])`
     /// for all `0 <= k < b * BLOCK` (clamped at `bases.len() - 1`).
     prefix: Vec<[u32; 16]>,
@@ -986,10 +1001,10 @@ pub struct DinucPrefix<'a> {
 
 const DINUC_BLOCK: usize = 256;
 
-impl<'a> DinucPrefix<'a> {
+impl DinucPrefix {
     /// Build a prefix table if `fwd` is clean and long enough to benefit
     /// (`len >= 2 * DINUC_BLOCK`).
-    pub fn new(fwd: &'a Encoded) -> Option<Self> {
+    pub fn new(fwd: &Encoded) -> Option<Self> {
         if fwd.has_ambig || fwd.bases.len() < 2 * DINUC_BLOCK {
             return None;
         }
@@ -1010,14 +1025,15 @@ impl<'a> DinucPrefix<'a> {
             }
             prefix.push(acc);
         }
-        Some(DinucPrefix { bases, prefix })
+        Some(DinucPrefix { prefix })
     }
 
     /// Exact [`OrfLocalCounts`] for span `[begin, body_end)` on `strand`
-    /// (`Strand::Forward` or `Strand::Reverse` in strand coordinates).
+    /// (`Strand::Forward` or `Strand::Reverse` in strand coordinates), given
+    /// the contig's forward-strand `bases`.
     #[inline]
-    pub fn span_counts(&self, reverse: bool, begin: usize, body_end: usize, stop_codon: Option<usize>) -> OrfLocalCounts {
-        let n = self.bases.len();
+    pub fn span_counts(&self, bases: &[u8], reverse: bool, begin: usize, body_end: usize, stop_codon: Option<usize>) -> OrfLocalCounts {
+        let n = bases.len();
         let (a, b) = if reverse { (n - body_end, n - begin) } else { (begin, body_end) };
         if a >= b {
             return OrfLocalCounts { cnt: [0; 4], di: [[0; 4]; 4], stop_codon: stop_codon.map(|c| c as u8) };
@@ -1034,8 +1050,8 @@ impl<'a> DinucPrefix<'a> {
             }
             let head_end = blk_lo * DINUC_BLOCK;
             if a < head_end {
-                let mut prev = self.bases[a] as usize & 3;
-                for &bc in &self.bases[a + 1..=head_end] {
+                let mut prev = bases[a] as usize & 3;
+                for &bc in &bases[a + 1..=head_end] {
                     let u = bc as usize & 3;
                     di16[(prev << 2) | u] += 1;
                     prev = u;
@@ -1043,16 +1059,16 @@ impl<'a> DinucPrefix<'a> {
             }
             let tail_start = blk_hi * DINUC_BLOCK;
             if tail_start < last_k {
-                let mut prev = self.bases[tail_start] as usize & 3;
-                for &bc in &self.bases[tail_start + 1..=last_k] {
+                let mut prev = bases[tail_start] as usize & 3;
+                for &bc in &bases[tail_start + 1..=last_k] {
                     let u = bc as usize & 3;
                     di16[(prev << 2) | u] += 1;
                     prev = u;
                 }
             }
         } else if a < last_k {
-            let mut prev = self.bases[a] as usize & 3;
-            for &bc in &self.bases[a + 1..=last_k] {
+            let mut prev = bases[a] as usize & 3;
+            for &bc in &bases[a + 1..=last_k] {
                 let u = bc as usize & 3;
                 di16[(prev << 2) | u] += 1;
                 prev = u;
@@ -1064,7 +1080,7 @@ impl<'a> DinucPrefix<'a> {
             di16[8] + di16[9] + di16[10] + di16[11],
             di16[12] + di16[13] + di16[14] + di16[15],
         ];
-        cnt_fwd[self.bases[last_k] as usize & 3] += 1;
+        cnt_fwd[bases[last_k] as usize & 3] += 1;
         if !reverse {
             let di = [
                 [di16[0], di16[1], di16[2], di16[3]],
@@ -1595,10 +1611,10 @@ mod tests {
         let dp = DinucPrefix::new(&ef).expect("long clean sequence");
         for &(a, b) in &[(0, 90), (0, 256), (0, 512), (255, 513), (256, 768), (100, 1900), (17, 1733), (1500, 2000)] {
             let ref_f = OrfLocalCounts::from_span(&ef, a, b, Some(taa));
-            let got_f = dp.span_counts(false, a, b, Some(taa));
+            let got_f = dp.span_counts(&ef.bases, false, a, b, Some(taa));
             assert_eq!((ref_f.cnt, ref_f.di), (got_f.cnt, got_f.di), "fwd {a}..{b}");
             let ref_r = OrfLocalCounts::from_span(&er, a, b, Some(taa));
-            let got_r = dp.span_counts(true, a, b, Some(taa));
+            let got_r = dp.span_counts(&ef.bases, true, a, b, Some(taa));
             assert_eq!((ref_r.cnt, ref_r.di), (got_r.cnt, got_r.di), "rev {a}..{b}");
         }
 

@@ -323,6 +323,18 @@ fn other_probs(upstream: &[[u64; 4]], downstream: &[[u64; 4]]) -> Vec<[f64; 4]> 
         .collect()
 }
 
+fn other_probs5(upstream: &[[u64; 5]], downstream: &[[u64; 5]]) -> Vec<[f64; 4]> {
+    upstream
+        .iter()
+        .zip(downstream)
+        .map(|(u, d)| {
+            let tu = (u[0] + u[1] + u[2] + u[3]) as f64 + 4.0;
+            let td = (d[0] + d[1] + d[2] + d[3]) as f64 + 4.0;
+            std::array::from_fn(|b| 0.5 * (u[b] as f64 + 1.0) / tu + 0.5 * (d[b] as f64 + 1.0) / td)
+        })
+        .collect()
+}
+
 /// Per-class upstream mixture sufficient statistics: `(share, slot_counts)`.
 pub type ClassStats = (f64, Vec<[f64; 4]>);
 
@@ -609,11 +621,12 @@ impl ContextStats {
 /// Counts for training a [`ContextModel`].
 #[derive(Clone, Debug)]
 pub struct ContextCounts {
-    chosen: Vec<[u64; 4]>,
+    /// Per-slot base counts `[A, C, G, T, NONE]` (5th lane absorbs `NONE` branchlessly).
+    chosen: [[u64; 5]; LEN],
     /// At the other candidate starts upstream of the chosen ones.
-    upstream: Vec<[u64; 4]>,
+    upstream: [[u64; 5]; LEN],
     /// At the other candidate starts downstream of the chosen ones.
-    downstream: Vec<[u64; 4]>,
+    downstream: [[u64; 5]; LEN],
     n_chosen: u64,
     /// The chosen starts' windows, for the mixture.
     windows: Vec<Window>,
@@ -621,7 +634,7 @@ pub struct ContextCounts {
 
 impl Default for ContextCounts {
     fn default() -> Self {
-        Self { chosen: vec![[0; 4]; LEN], upstream: vec![[0; 4]; LEN], downstream: vec![[0; 4]; LEN], n_chosen: 0, windows: Vec::new() }
+        Self { chosen: [[0; 5]; LEN], upstream: [[0; 5]; LEN], downstream: [[0; 5]; LEN], n_chosen: 0, windows: Vec::new() }
     }
 }
 
@@ -630,8 +643,8 @@ impl ContextCounts {
         Self::default()
     }
 
-    pub(crate) fn chosen_counts(&self) -> &[[u64; 4]] {
-        &self.chosen
+    pub(crate) fn chosen_counts(&self) -> Vec<[u64; 4]> {
+        self.chosen.iter().map(|r| [r[0], r[1], r[2], r[3]]).collect()
     }
 
     /// Count one training gene on `seq` (its strand's sequence): the context
@@ -647,16 +660,12 @@ impl ContextCounts {
     /// ([`crate::code::Encoded::bases`]).
     pub fn add_encoded(&mut self, bases: &[u8], orf: &Orf, chosen: Option<usize>, min_len: usize) {
         let Some(chosen) = chosen else { return };
-        self.n_chosen += 1;
-        let w = window_encoded(bases, chosen);
-        for (k, &b) in w.iter().enumerate().filter(|(_, b)| **b != NONE) {
-            self.chosen[k][b as usize] += 1;
-        }
-        self.windows.push(w);
+        self.add_chosen(window_encoded(bases, chosen));
         for s in orf.starts.iter().filter(|s| s.pos != chosen && orf.end - s.pos >= min_len) {
             let other = if s.pos < chosen { &mut self.upstream } else { &mut self.downstream };
-            for (k, &b) in window_encoded(bases, s.pos).iter().enumerate().filter(|(_, b)| **b != NONE) {
-                other[k][b as usize] += 1;
+            let w = window_encoded(bases, s.pos);
+            for (c, &b) in other.iter_mut().zip(&w) {
+                c[b.min(NONE) as usize] += 1;
             }
         }
     }
@@ -666,13 +675,14 @@ impl ContextCounts {
     /// the chosen one.
     pub fn add_windows(&mut self, windows: &[Window], chosen: usize) {
         self.add_chosen(windows[chosen]);
-        for (others, side) in [(&windows[..chosen], &mut self.upstream), (&windows[chosen + 1..], &mut self.downstream)] {
-            for x in others {
-                for (c, &b) in side.iter_mut().zip(x) {
-                    if b != NONE {
-                        c[b as usize & 3] += 1;
-                    }
-                }
+        for x in &windows[..chosen] {
+            for (c, &b) in self.upstream.iter_mut().zip(x) {
+                c[b.min(NONE) as usize] += 1;
+            }
+        }
+        for x in &windows[chosen + 1..] {
+            for (c, &b) in self.downstream.iter_mut().zip(x) {
+                c[b.min(NONE) as usize] += 1;
             }
         }
     }
@@ -683,8 +693,8 @@ impl ContextCounts {
     /// reads nothing else).
     pub fn add_chosen(&mut self, w: Window) {
         self.n_chosen += 1;
-        for (k, &b) in w.iter().enumerate().filter(|(_, b)| **b != NONE) {
-            self.chosen[k][b as usize] += 1;
+        for (c, &b) in self.chosen.iter_mut().zip(&w) {
+            c[b.min(NONE) as usize] += 1;
         }
         self.windows.push(w);
     }
@@ -731,9 +741,9 @@ impl ContextCounts {
     pub fn fit_stats(&self, centre: Option<&ContextCounts>, classes: usize) -> (ContextModel, ContextStats) {
         let (model, class_stats) = self.mixture_with_centre_and_stats(centre, classes);
         let stats = ContextStats {
-            chosen: self.chosen.clone(),
-            upstream: self.upstream.clone(),
-            downstream: self.downstream.clone(),
+            chosen: self.chosen.iter().map(|r| [r[0], r[1], r[2], r[3]]).collect(),
+            upstream: self.upstream.iter().map(|r| [r[0], r[1], r[2], r[3]]).collect(),
+            downstream: self.downstream.iter().map(|r| [r[0], r[1], r[2], r[3]]).collect(),
             n_chosen: self.n_chosen,
             classes: class_stats,
             offset: model.offset,
@@ -758,7 +768,7 @@ impl ContextCounts {
             return (m, Vec::new());
         }
         let w = self.log_ratios();
-        let other: Vec<[f64; 4]> = other_probs(&self.upstream[..UP], &self.downstream[..UP]).into_iter().map(|q| q.map(f64::ln)).collect();
+        let other: Vec<[f64; 4]> = other_probs5(&self.upstream[..UP], &self.downstream[..UP]).into_iter().map(|q| q.map(f64::ln)).collect();
         let n = self.windows.len();
         let up: Vec<f64> = self.windows.iter().map(|x| log_lik(&w, x, 0..UP)).collect();
         let mut order: Vec<usize> = (0..n).collect();
@@ -967,9 +977,9 @@ impl ContextCounts {
         self
             .chosen
             .iter()
-            .zip(other_probs(&self.upstream, &self.downstream))
+            .zip(other_probs5(&self.upstream, &self.downstream))
             .map(|(c, q)| {
-                let tc = c.iter().sum::<u64>() as f64 + 4.0;
+                let tc = (c[0] + c[1] + c[2] + c[3]) as f64 + 4.0;
                 std::array::from_fn(|b| ((c[b] as f64 + 1.0) / tc).ln() - q[b].ln())
             })
             .collect()

@@ -38,7 +38,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::baseline::{self, Gene, MAX_OVERLAP, MIN_GENE_LEN, StartRule};
 use crate::code::{Encoded, GeneticCode};
-use crate::coding::{CodingModel, HexamerCounts, OrfSuffixScores, SuffixArena, log_sum_exp2};
+use crate::coding::{CodingModel, HexamerCounts, OrfSuffixScores, SuffixArena};
 use crate::orfs::{self, Orf, StopSite, Strand};
 use crate::adjacency::{self, Adjacency, AdjacencyCounts};
 use crate::context::{self, ContextCounts, ContextModel, UPSTREAM_CLASSES, Window};
@@ -355,6 +355,9 @@ struct Prepared<'a> {
     /// Precomputed per-ORF `(sf_rate, sf_stop_adj)` (populated once before EM
     /// when `Features::stopfree` is enabled).
     sf_rates: Vec<(f64, f64)>,
+    /// Forward-strand 256-bp dinucleotide prefix table (reused across
+    /// `populate_sf_rates`, `estimate_typical_share_refs`, and host refit).
+    dinuc_prefix: Option<crate::coding::DinucPrefix>,
 }
 
 /// The scores of the candidate starts of a contig's ORFs (laid out by
@@ -474,6 +477,7 @@ fn prepare<'a>(contigs: &[&'a [u8]], code: &GeneticCode, min_len: usize) -> Vec<
                 start_offsets: Vec::new(),
                 start_windows: Vec::new(),
                 sf_rates: Vec::new(),
+                dinuc_prefix: None,
             };
             p.index();
             p
@@ -678,6 +682,7 @@ fn estimate_typical_share_refs(coding: &CodingModel, code: &GeneticCode, prepare
     }
     lens.sort_unstable();
     let median_codons = lens[lens.len() / 2];
+    let stops = crate::coding::StopCodons::from_code(code);
     let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(lens.len() / 2 + 1);
     for (p, gs) in prepared.iter().zip(genes) {
         let n = p.seq.len();
@@ -689,7 +694,11 @@ fn estimate_typical_share_refs(coding: &CodingModel, code: &GeneticCode, prepare
             }
             let seq = p.strand_seq(g.strand);
             let typ = coding.score_span_encoded(seq, a, b - 3);
-            let sf = codons as f64 * coding.local_stopfree_rate_encoded(seq, a, b - 3, code);
+            let lc = match &p.dinuc_prefix {
+                Some(dp) => dp.span_counts(&p.enc[0].bases, g.strand == Strand::Reverse, a, b - 3, None),
+                None => crate::coding::OrfLocalCounts::from_span(seq, a, b - 3, None),
+            };
+            let sf = codons as f64 * coding.local_stopfree_from_counts_fast(&lc, &stops).0;
             pairs.push((typ, sf));
         }
     }
@@ -699,16 +708,17 @@ fn estimate_typical_share_refs(coding: &CodingModel, code: &GeneticCode, prepare
     let m = pairs.len() as f64;
     let mut pi = 0.98f64;
     for _ in 0..50 {
-        let lp = pi.ln();
-        let l1p = (1.0 - pi).ln();
+        let logit_pi = (pi / (1.0 - pi)).ln();
         let mut sum_typ = 0.0;
         for &(typ, sf) in &pairs {
-            let a = lp + typ;
-            let b = l1p + sf;
-            let z = log_sum_exp2(a, b);
-            sum_typ += (a - z).exp();
+            sum_typ += crate::coding::sigmoid_fast(logit_pi + (typ - sf));
         }
-        pi = ((sum_typ + 0.5) / (m + 1.0)).clamp(0.5, 1.0 - 1e-6);
+        let next = ((sum_typ + 0.5) / (m + 1.0)).clamp(0.5, 1.0 - 1e-6);
+        let diff = (next - pi).abs();
+        pi = next;
+        if diff < 1e-8 {
+            break;
+        }
     }
     pi
 }
@@ -766,7 +776,7 @@ fn train_masked(
         }
         let n = p.seq.len();
         if (features.adjacency || features.generative) && learn {
-            pairs.add_contig(&gs.iter().map(|s| s.gene.clone()).collect::<Vec<_>>());
+            pairs.add_scored_contig(gs);
         }
         let find_orfs = learn_starts || ctx.is_some();
         for g in gs.iter().map(|s| &s.gene).filter(|g| !g.partial_5p && !g.partial_3p) {
@@ -984,16 +994,22 @@ fn populate_sf_rates(prepared: &mut [Prepared], bg: &HexamerCounts, code: &Genet
     let bg_stops = bg.bg_stop_probs(code);
     let stops = crate::coding::StopCodons::from_code(code);
     for p in prepared.iter_mut() {
-        let dp = crate::coding::DinucPrefix::new(&p.enc[0]);
+        if p.dinuc_prefix.is_none() {
+            p.dinuc_prefix = crate::coding::DinucPrefix::new(&p.enc[0]);
+        }
+        let fwd_bases = &p.enc[0].bases;
         p.sf_rates = p
             .orfs
             .iter()
             .map(|o| {
-                let seq = p.strand_seq(o.strand);
+                let seq = match o.strand {
+                    Strand::Forward => &p.enc[0],
+                    Strand::Reverse => &p.enc[1],
+                };
                 let be = body_end(o);
                 let sc = (!o.open_3p).then(|| seq.codon(o.end - 3)).flatten();
-                let lc = match &dp {
-                    Some(prefix) => prefix.span_counts(o.strand == Strand::Reverse, o.begin, be, sc),
+                let lc = match &p.dinuc_prefix {
+                    Some(prefix) => prefix.span_counts(fwd_bases, o.strand == Strand::Reverse, o.begin, be, sc),
                     None => crate::coding::OrfLocalCounts::from_span(seq, o.begin, be, sc),
                 };
                 let (rate, p_loc) = bg_model.local_stopfree_from_counts_fast(&lc, &stops);
@@ -1363,16 +1379,22 @@ pub fn predict_with_options(
                     if !is_host[i] {
                         continue;
                     }
-                    let dp = crate::coding::DinucPrefix::new(&p.enc[0]);
+                    if p.dinuc_prefix.is_none() {
+                        p.dinuc_prefix = crate::coding::DinucPrefix::new(&p.enc[0]);
+                    }
+                    let fwd_bases = &p.enc[0].bases;
                     p.sf_rates = p
                         .orfs
                         .iter()
                         .map(|o| {
-                            let seq = p.strand_seq(o.strand);
+                            let seq = match o.strand {
+                                Strand::Forward => &p.enc[0],
+                                Strand::Reverse => &p.enc[1],
+                            };
                             let be = body_end(o);
                             let sc = (!o.open_3p).then(|| seq.codon(o.end - 3)).flatten();
-                            let lc = match &dp {
-                                Some(prefix) => prefix.span_counts(o.strand == Strand::Reverse, o.begin, be, sc),
+                            let lc = match &p.dinuc_prefix {
+                                Some(prefix) => prefix.span_counts(fwd_bases, o.strand == Strand::Reverse, o.begin, be, sc),
                                 None => crate::coding::OrfLocalCounts::from_span(seq, o.begin, be, sc),
                             };
                             let (rate, p_loc) = bg_model.local_stopfree_from_counts_fast(&lc, &stops);
@@ -1486,15 +1508,21 @@ pub fn predict_with_options(
             let mut prior_model = host_trained.clone();
             prior_model.eb_prior = Some(eb);
             let local_counts: Vec<crate::coding::OrfLocalCounts> = if features.stopfree {
-                let dp = crate::coding::DinucPrefix::new(&p.enc[0]);
+                if p.dinuc_prefix.is_none() {
+                    p.dinuc_prefix = crate::coding::DinucPrefix::new(&p.enc[0]);
+                }
+                let fwd_bases = &p.enc[0].bases;
                 p.orfs
                     .iter()
                     .map(|o| {
-                        let s = p.strand_seq(o.strand);
+                        let s = match o.strand {
+                            Strand::Forward => &p.enc[0],
+                            Strand::Reverse => &p.enc[1],
+                        };
                         let be = body_end(o);
                         let sc = (!o.open_3p).then(|| s.codon(o.end - 3)).flatten();
-                        match &dp {
-                            Some(prefix) => prefix.span_counts(o.strand == Strand::Reverse, o.begin, be, sc),
+                        match &p.dinuc_prefix {
+                            Some(prefix) => prefix.span_counts(fwd_bases, o.strand == Strand::Reverse, o.begin, be, sc),
                             None => crate::coding::OrfLocalCounts::from_span(s, o.begin, be, sc),
                         }
                     })
@@ -1663,6 +1691,7 @@ fn prepare_one<'a>(seq: &'a [u8], enc: [Encoded; 2], code: &GeneticCode, closed:
         start_offsets: Vec::new(),
         start_windows: Vec::new(),
         sf_rates: Vec::new(),
+        dinuc_prefix: None,
     };
     p.index_starts();
     p
@@ -1715,7 +1744,7 @@ fn adapt_contig_core(
         let mut pairs = prior.adjacency.clone();
 
         let n = p.seq.len();
-        pairs.add_contig(&genes.iter().map(|s| s.gene.clone()).collect::<Vec<_>>());
+        pairs.add_scored_contig(&genes);
         for g in genes.iter().map(|s| &s.gene) {
             let (a, b) = strand_span(g, n);
             let seq = p.strand_seq(g.strand);
@@ -1893,6 +1922,7 @@ pub fn predict_with_bank(
             });
             if need_sf && entry.1.is_empty() && !entry.0.orfs.is_empty() {
                 let dp = crate::coding::DinucPrefix::new(&entry.0.enc[0]);
+                let fwd_bases = &entry.0.enc[0].bases;
                 entry.1 = entry
                     .0
                     .orfs
@@ -1902,7 +1932,7 @@ pub fn predict_with_bank(
                         let be = body_end(o);
                         let sc = (!o.open_3p).then(|| s.codon(o.end - 3)).flatten();
                         match &dp {
-                            Some(prefix) => prefix.span_counts(o.strand == Strand::Reverse, o.begin, be, sc),
+                            Some(prefix) => prefix.span_counts(fwd_bases, o.strand == Strand::Reverse, o.begin, be, sc),
                             None => crate::coding::OrfLocalCounts::from_span(s, o.begin, be, sc),
                         }
                     })
