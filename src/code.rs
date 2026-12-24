@@ -101,16 +101,31 @@ pub struct Encoded {
     /// Per position `i` with three bases from it (`len - 2` entries): the
     /// index of the codon at `i` (as [`codon_index`]), or [`NO_CODON`].
     pub codons: Vec<u8>,
+    /// Whether any base in this sequence is ambiguous (`NO_BASE`). When false,
+    /// inner loops can skip per-codon `NO_CODON` checks safely.
+    pub has_ambig: bool,
 }
 
 impl Encoded {
     pub fn new(seq: &[u8]) -> Self {
-        let bases: Vec<u8> = seq.iter().map(|&b| BASE_CODES[b as usize]).collect();
-        let codons = bases
-            .windows(3)
-            .map(|w| if (w[0] | w[1] | w[2]) & NO_BASE == 0 { (w[0] << 4) | (w[1] << 2) | w[2] } else { NO_CODON })
-            .collect();
-        Encoded { bases, codons }
+        let mut has_ambig = false;
+        let mut bases = Vec::with_capacity(seq.len());
+        for &b in seq {
+            let c = BASE_CODES[b as usize];
+            if c == NO_BASE {
+                has_ambig = true;
+            }
+            bases.push(c);
+        }
+        let codons = if !has_ambig {
+            bases.windows(3).map(|w| (w[0] << 4) | (w[1] << 2) | w[2]).collect()
+        } else {
+            bases
+                .windows(3)
+                .map(|w| if (w[0] | w[1] | w[2]) & NO_BASE == 0 { (w[0] << 4) | (w[1] << 2) | w[2] } else { NO_CODON })
+                .collect()
+        };
+        Encoded { bases, codons, has_ambig }
     }
 
     /// Length of the sequence.

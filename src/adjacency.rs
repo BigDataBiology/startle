@@ -32,7 +32,7 @@
 
 
 use crate::baseline::{Gene, MAX_OVERLAP};
-use crate::coding::OrfSuffixScores;
+use crate::coding::SuffixArena;
 use crate::orfs::Strand;
 use crate::overlap::{Geometrics, OverlapDist};
 use crate::predict::Scored;
@@ -260,8 +260,8 @@ pub struct Evidence {
 /// The coding evidence of the candidates, so that two overlapping genes
 /// count the bases they share once ([`decode_counting_once`]).
 pub struct SharedBases<'a> {
-    /// Suffix scores, per ORF.
-    pub scores: &'a [OrfSuffixScores],
+    /// Flat suffix-score arena indexed by `Evidence::orf`.
+    pub scores: &'a SuffixArena,
     /// Per candidate, in the candidates' order.
     pub evidence: Vec<Evidence>,
     /// Never forgive negative shared coding evidence (clamp shared coding
@@ -278,14 +278,14 @@ impl SharedBases<'_> {
     /// gets from them, in whole codons (a partly covered codon counts; the
     /// stop codon has none). The gene's coding score is this plus that of
     /// the rest.
+    #[inline]
     fn end_score(&self, e: &Evidence, o: usize, three_prime: bool) -> f64 {
-        let s = &self.scores[e.orf];
         let m = if three_prime {
             o.saturating_sub(if e.stop { 3 } else { 0 }).div_ceil(3)
         } else {
             o.div_ceil(3)
         };
-        s.shared_drop_with_all(e.first, m, three_prime, e.mix_all)
+        self.scores.shared_drop_with_all(e.orf, e.first, m, three_prime, e.mix_all)
     }
 
     /// What to take off the score of `left` (on strand `left_fwd`) and `right`

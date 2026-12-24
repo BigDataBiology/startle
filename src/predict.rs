@@ -38,7 +38,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::baseline::{self, Gene, MAX_OVERLAP, MIN_GENE_LEN, StartRule};
 use crate::code::{Encoded, GeneticCode};
-use crate::coding::{CodingModel, HexamerCounts, OrfSuffixScores, log_sum_exp2};
+use crate::coding::{CodingModel, HexamerCounts, OrfSuffixScores, SuffixArena, log_sum_exp2};
 use crate::orfs::{self, Orf, StopSite, Strand, reverse_complement};
 use crate::adjacency::{self, Adjacency, AdjacencyCounts};
 use crate::context::{self, ContextCounts, ContextModel, UPSTREAM_CLASSES, Window};
@@ -163,10 +163,11 @@ struct Model {
 
 impl Model {
     /// The score of the gene of ORF `o` (on `seq`, its strand) starting at
-    /// `pos` with `codon`, given the ORF's coding `scores` and the start's
-    /// context weight `context` (from [`ContextModel::window_weights`]).
-    fn start_score(&self, o: &Orf, seq: &Encoded, scores: &OrfSuffixScores, pos: usize, codon: crate::code::StartCodon, context: f64) -> f64 {
-        let k = (pos - o.begin) / 3;
+    /// `pos` with `codon`, given the ORF's coding `scores` (starting at
+    /// `score_begin`) and the start's context weight `context`.
+    #[allow(clippy::too_many_arguments)]
+    fn start_score(&self, o: &Orf, seq: &Encoded, scores: &OrfSuffixScores, score_begin: usize, pos: usize, codon: crate::code::StartCodon, context: f64) -> f64 {
+        let k = (pos - score_begin) / 3;
         let codons = (body_end(o) - pos) / 3;
         if self.generative_active {
             let stop_w = if !o.open_3p {
@@ -424,23 +425,36 @@ fn body_end(o: &Orf) -> usize {
     if o.open_3p { o.end } else { o.end - 3 }
 }
 
+/// First base of the ORF that can belong to any candidate gene (`o.begin` if
+/// 5'-open, otherwise its most upstream start codon). Returns `None` if the
+/// ORF can yield no candidate.
+#[inline]
+fn score_begin(o: &Orf) -> Option<usize> {
+    if o.open_5p {
+        Some(o.begin)
+    } else {
+        o.starts.first().map(|s| s.pos)
+    }
+}
+
 /// The candidate genes of one ORF, each with its score: one per start codon
 /// (genes from the edge if the ORF is open at its 5' end), at least `min_len`
 /// bp long, given the context weights of those starts (in order). The scores
 /// of the candidates with a start codon are also appended to `start_scores`.
 #[allow(clippy::too_many_arguments)]
 fn orf_candidates(o: &Orf, seq: &Encoded, model: &Model, n: usize, min_len: usize, sf_rate: Option<(f64, f64)>, context: &[f64], start_scores: &mut StartScores) -> Vec<Scored> {
+    let Some(sb) = score_begin(o) else { return Vec::new() };
     let scores = match sf_rate {
-        Some((r, adj)) => model.coding.orf_suffix_scores_with_rate(seq, o.begin, body_end(o), r, if model.generative_active { adj } else { 0.0 }, Vec::new()),
-        None => model.coding.orf_suffix_scores_encoded(seq, o.begin, body_end(o)),
+        Some((r, adj)) => model.coding.orf_suffix_scores_with_rate(seq, sb, body_end(o), r, if model.generative_active { adj } else { 0.0 }, Vec::new()),
+        None => model.coding.orf_suffix_scores_encoded(seq, sb, body_end(o)),
     };
     let mut out = Vec::new();
-    orf_candidates_scored(o, seq, model, n, min_len, &scores, context, start_scores, &mut out);
+    orf_candidates_scored(o, seq, model, n, min_len, sb, &scores, context, start_scores, &mut out);
     out
 }
 
-/// As [`orf_candidates`], given the ORF's coding suffix scores, appending
-/// the candidates to `out`.
+/// As [`orf_candidates`], given the ORF's coding suffix scores (starting at
+/// `sb`), appending the candidates to `out`.
 #[allow(clippy::too_many_arguments)]
 fn orf_candidates_scored(
     o: &Orf,
@@ -448,6 +462,7 @@ fn orf_candidates_scored(
     model: &Model,
     n: usize,
     min_len: usize,
+    sb: usize,
     scores: &OrfSuffixScores,
     context: &[f64],
     start_scores: &mut StartScores,
@@ -486,7 +501,7 @@ fn orf_candidates_scored(
     }
     // The starts giving a candidate come first (5' to 3').
     for (s, &context) in o.starts.iter().take_while(|s| o.end - s.pos >= min_len).zip(context) {
-        let score = model.start_score(o, seq, scores, s.pos, s.codon, context);
+        let score = model.start_score(o, seq, scores, sb, s.pos, s.codon, context);
         start_scores.push(score);
         out.push(Scored { gene: gene(s.pos, Some(s.codon)), score });
     }
@@ -938,48 +953,45 @@ fn predict_contig_with_score(p: &Prepared, model: &Model, start_scores: &mut Sta
         // No overlap limit: overlapping genes count their shared bases once,
         // which needs each candidate's coding evidence.
         Some(beta) if beta.limit().is_none() => {
-            // Suffix scores kept only for the ORFs with candidates.
-            let mut scores: Vec<OrfSuffixScores> = Vec::with_capacity(p.orfs.len());
+            // Flat arena holding suffix scores only for ORFs with positive candidates.
+            let mut arena = SuffixArena::new();
             let mut cands = Vec::new();
             let mut evidence = Vec::new();
-            // Each ORF's candidates, and the suffix scores of the last ORF
-            // without any (reused).
             let mut buf = Vec::new();
             let mut spare = Vec::new();
             for (k, o) in p.orfs.iter().enumerate() {
+                let Some(sb) = score_begin(o) else { continue };
                 let suffix = match p.sf_rates.get(k) {
                     Some(&(r, adj)) => model.coding.orf_suffix_scores_with_rate(
                         p.strand_seq(o.strand),
-                        o.begin,
+                        sb,
                         body_end(o),
                         r,
                         if model.generative_active { adj } else { 0.0 },
                         std::mem::take(&mut spare),
                     ),
-                    None => model.coding.orf_suffix_scores_in(p.strand_seq(o.strand), o.begin, body_end(o), std::mem::take(&mut spare)),
+                    None => model.coding.orf_suffix_scores_in(p.strand_seq(o.strand), sb, body_end(o), std::mem::take(&mut spare)),
                 };
-                let before = cands.len();
                 let ctx = &context[p.start_offsets[k]..p.start_offsets[k + 1]];
                 buf.clear();
-                orf_candidates_scored(o, p.strand_seq(o.strand), model, n, MIN_GENE_LEN, &suffix, ctx, start_scores, &mut buf);
-                for c in buf.drain(..).filter(|c| c.score > 0.0) {
-                    let (begin, _) = strand_span(&c.gene, n);
-                    let first = (begin - o.begin) / 3;
-                    let mix_all = if suffix.has_stopfree() { suffix.score_at(first) } else { 0.0 };
-                    evidence.push(adjacency::Evidence { orf: k, first, stop: !o.open_3p, mix_all });
-                    cands.push(c);
+                orf_candidates_scored(o, p.strand_seq(o.strand), model, n, MIN_GENE_LEN, sb, &suffix, ctx, start_scores, &mut buf);
+                if buf.iter().any(|c| c.score > 0.0) {
+                    let slot = arena.push(&suffix);
+                    let has_sf = suffix.has_stopfree();
+                    for c in buf.drain(..).filter(|c| c.score > 0.0) {
+                        let (begin, _) = strand_span(&c.gene, n);
+                        let first = (begin - sb) / 3;
+                        let mix_all = if has_sf { suffix.score_at(first) } else { 0.0 };
+                        evidence.push(adjacency::Evidence { orf: slot, first, stop: !o.open_3p, mix_all });
+                        cands.push(c);
+                    }
                 }
-                if cands.len() > before {
-                    scores.push(suffix);
-                } else {
-                    spare = suffix.typical;
-                    scores.push(OrfSuffixScores::default());
-                }
+                spare = suffix.typical;
             }
             adjacency::decode_counting_once_with_score(
                 cands,
                 &adjacency::SharedBases {
-                    scores: &scores,
+                    scores: &arena,
                     evidence,
                     nonneg: model.nonneg_shared,
                     saved_ig_per_bp: model.saved_ig_per_bp,
@@ -1002,20 +1014,21 @@ fn candidates(p: &Prepared, model: &Model, context: &[f64], start_scores: &mut S
     let mut out = Vec::new();
     let mut spare = Vec::new();
     for (k, o) in p.orfs.iter().enumerate() {
+        let Some(sb) = score_begin(o) else { continue };
         let ctx = &context[p.start_offsets[k]..p.start_offsets[k + 1]];
         let suffix = match p.sf_rates.get(k) {
             Some(&(r, adj)) => model.coding.orf_suffix_scores_with_rate(
                 p.strand_seq(o.strand),
-                o.begin,
+                sb,
                 body_end(o),
                 r,
                 if model.generative_active { adj } else { 0.0 },
                 std::mem::take(&mut spare),
             ),
-            None => model.coding.orf_suffix_scores_in(p.strand_seq(o.strand), o.begin, body_end(o), std::mem::take(&mut spare)),
+            None => model.coding.orf_suffix_scores_in(p.strand_seq(o.strand), sb, body_end(o), std::mem::take(&mut spare)),
         };
         let before = out.len();
-        orf_candidates_scored(o, p.strand_seq(o.strand), model, n, MIN_GENE_LEN, &suffix, ctx, start_scores, &mut out);
+        orf_candidates_scored(o, p.strand_seq(o.strand), model, n, MIN_GENE_LEN, sb, &suffix, ctx, start_scores, &mut out);
         // Only those scoring above zero, in order.
         let mut kept = before;
         for i in before..out.len() {

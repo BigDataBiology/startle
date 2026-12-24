@@ -579,6 +579,68 @@ impl OrfSuffixScores {
     }
 }
 
+/// Flat arena holding typical suffix-score slices for all candidate-bearing
+/// ORFs of a contig in one contiguous allocation (avoiding thousands of
+/// per-ORF heap `Vec<f64>` allocations per EM round).
+#[derive(Clone, Debug, Default)]
+pub struct SuffixArena {
+    data: Vec<f64>,
+    meta: Vec<SuffixMeta>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SuffixMeta {
+    offset: usize,
+    len: usize,
+    sf_rate: f64,
+    sf_stop_adj: f64,
+    ln_pi: f64,
+    ln_1m_pi: f64,
+}
+
+impl SuffixArena {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, scores: &OrfSuffixScores) -> usize {
+        let idx = self.meta.len();
+        let offset = self.data.len();
+        let len = scores.typical.len();
+        self.data.extend_from_slice(&scores.typical);
+        self.meta.push(SuffixMeta {
+            offset,
+            len,
+            sf_rate: scores.sf_rate,
+            sf_stop_adj: scores.sf_stop_adj,
+            ln_pi: scores.ln_pi,
+            ln_1m_pi: scores.ln_1m_pi,
+        });
+        idx
+    }
+
+    #[inline]
+    pub fn shared_drop_with_all(&self, idx: usize, first: usize, m: usize, three_prime: bool, mix_all: f64) -> f64 {
+        let meta = &self.meta[idx];
+        let typical = &self.data[meta.offset..meta.offset + meta.len];
+        let n = typical.len() - 1;
+        let m = m.min(n - first);
+        let typ_sh = if three_prime {
+            typical[n - m]
+        } else {
+            typical[first] - typical[first + m]
+        };
+        if !meta.ln_1m_pi.is_finite() {
+            return typ_sh;
+        }
+        let typ_all = typical[first];
+        let sf_all = (n - first) as f64 * meta.sf_rate + meta.sf_stop_adj;
+        let sf_sh = m as f64 * meta.sf_rate;
+        let mix_un = log_sum_exp2(meta.ln_pi + (typ_all - typ_sh), meta.ln_1m_pi + (sf_all - sf_sh));
+        mix_all - mix_un
+    }
+}
+
 /// Precomputed 6-frame background codon/hexamer counts of a contig, so
 /// [`Self::log_lik`] can score many bank models in `O(unique_hexamers)` time
 /// instead of re-scanning all 6 reading frames per model.
@@ -899,14 +961,28 @@ impl CodingModel {
         let codons = &seq.codons[begin..body_end - 2];
         let (codon_llr, transition_llr) = (&*self.codon_llr, &*self.transition_llr);
         let mut transitions = 0.0;
-        for k in (0..n - 1).rev() {
-            let (a, b) = (codons[3 * k], codons[3 * k + 3]);
+        if !seq.has_ambig {
+            let mut idx = 3 * (n - 1);
+            let mut b = codons[idx] as usize & 63;
+            for _ in 0..n - 1 {
+                idx -= 3;
+                let a = codons[idx] as usize & 63;
+                transitions += transition_llr[(a << 6) | b];
+                b = a;
+            }
+            return transitions + codon_llr[b];
+        }
+        let mut idx = 3 * (n - 1);
+        let mut b = codons[idx];
+        for _ in 0..n - 1 {
+            idx -= 3;
+            let a = codons[idx];
             if (a | b) & crate::code::NO_CODON == 0 {
                 transitions += transition_llr[((a as usize & 63) << 6) | (b as usize & 63)];
             }
+            b = a;
         }
-        let first = codons[0];
-        transitions + if first == crate::code::NO_CODON { 0.0 } else { codon_llr[first as usize & 63] }
+        transitions + if b == crate::code::NO_CODON { 0.0 } else { codon_llr[b as usize & 63] }
     }
 
     /// Coding scores of the genes ending at `body_end` and starting at each
@@ -940,18 +1016,30 @@ impl CodingModel {
         // The codons of the body, `codons[3k]` the k-th.
         let codons = &seq.codons[begin..body_end - 2];
         let (codon_llr, transition_llr) = (&*self.codon_llr, &*self.transition_llr);
-        // Sum of the transitions from codon k on.
         let mut transitions = 0.0;
-        let last = codons[3 * (n - 1)];
-        out[n - 1] = transitions + if last == crate::code::NO_CODON { 0.0 } else { codon_llr[last as usize & 63] };
+        let mut idx = 3 * (n - 1);
+        if !seq.has_ambig {
+            let mut b = codons[idx] as usize & 63;
+            out[n - 1] = codon_llr[b];
+            for k in (0..n - 1).rev() {
+                idx -= 3;
+                let a = codons[idx] as usize & 63;
+                transitions += transition_llr[(a << 6) | b];
+                out[k] = transitions + codon_llr[a];
+                b = a;
+            }
+            return;
+        }
+        let mut b = codons[idx];
+        out[n - 1] = if b == crate::code::NO_CODON { 0.0 } else { codon_llr[b as usize & 63] };
         for k in (0..n - 1).rev() {
-            let (a, b) = (codons[3 * k], codons[3 * k + 3]);
+            idx -= 3;
+            let a = codons[idx];
             if (a | b) & crate::code::NO_CODON == 0 {
                 transitions += transition_llr[((a as usize & 63) << 6) | (b as usize & 63)];
-            } else {
-                transitions += 0.0;
             }
             out[k] = transitions + if a == crate::code::NO_CODON { 0.0 } else { codon_llr[a as usize & 63] };
+            b = a;
         }
     }
 }
