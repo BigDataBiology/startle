@@ -14,6 +14,7 @@ pub mod code;
 pub mod coding;
 pub mod compress;
 pub mod context;
+pub mod flags;
 pub mod heterogeneity;
 pub mod length;
 pub mod model;
@@ -83,10 +84,26 @@ pub fn read_fasta(path: &Path) -> Result<Vec<Contig>> {
 }
 
 /// Read all FASTA records of `input` (optionally compressed), called `name`
-/// in error messages.
+/// in error messages. An empty input has no records, and a header may have no
+/// sequence: these are for the caller to flag ([`flags::input_flags`]).
 pub fn read_fasta_from<R: Read + Send>(input: R, name: &str) -> Result<Vec<Contig>> {
-    let input = compress::reader(input).with_context(|| format!("cannot read {name}"))?;
-    let mut reader = needletail::parse_fastx_reader(input).with_context(|| format!("cannot read FASTA from {name}"))?;
+    let mut input = BufReader::new(compress::reader(input).with_context(|| format!("cannot read {name}"))?);
+    // needletail rejects blank lines at the start, and an empty input.
+    let first = loop {
+        let buffer = input.fill_buf().with_context(|| format!("cannot read {name}"))?;
+        if buffer.is_empty() {
+            return Ok(Vec::new());
+        }
+        let blank = buffer.iter().take_while(|b| b.is_ascii_whitespace()).count();
+        let first = buffer.get(blank).copied();
+        input.consume(blank);
+        if let Some(b) = first {
+            break b;
+        }
+    };
+    // It also rejects a last header without sequence, but not with a blank line.
+    let end: &[u8] = if first == b'>' { b"\n\n" } else { b"" };
+    let mut reader = needletail::parse_fastx_reader(input.chain(end)).with_context(|| format!("cannot read FASTA from {name}"))?;
     let mut contigs = Vec::new();
     while let Some(record) = reader.next() {
         let record = record.with_context(|| format!("invalid record in {name}"))?;

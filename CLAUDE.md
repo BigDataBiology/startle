@@ -93,7 +93,8 @@ Model variants are selected by CLI flags in one binary, not separate programs.
     Prodigal should fail.
   - `startle bank`: `build` (pool clusters into plain or deterministic `.gz`
     `startle-bank v1`) and `info`.
-- Flags (`all_flags` in the CLI; table in the README): odd inputs are flagged on
+- Flags (`src/flags.rs` for those of the sequences alone, `all_flags` in the
+  CLI for the rest; table in the README): odd inputs are flagged on
   stderr and in the GFF, not errors, in `predict` and `prodigal` alike. Flag
   aggressively, but without tuned thresholds. `weak_coding_model`:
   `HexamerCounts::held_out_llr` ≤ 0, each gene scored by the codon chain of the
@@ -102,6 +103,8 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   500 kb, but not on 2 Mb. `not_one_genome`: over half the bases in discordant
   contigs (240 SPIRE MAGs: at most 14%; the 23 reference genomes in 5 kb pieces:
   77%; equal mixtures of 2–3 species: 13–41%, so missed).
+  All warnings go through `report_warnings`, before any output is written, as
+  `--warnings-are-errors` must leave none.
 - `build.rs`, `src/version.rs`: the git commit in `--version` (and `-dirty`,
   if a tracked file has changes) and `--require-version` (global option,
   checked before anything else). The commit comes from the checkout, else from

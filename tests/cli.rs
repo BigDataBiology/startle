@@ -650,6 +650,12 @@ fn odd_inputs_are_flagged() {
         (metagenome, Some("not_one_genome")),
         (format!(">gap\n{}\n", "N".repeat(1000)), Some("no_genes")),
         (">short\nACGT\n".to_string(), Some("no_genes")),
+        (String::new(), Some("no_sequence")),
+        ("\n \n".to_string(), Some("no_sequence")),
+        (">header only".to_string(), Some("no_sequence")),
+        (format!("{genome}>last\n"), Some("empty_contigs")),
+        (format!("\n{genome}{genome}"), Some("duplicate_contig_ids")),
+        (">protein\nMKLVINGKTLKGEITIEP\n".to_string(), Some("invalid_bases")),
         (genome, None),
     ] {
         std::fs::write(&input, fasta).unwrap();
@@ -673,6 +679,47 @@ fn odd_inputs_are_flagged() {
             }
         }
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn warnings_are_errors() {
+    let dir = std::env::temp_dir().join(format!("startle-test-strict-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let genome = format!(">g\n{}\n", random_genome(35, false));
+    std::fs::write(path("good.fa"), &genome).unwrap();
+    std::fs::write(path("odd.fa"), format!("{genome}>g\n{FLANK}\n")).unwrap();
+    std::fs::write(path("stops.tsv"), "elsewhere\t+\t300\n").unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_startle")).args(args).output().unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    let (good, odd) = (path("good.fa"), path("odd.fa"));
+    let outputs = ["out.gff", "out.faa", "out.fna", "out.model", "out.stats"].map(path);
+    let [gff, faa, fna, model, stats] = outputs.each_ref().map(String::as_str);
+    let predict = ["predict", "-o", gff, "-a", faa, "-d", fna, "--save-model", model, "--contig-stats", stats];
+    let prodigal = ["prodigal", "-o", gff, "-a", faa, "-d", fna, "-t", model];
+    for command in [&predict[..], &prodigal, &["predict"], &["prodigal", "-t", model]] {
+        for quiet in [&[][..], &["-q"]] {
+            let (ok, stdout, err) = run(&[command, quiet, &["--warnings-are-errors", "-i", &odd]].concat());
+            assert!(!ok && stdout.is_empty(), "{command:?}: {stdout}");
+            assert!(err.contains("--warnings-are-errors") && err.contains("flag duplicate_contig_ids: "), "{err}");
+            assert!(outputs.iter().all(|p| !std::path::Path::new(p).exists()), "{command:?} left output");
+
+            let (ok, _, err) = run(&[command, quiet, &["--warnings-are-errors", "-i", &good]].concat());
+            assert!(ok && err.is_empty(), "{command:?}: {err}");
+            for p in &outputs {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    // Warnings that are not flags count too.
+    let stops = ["predict", "-g", "11", "--stops", &path("stops.tsv"), "-i", &path("good.fa")].map(str::to_string);
+    let stops: Vec<&str> = stops.iter().map(String::as_str).collect();
+    assert!(run(&stops).0);
+    let (ok, stdout, err) = run(&[&stops[..], &["--warnings-are-errors"]].concat());
+    assert!(!ok && stdout.is_empty() && err.contains("not in the input"), "{err}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

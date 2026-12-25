@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use startle::baseline::{self, Gene, StartRule};
+use startle::flags::{Flag, input_flags};
 use startle::output::CoordFormat;
 use startle::version::LONG_VERSION;
 use startle::{Contig, GeneticCode, StopSite, TrainedBank, TrainedModel, predict};
@@ -112,6 +113,9 @@ struct Cli {
     /// (at least 7 digits). Builds with uncommitted changes always fail.
     #[arg(long, global = true, value_name = "VERSION|COMMIT")]
     require_version: Option<String>,
+    /// Fail, without writing any output, if there is any warning (including any flag).
+    #[arg(long, global = true)]
+    warnings_are_errors: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -341,8 +345,8 @@ fn main() -> Result<()> {
         startle::version::require(required)?;
     }
     match cli.command {
-        Command::Predict(args) => run_predict(args),
-        Command::Prodigal(args) => run_prodigal(args),
+        Command::Predict(args) => run_predict(args, cli.warnings_are_errors),
+        Command::Prodigal(args) => run_prodigal(args, cli.warnings_are_errors),
         Command::Bank(args) => run_bank(args),
     }
 }
@@ -357,10 +361,10 @@ struct Calls {
     model: Option<TrainedModel>,
     heterogeneity: Option<startle::heterogeneity::Heterogeneity>,
     header_comments: Vec<String>,
-    flags: Vec<(String, String)>,
+    flags: Vec<Flag>,
 }
 
-fn run_predict(args: PredictArgs) -> Result<()> {
+fn run_predict(args: PredictArgs, warnings_are_errors: bool) -> Result<()> {
     let bank_mode = args.meta || args.bank.is_some();
     if [args.save_model.is_some(), args.load_model.is_some(), bank_mode].into_iter().filter(|&x| x).count() > 1 {
         bail!("--save-model, --load-model and --meta/--bank cannot be combined");
@@ -428,15 +432,6 @@ fn run_predict(args: PredictArgs) -> Result<()> {
         run_genomics_mode(args.model, table, &seqs, given.as_deref(), args.max_rounds as usize, gopts, args.verbose)?
     };
 
-    if let Some(path) = &args.save_model {
-        let mut trained = calls
-            .model
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("--save-model requires a self-trained coding model"))?;
-        trained.comment = Some(args.model_comment.clone().unwrap_or_else(|| default_genome_comment(input_path)));
-        startle::save_model(&trained, path)?;
-    }
-
     if args.verbose {
         for (i, r) in calls.rounds.iter().enumerate() {
             eprintln!("startle: {}", describe_round(i + 1, r));
@@ -461,17 +456,25 @@ fn run_predict(args: PredictArgs) -> Result<()> {
         }
     }
 
-    if let (Some(path), Some(het)) = (&args.contig_stats, &calls.heterogeneity) {
-        write_contig_stats(path, &contigs, het)?;
-    }
-
-    let mut flags = all_flags(&calls);
+    let mut flags = all_flags(&contigs, &calls);
     if stops.is_some() {
-        // The genes to call were given: stops without one are warned about below.
+        // The genes to call were given: there are warnings for stops without one.
         flags.retain(|(name, _)| name != "no_genes");
     }
-    if !args.quiet {
-        warn_flags(&flags);
+    let mut warnings = flag_warnings(&flags);
+    warnings.extend(unmatched_stop_warnings(&contigs, &calls.missing, &calls.contig_tables, stops.as_ref()));
+    report_warnings(&warnings, args.quiet, warnings_are_errors)?;
+
+    if let Some(path) = &args.save_model {
+        let mut trained = calls
+            .model
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("--save-model requires a self-trained coding model"))?;
+        trained.comment = Some(args.model_comment.clone().unwrap_or_else(|| default_genome_comment(input_path)));
+        startle::save_model(&trained, path)?;
+    }
+    if let (Some(path), Some(het)) = (&args.contig_stats, &calls.heterogeneity) {
+        write_contig_stats(path, &contigs, het)?;
     }
 
     // Write GFF if explicitly requested OR if no other output flag was given.
@@ -501,14 +504,10 @@ fn run_predict(args: PredictArgs) -> Result<()> {
     if let Some(fna_path) = &args.fna {
         write_fna(fna_path, &contigs, &calls.genes)?;
     }
-
-    if !args.quiet {
-        warn_unmatched_stops(&contigs, &calls.missing, &calls.contig_tables, stops.as_ref());
-    }
     Ok(())
 }
 
-fn run_prodigal(args: ProdigalArgs) -> Result<()> {
+fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
     if args.start_file.is_some() {
         bail!("-s (start score dump) is not yet implemented in startle prodigal");
     }
@@ -528,10 +527,12 @@ fn run_prodigal(args: ProdigalArgs) -> Result<()> {
     let contigs = startle::read_fasta_or_stdin(args.input.as_deref())?;
     let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
 
-    let (calls, run_type, train_only) = match args.mode {
+    // `-t` with a new file: the model to save there.
+    let mut to_save: Option<(&Path, TrainedModel)> = None;
+    let (calls, run_type) = match args.mode {
         ProdigalMode::Meta => {
             let calls = run_bank_mode(&contigs, &seqs, args.bank.as_deref(), true, None, None, args.closed, false)?;
-            (calls, "Metagenomic", false)
+            (calls, "Metagenomic")
         }
         ProdigalMode::Single => {
             if let Some(tpath) = &args.training_file
@@ -550,7 +551,7 @@ fn run_prodigal(args: ProdigalArgs) -> Result<()> {
                     header_comments: vec![],
                     flags: vec![],
                 };
-                (calls, "Single", false)
+                (calls, "Single")
             } else {
                 let gopts = predict::GenomicsOptions {
                     check_contigs: true,
@@ -566,28 +567,27 @@ fn run_prodigal(args: ProdigalArgs) -> Result<()> {
                     gopts,
                     false,
                 )?;
-                let mut only_train = false;
                 if let Some(tpath) = &args.training_file {
                     let mut trained = calls
                         .model
                         .clone()
                         .ok_or_else(|| anyhow::anyhow!("training failed to produce a model"))?;
                     trained.comment = Some(default_genome_comment(args.input.as_deref()));
-                    startle::save_model(&trained, tpath)?;
-                    only_train = args.output.is_none() && args.proteins.is_none() && args.nucleotides.is_none();
+                    to_save = Some((tpath, trained));
                 }
-                (calls, "Single", only_train)
+                (calls, "Single")
             }
         }
     };
 
-    if train_only {
-        return Ok(());
-    }
+    let flags = all_flags(&contigs, &calls);
+    report_warnings(&flag_warnings(&flags), args.quiet, warnings_are_errors)?;
 
-    let flags = all_flags(&calls);
-    if !args.quiet {
-        warn_flags(&flags);
+    if let Some((path, trained)) = &to_save {
+        startle::save_model(trained, path)?;
+        if args.output.is_none() && args.proteins.is_none() && args.nucleotides.is_none() {
+            return Ok(());
+        }
     }
 
     // Coordinate output: Prodigal always writes coordinates (to `-o` or stdout).
@@ -631,13 +631,14 @@ fn run_prodigal(args: ProdigalArgs) -> Result<()> {
     Ok(())
 }
 
-/// The flags of a run: what is unusual about the input or its calls, each with
-/// a name (for scripts) and a message. They never stop a run: with many genomes,
-/// one odd input must not lose the others, but nor should it go unnoticed.
-fn all_flags(calls: &Calls) -> Vec<(String, String)> {
-    let mut flags = calls.flags.clone();
+/// The flags of a run: what is unusual about the input or its calls (see
+/// [`startle::flags`]).
+fn all_flags(contigs: &[Contig], calls: &Calls) -> Vec<Flag> {
+    let mut flags = input_flags(contigs);
+    flags.extend(calls.flags.iter().cloned());
+    let no_sequence = contigs.iter().all(|c| c.seq.is_empty());
     let mut flag = |name: &str, msg: String| flags.push((name.to_string(), msg));
-    if calls.genes.iter().all(Vec::is_empty) {
+    if !no_sequence && calls.genes.iter().all(Vec::is_empty) {
         flag("no_genes", "no genes were found".to_string());
     }
     if let Some(het) = &calls.heterogeneity {
@@ -667,14 +668,26 @@ fn all_flags(calls: &Calls) -> Vec<(String, String)> {
     flags
 }
 
-fn warn_flags(flags: &[(String, String)]) {
-    for (name, msg) in flags {
-        eprintln!("startle: warning: flag {name}: {msg}");
+fn flag_warnings(flags: &[Flag]) -> Vec<String> {
+    flags.iter().map(|(name, msg)| format!("flag {name}: {msg}")).collect()
+}
+
+/// Print warnings to stderr (unless `quiet`), or fail if they are errors. To be
+/// called before any output is written.
+fn report_warnings(warnings: &[String], quiet: bool, are_errors: bool) -> Result<()> {
+    if are_errors && !warnings.is_empty() {
+        bail!("no output written, because of --warnings-are-errors:\n  {}", warnings.join("\n  "));
     }
+    if !quiet {
+        for w in warnings {
+            eprintln!("startle: warning: {w}");
+        }
+    }
+    Ok(())
 }
 
 /// Flag a self-trained coding model that does not predict its own genes.
-fn weak_model_flag(prediction: &predict::Prediction, seqs: &[&[u8]]) -> Option<(String, String)> {
+fn weak_model_flag(prediction: &predict::Prediction, seqs: &[&[u8]]) -> Option<Flag> {
     let genes: usize = prediction.genes.iter().map(Vec::len).sum();
     let llr = prediction.held_out_llr.filter(|&llr| genes > 0 && llr <= 0.0)?;
     Some((
@@ -1008,24 +1021,26 @@ fn write_contig_stats(path: &Path, contigs: &[Contig], het: &startle::heterogene
     Ok(())
 }
 
-fn warn_unmatched_stops(
+/// Warnings about stops given with `--stops` that give no gene.
+fn unmatched_stop_warnings(
     contigs: &[Contig],
     missing: &[Vec<StopSite>],
     contig_tables: &[u8],
     extra: Option<&std::collections::HashMap<String, Vec<StopSite>>>,
-) {
+) -> Vec<String> {
+    let mut warnings = Vec::new();
     let mut unmatched = 0;
     for (i, c) in contigs.iter().enumerate() {
         if let Some(s) = missing.get(i).and_then(|m| m.first()) {
             let tbl = contig_tables.get(i).copied().unwrap_or(11);
-            eprintln!(
-                "startle: warning: {} stop(s) on {} give no gene (no stop codon there in table {tbl}, \
+            warnings.push(format!(
+                "{} stop(s) on {} give no gene (no stop codon there in table {tbl}, \
                  or no start codon upstream), e.g. {} {}",
                 missing[i].len(),
                 c.id,
                 s.strand.as_str(),
                 s.pos
-            );
+            ));
             unmatched += missing[i].len();
         }
     }
@@ -1033,13 +1048,14 @@ fn warn_unmatched_stops(
         let mut ids: Vec<_> = stops.keys().collect();
         ids.sort();
         for id in ids {
-            eprintln!("startle: warning: {} stop(s) on {id}, which is not in the input", stops[id].len());
+            warnings.push(format!("{} stop(s) on {id}, which is not in the input", stops[id].len()));
             unmatched += stops[id].len();
         }
         if unmatched > 0 {
-            eprintln!("startle: warning: {unmatched} stop(s) in total give no gene");
+            warnings.push(format!("{unmatched} stop(s) in total give no gene"));
         }
     }
+    warnings
 }
 
 /// One line of `--verbose` output.

@@ -56,10 +56,11 @@ fn write_wrapped<W: Write>(out: &mut W, seq: &[u8], width: usize) -> Result<()> 
     Ok(())
 }
 
-/// Write the GFF3 header (version and one sequence-region per contig).
+/// Write the GFF3 header (version and one sequence-region per contig; none for
+/// an empty contig, as regions have at least one base).
 pub fn write_gff_header<W: Write>(out: &mut W, contigs: &[Contig]) -> Result<()> {
     writeln!(out, "##gff-version 3")?;
-    for c in contigs {
+    for c in contigs.iter().filter(|c| !c.seq.is_empty()) {
         writeln!(out, "##sequence-region {} 1 {}", c.id, c.seq.len())?;
     }
     Ok(())
