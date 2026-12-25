@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -7,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use startle::baseline::{self, Gene, StartRule};
 use startle::output::CoordFormat;
+use startle::version::LONG_VERSION;
 use startle::{Contig, GeneticCode, StopSite, TrainedBank, TrainedModel, predict};
 
 /// Gene-calling model (for `startle predict --model`).
@@ -104,8 +106,12 @@ fn parse_table(s: &str) -> Result<Table, String> {
 
 /// Predict protein-coding genes in microbial genomes and metagenomes.
 #[derive(Parser)]
-#[command(name = "startle", version, propagate_version = true)]
+#[command(name = "startle", version = LONG_VERSION, propagate_version = true)]
 struct Cli {
+    /// Fail unless this is exactly the given startle: a version (e.g. `0.3.1`) or a git commit ID
+    /// (at least 7 digits). Builds with uncommitted changes always fail.
+    #[arg(long, global = true, value_name = "VERSION|COMMIT")]
+    require_version: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -232,7 +238,7 @@ enum ProdigalMode {
 /// Prodigal-style interface: its options and output formats (auto-selected when invoked as `prodigal`).
 // `display_name`: `-v` must say startle, also when invoked as `prodigal`.
 #[derive(Parser)]
-#[command(name = "prodigal", display_name = "startle", version, disable_version_flag = true)]
+#[command(name = "prodigal", display_name = "startle", version = LONG_VERSION, disable_version_flag = true)]
 struct ProdigalArgs {
     /// Write protein translations to the selected file.
     #[arg(short = 'a', value_name = "TRANS_FILE")]
@@ -325,10 +331,16 @@ fn invoked_as_prodigal() -> bool {
 }
 
 fn main() -> Result<()> {
-    if invoked_as_prodigal() {
-        return run_prodigal(ProdigalArgs::parse());
+    let cli = if invoked_as_prodigal() {
+        let args = ["startle", "prodigal"].map(OsString::from).into_iter().chain(std::env::args_os().skip(1));
+        Cli::parse_from(args)
+    } else {
+        Cli::parse()
+    };
+    if let Some(required) = &cli.require_version {
+        startle::version::require(required)?;
     }
-    match Cli::parse().command {
+    match cli.command {
         Command::Predict(args) => run_predict(args),
         Command::Prodigal(args) => run_prodigal(args),
         Command::Bank(args) => run_bank(args),

@@ -55,6 +55,23 @@ startle bank build -o models.bank.gz --spec clusters.tsv
 startle bank info models.bank.gz
 ```
 
+### Reproducibility
+
+`startle --version` prints the version and the git commit startle was built from, with `-dirty` added if the source had uncommitted changes:
+
+```
+startle 0.1.0 (git revision: a141d24...)
+```
+
+With `--require-version`, any command fails before doing anything unless it is run by exactly that startle, given as a version or as a commit ID (at least 7 digits):
+
+```bash
+startle predict --require-version 0.3.1 genome.fna.gz -o genes.gff
+startle predict --require-version a141d24 genome.fna.gz -o genes.gff
+```
+
+Builds with uncommitted changes always fail this check. Builds from a git checkout, a GitHub source archive or a published crate know their commit; others print `unknown`, and only a version can be required of them.
+
 ### `startle predict` options
 
 | Option | Meaning |
@@ -78,6 +95,7 @@ startle bank info models.bank.gz
 | `--save-model` | save the trained model's additive sufficient statistics (`startle-model v1`) |
 | `--model-comment` | optional provenance comment stored in `--save-model` (defaults to `genome=<input>`) |
 | `--load-model` | predict directly using a saved `startle-model v1` file (skips self-training) |
+| `--require-version` | fail unless this is the given version or commit (see Reproducibility) |
 | `-v`, `--verbose` / `-q`, `--quiet` | print training/heterogeneity/bank diagnostics to stderr, or suppress warnings |
 
 ### `startle prodigal` options

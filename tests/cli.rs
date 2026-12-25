@@ -593,7 +593,7 @@ fn prodigal_subcommand_busybox_and_bank_cli() {
         let ver = Command::new(&link).arg("-v").output().unwrap();
         assert!(ver.status.success());
         // It must not pass for Prodigal, whatever name it is run under.
-        let honest = format!("startle {}\n", env!("CARGO_PKG_VERSION"));
+        let honest = format!("startle {}\n", startle::version::LONG_VERSION);
         assert_eq!(String::from_utf8(ver.stdout).unwrap(), honest);
         let ver = Command::new(env!("CARGO_BIN_EXE_startle")).args(["prodigal", "-v"]).output().unwrap();
         assert_eq!(String::from_utf8(ver.stdout).unwrap(), honest);
@@ -608,6 +608,42 @@ fn prodigal_subcommand_busybox_and_bank_cli() {
     }
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn require_version() {
+    use startle::version::{COMMIT, DIRTY, LONG_VERSION, VERSION};
+    let run = |args: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_startle"))
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A failed check exits without reading the input.
+        let _ = std::io::Write::write_all(&mut child.stdin.take().unwrap(), b">c\nACGT\n");
+        let out = child.wait_with_output().unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    assert_eq!(run(&["--version"]).1, format!("startle {LONG_VERSION}\n"));
+    assert!(LONG_VERSION.starts_with(VERSION) && LONG_VERSION.contains(COMMIT));
+    assert_eq!(DIRTY, LONG_VERSION.ends_with("-dirty)"));
+
+    // This version passes, unless built from modified source; before or after the subcommand.
+    for args in [["--require-version", VERSION, "predict"], ["predict", "--require-version", VERSION], ["prodigal", "--require-version", VERSION]] {
+        let (ok, _, err) = run(&args);
+        assert_eq!(ok, !DIRTY, "{args:?}: {err}");
+    }
+    if !COMMIT.is_empty() {
+        assert_eq!(run(&["predict", "--require-version", &COMMIT[..10]]).0, !DIRTY);
+    }
+    for other in ["99.0.0", "0000000", "latest"] {
+        for command in ["predict", "prodigal"] {
+            let (ok, out, err) = run(&[command, "--require-version", other]);
+            assert!(!ok && out.is_empty() && !err.is_empty(), "{command} {other}: {out}{err}");
+        }
+    }
 }
 
 #[test]

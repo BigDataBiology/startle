@@ -23,6 +23,7 @@ pub mod overlap;
 pub mod predict;
 pub mod recoding;
 pub mod starts;
+pub mod version;
 
 #[cfg(test)]
 mod mutation_tests;

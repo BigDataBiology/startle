@@ -1,0 +1,2 @@
+# `git archive` writes the commit into this file; build.rs reads it.
+git-archival.txt export-subst

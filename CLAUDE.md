@@ -89,6 +89,11 @@ Model variants are selected by CLI flags in one binary, not separate programs.
     Prodigal should fail.
   - `startle bank`: `build` (pool clusters into plain or deterministic `.gz`
     `startle-bank v1`) and `info`.
+- `build.rs`, `src/version.rs`: the git commit in `--version` (and `-dirty`,
+  if a tracked file has changes) and `--require-version` (global option,
+  checked before anything else). The commit comes from the checkout, else from
+  `.cargo_vcs_info.json` (crates) or `git-archival.txt` (`git archive`, GitHub
+  archives). It is in the binary, so every commit gives a different binary.
 - `src/output.rs`: I/O-free writers (`W: Write`) for GFF3, Prodigal-compatible
   protein FASTA (`.faa`, 60-col wrap), nucleotide CDS FASTA (`.fna`, 70-col
   wrap), Simple Coordinate Output (`.sco`), and minimal Prodigal-compatible
