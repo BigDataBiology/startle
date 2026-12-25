@@ -770,6 +770,43 @@ fn warnings_are_errors() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A reader that closes its pipe early (`| head`, `2>&1 | head`) is not an
+/// error, and the output files are still complete.
+#[test]
+fn closed_pipes() {
+    use std::process::Stdio;
+    let dir = std::env::temp_dir().join(format!("startle-test-pipes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let (fasta, faa, expected) = (path("in.fa"), path("out.faa"), path("expected.faa"));
+    std::fs::write(&fasta, format!(">g\n{}\n", random_genome(35, false))).unwrap();
+    // Both pipes are closed before startle has read its input.
+    let run_closed = |args: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_startle"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop((child.stdout.take(), child.stderr.take()));
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), &std::fs::read(&fasta).unwrap()).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(0), "{args:?}");
+    };
+    let open = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["predict", "-g", "11", "-i", &fasta, "-a", &expected])
+        .status()
+        .unwrap();
+    assert!(open.success());
+    for args in [["predict", "-v"], ["prodigal", "-j2"]] {
+        run_closed(&[&args[..], &["-g", "11", "-o", "-", "-a", &faa]].concat());
+        assert_eq!(std::fs::read(&faa).unwrap(), std::fs::read(&expected).unwrap(), "{args:?}");
+        std::fs::remove_file(&faa).unwrap();
+        run_closed(&args);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn require_version() {
     use startle::version::{COMMIT, DIRTY, LONG_VERSION, VERSION};

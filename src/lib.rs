@@ -164,9 +164,48 @@ impl Write for Output {
     }
 }
 
+/// Ignores what is written after the reader of a pipe has closed it (as `head`
+/// does when it has enough): not an error, and any other output is still
+/// written in full.
+struct UntilClosed<W> {
+    out: W,
+    closed: bool,
+}
+
+impl<W> UntilClosed<W> {
+    fn check<T>(&mut self, result: std::io::Result<T>, if_closed: T) -> std::io::Result<T> {
+        match result {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                self.closed = true;
+                Ok(if_closed)
+            }
+            other => other,
+        }
+    }
+}
+
+impl<W: Write> Write for UntilClosed<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.closed {
+            return Ok(buf.len());
+        }
+        let result = self.out.write(buf);
+        self.check(result, buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        let result = self.out.flush();
+        self.check(result, ())
+    }
+}
+
 /// Open an output writer for `path`: stdout (uncompressed) when `path` is
 /// `None` or `"-"`, else a file, compressed (deterministically) if its
-/// extension is that of a [`compress::Format`].
+/// extension is that of a [`compress::Format`]. If it is a pipe that its reader
+/// closes, the rest of the output is dropped without an error.
 pub fn create_output(path: Option<&Path>) -> Result<Output> {
     let (out, format): (Box<dyn Write>, _) = match path {
         Some(p) if p != Path::new("-") => {
@@ -175,6 +214,7 @@ pub fn create_output(path: Option<&Path>) -> Result<Output> {
         }
         _ => (Box::new(std::io::stdout()), None),
     };
+    let out: Box<dyn Write> = Box::new(UntilClosed { out, closed: false });
     Ok(Output(BufWriter::new(compress::Writer::new(out, format)?)))
 }
 

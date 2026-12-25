@@ -136,7 +136,10 @@ Model variants are selected by CLI flags in one binary, not separate programs.
 - `src/lib.rs`: FASTA reading (needletail; sequences upper-cased, ID = first
   header word), stop-list reading, model/bank file I/O (`save_model`,
   `load_model`, `save_bank`, `load_bank`; banks can be compressed, models
-  not), and output files (`create_output`).
+  not), and output files (`create_output`; a pipe closed by its reader, as by
+  `| head`, is not an error, and the other outputs are still written). The CLI
+  prints to stderr with its `log!`, never `eprintln!`, which panics if stderr
+  is a closed pipe.
 - `src/model.rs`: `TrainedModel` and `TrainedBank` serialization
   (`startle-model v1` / `startle-bank v1`), equal-weight cluster pooling
   (`TrainedModel::pool`), and prior scaling (`scaled_to_genes`).

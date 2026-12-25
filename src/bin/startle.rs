@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -11,6 +11,14 @@ use startle::flags::{Flag, input_flags, is_note};
 use startle::output::CoordFormat;
 use startle::version::LONG_VERSION;
 use startle::{Contig, GeneticCode, StopSite, TrainedBank, TrainedModel, predict};
+
+/// Print a line to stderr, as `eprintln!`, but without panicking if it cannot be
+/// written (e.g. `2>&1 | head`): the output files still matter.
+macro_rules! log {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
 
 /// Gene-calling model (for `startle predict --model`).
 #[derive(Clone, Copy, ValueEnum)]
@@ -439,12 +447,12 @@ fn run_predict(args: PredictArgs, warnings_are_errors: bool) -> Result<()> {
 
     if args.verbose {
         for (i, r) in calls.rounds.iter().enumerate() {
-            eprintln!("startle: {}", describe_round(i + 1, r));
+            log!("startle: {}", describe_round(i + 1, r));
         }
         if let Some(het) = &calls.heterogeneity {
             let n_disc = het.contigs.iter().filter(|c| c.p_discordant > 0.5).count();
             let n_adapt = het.contigs.iter().filter(|c| c.adapted).count();
-            eprintln!(
+            log!(
                 "startle: heterogeneity: genome_log_bf={:+.1} discordant={n_disc}/{} ({:.1}% of bases, {n_adapt} adapted)",
                 het.genome_log_bf,
                 het.contigs.len(),
@@ -452,7 +460,7 @@ fn run_predict(args: PredictArgs, warnings_are_errors: bool) -> Result<()> {
             );
             for (c, f) in contigs.iter().zip(&het.contigs) {
                 if f.p_discordant > 0.5 {
-                    eprintln!(
+                    log!(
                         "startle: discordant contig={} len={} gc={:.3} genes={} bf_comp={:+.1} bf_coding={:+.1} bf_start={:+.1} log_bf={:+.1} p={:.3} adapted={}",
                         c.id, f.len, f.gc, f.genes, f.bf_comp, f.bf_coding, f.bf_start, f.log_bf, f.p_discordant, f.adapted
                     );
@@ -516,13 +524,13 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
         bail!("-s (start score dump) is not yet implemented in startle prodigal");
     }
     if args.bypass_sd && !args.quiet {
-        eprintln!("startle: note: -n is ignored (startle's upstream motif model is always data-driven)");
+        log!("startle: note: -n is ignored (startle's upstream motif model is always data-driven)");
     }
     if let Some(j) = args.jobs
         && j > 1
         && !args.quiet
     {
-        eprintln!("startle: note: -j {j} accepted; running single-threaded");
+        log!("startle: note: -j {j} accepted; running single-threaded");
     }
     if matches!(args.mode, ProdigalMode::Meta) && args.training_file.is_some() {
         bail!("-t cannot be combined with -p meta");
@@ -693,10 +701,10 @@ fn report_warnings(flags: &[Flag], other: Vec<String>, quiet: bool, are_errors: 
     }
     if !quiet {
         for w in warnings {
-            eprintln!("startle: warning: {w}");
+            log!("startle: warning: {w}");
         }
         for n in notes {
-            eprintln!("startle: note: {}", text(n));
+            log!("startle: note: {}", text(n));
         }
     }
     Ok(())
@@ -767,12 +775,12 @@ fn run_bank(args: BankArgs) -> Result<()> {
             let bank_comment = comment.unwrap_or_else(|| format!("clusters={} members={total_members}", bank_models.len()));
             let bank = TrainedBank { comment: Some(bank_comment), models: bank_models };
             startle::save_bank(&bank, &output)?;
-            eprintln!("startle: wrote {} cluster models to {}", bank.models.len(), output.display());
+            log!("startle: wrote {} cluster models to {}", bank.models.len(), output.display());
             Ok(())
         }
         BankCommand::Info { bank } => {
             let loaded = startle::load_bank(&bank)?;
-            let mut out = BufWriter::new(std::io::stdout());
+            let mut out = startle::create_output(None)?;
             writeln!(out, "# checksum: crc32:{:08x}", loaded.crc32())?;
             if let Some(c) = &loaded.comment {
                 for line in c.lines() {
@@ -796,7 +804,7 @@ fn run_bank(args: BankArgs) -> Result<()> {
                     None => writeln!(out, "{name}\t{}\t{:.4}\t{}\tNA\tNA\tNA\tNA\t{c_str}", m.table, m.gc(), m.n_genes())?,
                 }
             }
-            out.flush()?;
+            out.finish()?;
             Ok(())
         }
     }
@@ -851,7 +859,7 @@ fn run_bank_mode(
     let (pred_genes, choices) = predict::predict_with_bank(seqs, &bank, opts)?;
     if verbose {
         for (c, ch) in contigs.iter().zip(&choices) {
-            eprintln!(
+            log!(
                 "startle: contig={} len={} gc={:.3} model={} table={} model_gc={:.3} dgc={:.3} ll={:.2}",
                 c.id,
                 c.seq.len(),
@@ -908,7 +916,7 @@ fn run_genomics_mode(
             );
             calls.header_comments.push(note.clone());
             if verbose {
-                eprintln!("startle: {note}");
+                log!("startle: {note}");
             }
             if choice.mixed {
                 calls.flags.push((
