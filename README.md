@@ -55,6 +55,20 @@ startle bank build -o models.bank.gz --spec clusters.tsv
 startle bank info models.bank.gz
 ```
 
+### Flags: unusual inputs
+
+startle does not stop at an odd input: it calls what genes it can and flags what is odd, as a warning on stderr (unless `-q`) and as a comment line in the GFF, `# startle: flag <name>: <message>`. Check the flags, above all when running many genomes:
+
+| Flag | Meaning |
+|---|---|
+| `no_genes` | no genes were found |
+| `weak_coding_model` | the genes found do not support each other: the coding model learned from all the others does not predict a gene better than background sequence does. The input is too short to learn from (most genomes need 30–50 kb, some up to 100 kb), or is not a microbial genome; do not rely on the calls |
+| `not_one_genome` | most of the input does not match the one genome model learned from it: probably a metagenome, which needs `--meta`. Mixtures of a few species may only get `heterogeneous_contigs` |
+| `heterogeneous_contigs` | some contigs do not match the genome's model, e.g. divergent plasmids or contamination in a MAG. The model is refitted without them, and adapted to each of them, unless `--no-contig-adapt` is set |
+| `mixed_code` | from `-g 11,4`: part of the genome seems to read TGA as an amino acid (see below) |
+
+The `gbk` and `sco` formats of `startle prodigal` have no place for flags: there they are only on stderr.
+
 ### Reproducibility
 
 `startle --version` prints the version and the git commit startle was built from, with `-dirty` added if the source had uncommitted changes:
@@ -145,13 +159,7 @@ line after the GFF header gives the table chosen and its evidence as
   more the rate varies between contigs);
 - `density_11`, `density_4`: coding densities (`NA` if table 4 was not called).
 
-Flags are further comment lines, `# startle: flag <name>: <message>`, also
-written to stderr as warnings: `mixed_code` (from `-g 11,4`) and
-`heterogeneous_contigs` (on multi-contig genomics inputs when contigs do not
-match the bulk genome model, e.g. divergent plasmids or MAG contamination;
-discordant contigs are automatically excluded from a clean host refit and
-adapted via James-Stein Empirical Bayes MAP-EM unless `--no-contig-adapt` is
-set). The evidence needs a coding model trained on a whole genome's genes, so
+The evidence needs a coding model trained on a whole genome's genes, so
 use `-g 11,4` with one of the `coding` models. Table 25 has the same stop
 codons as table 4, and so the same genes: it differs only in the amino acid TGA
 codes for.

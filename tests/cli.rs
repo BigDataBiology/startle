@@ -20,7 +20,7 @@ fn run(name: &str, fasta_text: &str, extra: &[&str]) -> (bool, String) {
 fn short_contigs_give_header_only() {
     let (ok, text) = run("short", ">c1 some description\nACGTACGT\nACGT\n>c2\nAAA\n", &["-g", "11"]);
     assert!(ok);
-    assert_eq!(text, "##gff-version 3\n##sequence-region c1 1 12\n##sequence-region c2 1 3\n");
+    assert_eq!(text, "##gff-version 3\n##sequence-region c1 1 12\n##sequence-region c2 1 3\n# startle: flag no_genes: no genes were found\n");
 }
 
 #[test]
@@ -607,6 +607,72 @@ fn prodigal_subcommand_busybox_and_bank_cli() {
         assert!(gff.contains(";transl_table=11\n") && gff.contains("\tID=1_1;"), "{gff}");
     }
 
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Odd inputs are flagged, on stderr and in the GFF, and never fail.
+#[test]
+fn odd_inputs_are_flagged() {
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut random = |n: usize| -> u64 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 16) % n as u64
+    };
+    let dna: String = (0..20_000).map(|_| ['A', 'C', 'G', 'T'][random(4) as usize]).collect();
+    // A metagenome: each contig has its own codon usage.
+    let sense: Vec<String> = (0..64)
+        .map(|i| [i >> 4, (i >> 2) & 3, i & 3].map(|b| ['A', 'C', 'G', 'T'][b]).iter().collect::<String>())
+        .filter(|c| !["TAA", "TAG", "TGA"].contains(&c.as_str()))
+        .collect();
+    let mut metagenome = String::new();
+    for c in 0..12 {
+        let usage: Vec<&String> = (0..12).map(|_| &sense[random(61) as usize]).collect();
+        metagenome += &format!(">c{c}\n{FLANK}");
+        for _ in 0..12 {
+            metagenome += "ATG";
+            for _ in 0..250 {
+                metagenome += if random(4) == 0 { &sense[random(61) as usize] } else { usage[random(12) as usize] };
+            }
+            metagenome += "TAA";
+            metagenome += FLANK;
+        }
+        metagenome += "\n";
+    }
+    let genome = format!(">g\n{}\n", random_genome(35, false));
+
+    let dir = std::env::temp_dir().join(format!("startle-test-odd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.fa");
+    for (fasta, expected) in [
+        (format!(">random\n{dna}\n"), Some("weak_coding_model")),
+        (metagenome, Some("not_one_genome")),
+        (format!(">gap\n{}\n", "N".repeat(1000)), Some("no_genes")),
+        (">short\nACGT\n".to_string(), Some("no_genes")),
+        (genome, None),
+    ] {
+        std::fs::write(&input, fasta).unwrap();
+        for command in [&["predict"][..], &["prodigal", "-f", "gff"]] {
+            for quiet in [false, true] {
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_startle"));
+                cmd.args(command).args(["-i", input.to_str().unwrap()]);
+                if quiet {
+                    cmd.arg("-q");
+                }
+                let out = cmd.output().unwrap();
+                let (gff, err) = (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap());
+                assert!(out.status.success(), "{command:?} {expected:?}: {err}");
+                match expected {
+                    Some(flag) => {
+                        assert!(gff.contains(&format!("# startle: flag {flag}: ")), "{command:?} {flag}: {err}");
+                        assert_eq!(err.contains(&format!("startle: warning: flag {flag}: ")), !quiet, "{flag}: {err}");
+                    }
+                    None => assert!(!gff.contains("# startle: flag") && err.is_empty(), "{command:?}: {err}"),
+                }
+            }
+        }
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

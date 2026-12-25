@@ -211,6 +211,10 @@ pub struct Prediction {
     pub rounds: Vec<Round>,
     pub model: Option<TrainedModel>,
     pub heterogeneity: Option<crate::heterogeneity::Heterogeneity>,
+    /// After self-training on a whole input: how well the coding model predicts
+    /// the genes left out of it ([`HexamerCounts::held_out_llr`]). If not
+    /// positive, there was nothing to learn from and the calls are unreliable.
+    pub held_out_llr: Option<f64>,
 }
 
 /// Options for multi-contig genomics mode ([`predict_with_options`]).
@@ -1199,7 +1203,7 @@ where
             break;
         }
     }
-    (Prediction { genes, rounds, model: last_trained, heterogeneity: None }, prev_scores, seed)
+    (Prediction { genes, rounds, model: last_trained, heterogeneity: None, held_out_llr: None }, prev_scores, seed)
 }
 
 /// Universal codon-position frame score for seeding self-training.
@@ -1300,6 +1304,19 @@ pub fn predict_with_options(
             .collect()
     };
     let (mut pred, mut prev_scores, seed) = self_train_state(&mut prepared, code, seed, features, max_rounds, predict_contig);
+    pred.held_out_llr = pred.model.as_ref().map(|m| {
+        let bodies: Vec<(&Encoded, usize, usize)> = prepared
+            .iter()
+            .zip(&pred.genes)
+            .flat_map(|(p, gs)| {
+                gs.iter().map(|s| {
+                    let (a, b) = strand_span(&s.gene, p.seq.len());
+                    (p.strand_seq(s.gene.strand), a, if s.gene.partial_3p { b } else { b - 3 })
+                })
+            })
+            .collect();
+        m.hexamers.held_out_llr(&bodies, code)
+    });
     if !(opts.check_contigs || opts.adapt_contigs) || prepared.len() < 2 {
         return pred;
     }
@@ -2137,7 +2154,7 @@ pub fn predict_with_model_closed(contigs: &[&[u8]], trained: &TrainedModel, clos
             predict_contig(p, &model, &mut start_scores)
         })
         .collect();
-    Ok(Prediction { genes, rounds: Vec::new(), model: Some(trained.clone()), heterogeneity: None })
+    Ok(Prediction { genes, rounds: Vec::new(), model: Some(trained.clone()), heterogeneity: None, held_out_llr: None })
 }
 
 /// Oracle-stop prediction using a pre-trained [`TrainedModel`] directly (no
@@ -2193,7 +2210,7 @@ pub fn predict_at_stops_with_model(
             gs
         })
         .collect();
-    Ok((Prediction { genes, rounds: Vec::new(), model: Some(trained.clone()), heterogeneity: None }, missing))
+    Ok((Prediction { genes, rounds: Vec::new(), model: Some(trained.clone()), heterogeneity: None, held_out_llr: None }, missing))
 }
 
 /// Oracle-stop mode: one gene per given stop (`stops[i]` for `contigs[i]`),

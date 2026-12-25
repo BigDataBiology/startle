@@ -27,5 +27,6 @@ For a set of \alpha and \beta values, the result is given by maximizing the obje
 - It should be able to produce output in Prodigal-compatible ways so that it can be dropped in as a replacement
 - It should be able to read and write compressed outputs (gzip/bzip/xz/zstd)
 - It should be able to handle directories of input files (like checkM does)
+- It should be very robust in large-scale use: one odd input must not stop a run, but anything unusual should be flagged aggressively
 - It should have bindings for Python (and potentially other languages)
 - It should have a WASM version so we can run it in the browser

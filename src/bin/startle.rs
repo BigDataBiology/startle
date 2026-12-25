@@ -461,31 +461,17 @@ fn run_predict(args: PredictArgs) -> Result<()> {
         }
     }
 
-    let mut flags = calls.flags;
-    if let Some(het) = &calls.heterogeneity {
-        let n_disc = het.contigs.iter().filter(|c| c.p_discordant > 0.5).count();
-        let n_adapt = het.contigs.iter().filter(|c| c.adapted).count();
-        if het.genome_log_bf > 0.0 && n_disc > 0 {
-            flags.push((
-                "heterogeneous_contigs".to_string(),
-                format!(
-                    "{n_disc}/{} contigs ({:.1}% of bases) do not match the bulk genome model \
-                     (genome log-BF {:+.1}, {n_adapt} adapted)",
-                    het.contigs.len(),
-                    100.0 * het.discordant_base_share,
-                    het.genome_log_bf,
-                ),
-            ));
-        }
-        if let Some(path) = &args.contig_stats {
-            write_contig_stats(path, &contigs, het)?;
-        }
+    if let (Some(path), Some(het)) = (&args.contig_stats, &calls.heterogeneity) {
+        write_contig_stats(path, &contigs, het)?;
     }
 
+    let mut flags = all_flags(&calls);
+    if stops.is_some() {
+        // The genes to call were given: stops without one are warned about below.
+        flags.retain(|(name, _)| name != "no_genes");
+    }
     if !args.quiet {
-        for (name, msg) in &flags {
-            eprintln!("startle: warning: flag {name}: {msg}");
-        }
+        warn_flags(&flags);
     }
 
     // Write GFF if explicitly requested OR if no other output flag was given.
@@ -599,10 +585,9 @@ fn run_prodigal(args: ProdigalArgs) -> Result<()> {
         return Ok(());
     }
 
+    let flags = all_flags(&calls);
     if !args.quiet {
-        for (name, msg) in &calls.flags {
-            eprintln!("startle: warning: flag {name}: {msg}");
-        }
+        warn_flags(&flags);
     }
 
     // Coordinate output: Prodigal always writes coordinates (to `-o` or stdout).
@@ -614,7 +599,7 @@ fn run_prodigal(args: ProdigalArgs) -> Result<()> {
             for note in &calls.header_comments {
                 writeln!(out, "# startle: {note}")?;
             }
-            for (name, msg) in &calls.flags {
+            for (name, msg) in &flags {
                 writeln!(out, "# startle: flag {name}: {msg}")?;
             }
             for (i, c) in contigs.iter().enumerate() {
@@ -644,6 +629,63 @@ fn run_prodigal(args: ProdigalArgs) -> Result<()> {
         write_fna(fna_path, &contigs, &calls.genes)?;
     }
     Ok(())
+}
+
+/// The flags of a run: what is unusual about the input or its calls, each with
+/// a name (for scripts) and a message. They never stop a run: with many genomes,
+/// one odd input must not lose the others, but nor should it go unnoticed.
+fn all_flags(calls: &Calls) -> Vec<(String, String)> {
+    let mut flags = calls.flags.clone();
+    let mut flag = |name: &str, msg: String| flags.push((name.to_string(), msg));
+    if calls.genes.iter().all(Vec::is_empty) {
+        flag("no_genes", "no genes were found".to_string());
+    }
+    if let Some(het) = &calls.heterogeneity {
+        let n_disc = het.contigs.iter().filter(|c| c.p_discordant > 0.5).count();
+        let n_adapt = het.contigs.iter().filter(|c| c.adapted).count();
+        if het.genome_log_bf > 0.0 && n_disc > 0 {
+            flag(
+                "heterogeneous_contigs",
+                format!(
+                    "{n_disc}/{} contigs ({:.1}% of bases) do not match the bulk genome model \
+                     (genome log-BF {:+.1}, {n_adapt} adapted)",
+                    het.contigs.len(),
+                    100.0 * het.discordant_base_share,
+                    het.genome_log_bf,
+                ),
+            );
+            if het.discordant_base_share > 0.5 {
+                flag(
+                    "not_one_genome",
+                    "most of the input does not match the one genome model learned from it: for a \
+                     metagenome, use metagenomic mode (`predict --meta`, `prodigal -p meta`)"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    flags
+}
+
+fn warn_flags(flags: &[(String, String)]) {
+    for (name, msg) in flags {
+        eprintln!("startle: warning: flag {name}: {msg}");
+    }
+}
+
+/// Flag a self-trained coding model that does not predict its own genes.
+fn weak_model_flag(prediction: &predict::Prediction, seqs: &[&[u8]]) -> Option<(String, String)> {
+    let genes: usize = prediction.genes.iter().map(Vec::len).sum();
+    let llr = prediction.held_out_llr.filter(|&llr| genes > 0 && llr <= 0.0)?;
+    Some((
+        "weak_coding_model".to_string(),
+        format!(
+            "the {genes} genes found in {} bp do not support each other (held-out log-likelihood ratio \
+             {llr:.1}): too little sequence to learn from, or not a microbial genome; calls are \
+             unreliable. For short sequences, metagenomic mode does not need to learn a model",
+            seqs.iter().map(|s| s.len()).sum::<usize>(),
+        ),
+    ))
 }
 
 fn run_bank(args: BankArgs) -> Result<()> {
@@ -899,6 +941,7 @@ fn call_genes(
                 Some(given) => predict::predict_at_stops(seqs, code, given, features, max_rounds),
             };
             Calls {
+                flags: weak_model_flag(&prediction, seqs).into_iter().collect(),
                 genes: prediction.genes.into_iter().map(unscored).collect(),
                 contig_tables: vec![table; seqs.len()],
                 missing,
@@ -906,7 +949,6 @@ fn call_genes(
                 model: prediction.model,
                 heterogeneity: prediction.heterogeneity,
                 header_comments: vec![],
-                flags: vec![],
             }
         }
     }

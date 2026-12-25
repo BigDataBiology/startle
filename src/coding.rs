@@ -275,6 +275,45 @@ impl HexamerCounts {
         }
     }
 
+    /// How well the coding chain learned from `genes` predicts genes it has not
+    /// seen: over all genes (sequence, begin and body end, in strand
+    /// coordinates), the log-likelihood ratio of a gene's codon transitions
+    /// under the chain counted from the *other* genes, against these
+    /// background counts. Both chains are conditional on sense codons, as
+    /// being stop-free would favour any ORF, and have [`Self::model`]'s
+    /// pseudocounts. Not positive: the genes say nothing about each other,
+    /// because they are too few to learn from or are not genes.
+    pub fn held_out_llr(&self, genes: &[(&Encoded, usize, usize)], code: &GeneticCode) -> f64 {
+        let mut all = HexamerCounts::new();
+        for &(seq, a, b) in genes {
+            all.add_coding_encoded(seq, a, b);
+        }
+        let sense: Vec<usize> = (0..64).filter(|&c| !code.is_stop(c)).collect();
+        let row = |counts: &[u64], c: usize| sense.iter().map(|&d| counts[(c << 6) | d]).sum::<u64>();
+        let n_sense = sense.len() as f64;
+        let coding_rows: Vec<u64> = (0..64).map(|c| row(&all.coding, c)).collect();
+        let background_rows: Vec<u64> = (0..64).map(|c| row(&self.background, c)).collect();
+        let mut hexamers = Vec::new();
+        let mut llr = 0.0;
+        for &(seq, a, b) in genes {
+            hexamers.clear();
+            hexamers.extend(
+                (a..b).step_by(3).take_while(|i| i + 6 <= b).filter_map(|i| seq.hexamer(i)).filter(|h| !code.is_stop(h & 63) && !code.is_stop(h >> 6)),
+            );
+            hexamers.sort_unstable();
+            for same_codon in hexamers.chunk_by(|x, y| x >> 6 == y >> 6) {
+                let c = same_codon[0] >> 6;
+                let ln_rows = fast_ln((background_rows[c] as f64 + n_sense) / ((coding_rows[c] - same_codon.len() as u64) as f64 + n_sense));
+                for same in same_codon.chunk_by(|x, y| x == y) {
+                    let (h, n) = (same[0], same.len() as u64);
+                    let ln_counts = fast_ln(((all.coding[h] - n) as f64 + 1.0) / (self.background[h] as f64 + 1.0));
+                    llr += n as f64 * (ln_counts + ln_rows);
+                }
+            }
+        }
+        llr
+    }
+
     /// Hexamers counted as coding so far.
     pub fn n_coding(&self) -> u64 {
         self.coding.iter().sum()
@@ -1470,6 +1509,42 @@ impl CodingModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Against the definition, gene by gene: count the others, normalize over
+    /// sense codons, sum the gene's log ratios.
+    #[test]
+    fn held_out_llr_leaves_each_gene_out() {
+        let code = GeneticCode::new(11).unwrap();
+        let genes: Vec<Encoded> = [&b"ATGGCTGCTAAAGCTGCTAAAGCT"[..], b"ATGGCTGCTAAAAAAGCTNCTGCTGCT", b"GTGAAAGCTGCTTAAGCTAAA", b"ATG"]
+            .iter()
+            .map(|s| Encoded::new(s))
+            .collect();
+        let mut bg = HexamerCounts::new();
+        bg.add_background(b"ATGGCTGCTAAAGCTGCTAAAGCTTTGACCATTTAAGCGAGCAAATTT");
+        let spans: Vec<(&Encoded, usize, usize)> = genes.iter().map(|g| (g, 0, g.bases.len())).collect();
+
+        let transitions = |g: &Encoded| -> Vec<(usize, usize)> {
+            let codons: Vec<Option<usize>> = (0..g.bases.len() / 3).map(|k| g.codon(3 * k)).collect();
+            codons.windows(2).filter_map(|w| Some((w[0]?, w[1]?))).filter(|&(a, b)| !code.is_stop(a) && !code.is_stop(b)).collect()
+        };
+        let mut expected = 0.0;
+        for (i, g) in genes.iter().enumerate() {
+            let others: Vec<(usize, usize)> =
+                genes.iter().enumerate().filter(|&(j, _)| j != i).flat_map(|(_, o)| transitions(o)).collect();
+            for (a, b) in transitions(g) {
+                let n_ab = others.iter().filter(|&&t| t == (a, b)).count() as f64;
+                let n_a = others.iter().filter(|t| t.0 == a).count() as f64;
+                let b_a: u64 = (0..64).filter(|&d| !code.is_stop(d)).map(|d| bg.background[(a << 6) | d]).sum();
+                let p = (n_ab + 1.0) / (n_a + 61.0);
+                let q = (bg.background[(a << 6) | b] as f64 + 1.0) / (b_a as f64 + 61.0);
+                expected += (p / q).ln();
+            }
+        }
+        let got = bg.held_out_llr(&spans, &code);
+        assert!((got - expected).abs() < 1e-6, "{got} {expected}");
+        assert_eq!(bg.held_out_llr(&[], &code), 0.0);
+        assert_eq!(bg.held_out_llr(&spans[3..], &code), 0.0, "one codon has no transition");
+    }
 
     #[test]
     fn hexamer_indices() {
