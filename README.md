@@ -60,7 +60,7 @@ startle bank info models.bank.gz
 `startle --version` prints the version and the git commit startle was built from, with `-dirty` added if the source had uncommitted changes:
 
 ```
-startle 0.1.0 (git revision: a141d24...)
+startle 0.3.1 (git revision: a141d24...)
 ```
 
 With `--require-version`, any command fails before doing anything unless it is run by exactly that startle, given as a version or as a commit ID (at least 7 digits):
@@ -70,7 +70,7 @@ startle predict --require-version 0.3.1 genome.fna.gz -o genes.gff
 startle predict --require-version a141d24 genome.fna.gz -o genes.gff
 ```
 
-Builds with uncommitted changes always fail this check. Builds from a git checkout, a GitHub source archive or a published crate know their commit; others print `unknown`, and only a version can be required of them.
+Development versions end in `-dev`: `0.3.1-dev` is not accepted as `0.3.1`. Builds with uncommitted changes always fail this check. Builds from a git checkout, a GitHub source archive or a published crate know their commit; others print `unknown`, and only a version can be required of them.
 
 ### `startle predict` options
 

@@ -54,6 +54,10 @@ GitHub Actions (`.github/workflows/`):
   x86-64) and macOS, and attaches `.tar.gz` archives with SHA-256 files to a
   **draft** release, to be published by hand. Run by hand, it only builds.
   It has never run yet (no tag exists): run it by hand before the first tag.
+  Between releases the version ends in `-dev`, so that `--require-version
+  X.Y.Z` accepts only the release. To release: drop `-dev` (in `Cargo.toml`,
+  `Cargo.lock` and `fuzz/Cargo.lock`), commit, tag that commit, then commit
+  the next version with `-dev`.
 - `fuzz.yml`: weekly, 10 minutes per fuzz target.
 
 The code is not rustfmt-formatted and CI does not check fmt, so don't reformat
