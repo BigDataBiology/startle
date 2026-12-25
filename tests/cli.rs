@@ -582,7 +582,8 @@ fn prodigal_subcommand_busybox_and_bank_cli() {
         .status()
         .unwrap()
         .success());
-    assert!(std::fs::read_to_string(&meta_gff).unwrap().contains("\tCDS\t"));
+    let meta = std::fs::read_to_string(&meta_gff).unwrap();
+    assert!(meta.contains("\tCDS\t") && meta.contains(";run_type=Metagenomic;"), "{meta}");
 
     // 4. Busybox argv[0] == "prodigal" symlink dispatch (including `-v`).
     #[cfg(unix)]
@@ -591,14 +592,19 @@ fn prodigal_subcommand_busybox_and_bank_cli() {
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_startle"), &link).unwrap();
         let ver = Command::new(&link).arg("-v").output().unwrap();
         assert!(ver.status.success());
-        assert!(String::from_utf8(ver.stdout).unwrap().contains(env!("CARGO_PKG_VERSION")));
+        // It must not pass for Prodigal, whatever name it is run under.
+        let honest = format!("startle {}\n", env!("CARGO_PKG_VERSION"));
+        assert_eq!(String::from_utf8(ver.stdout).unwrap(), honest);
+        let ver = Command::new(env!("CARGO_BIN_EXE_startle")).args(["prodigal", "-v"]).output().unwrap();
+        assert_eq!(String::from_utf8(ver.stdout).unwrap(), honest);
         let busy_gff = dir.join("busy.gff");
         let st = Command::new(&link)
             .args(["-q", "-i", fa.to_str().unwrap(), "-f", "gff", "-o", busy_gff.to_str().unwrap()])
             .status()
             .unwrap();
         assert!(st.success());
-        assert!(std::fs::read_to_string(&busy_gff).unwrap().contains("\tCDS\t"));
+        let gff = std::fs::read_to_string(&busy_gff).unwrap();
+        assert!(gff.contains(";transl_table=11\n") && gff.contains("\tID=1_1;"), "{gff}");
     }
 
     std::fs::remove_dir_all(&dir).unwrap();

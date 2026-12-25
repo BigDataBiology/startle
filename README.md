@@ -37,7 +37,7 @@ with rustc 1.100 runs 4–6× faster than one with 1.98 (same output).
 startle uses subcommands:
 
 - `startle predict` — modern gene-calling interface for genomes, MAGs, and metagenomes
-- `startle prodigal` — drop-in Prodigal-compatible CLI (auto-selected when invoked via a `prodigal` symlink on `PATH`)
+- `startle prodigal` — Prodigal's options and output formats (auto-selected when invoked via a `prodigal` symlink)
 - `startle bank` — build (`bank build`) or inspect (`bank info`) metagenomic model banks
 
 ```bash
@@ -47,7 +47,7 @@ startle predict genome.fna.gz -o genes.gff -a proteins.faa -d genes.fna
 # Metagenomic mode
 startle predict --meta --bank models.bank.gz -i contigs.fna.gz -o genes.gff -a proteins.faa
 
-# Drop-in Prodigal replacement (or symlink startle -> prodigal on PATH)
+# Prodigal's options and output formats (see the differences below)
 startle prodigal -i genome.fna -a proteins.faa -f gff -o genes.gff -q
 
 # Build or inspect a model bank
@@ -82,7 +82,13 @@ startle bank info models.bank.gz
 
 ### `startle prodigal` options
 
-Accepts Prodigal's flags (`-i`, `-o`, `-a`, `-d`, `-f gbk|gff|sco` [default `gbk`], `-p single|meta`, `-g 11|4|25|11,4` [default `11`], `-c`, `-m`, `-n`, `-q`, `-t`, `-v`, plus pyrodigal's `-j` and `--load-bank`). Symlinking `startle` as `prodigal` on `PATH` routes directly into `startle prodigal` (busybox-style) so downstream tools run unmodified.
+Accepts Prodigal's flags (`-i`, `-o`, `-a`, `-d`, `-f gbk|gff|sco` [default `gbk`], `-p single|meta`, `-g 11|4|25|11,4` [default `11`], `-c`, `-m`, `-n`, `-q`, `-t`, `-v`, plus pyrodigal's `-j` and `--load-bank`). Coordinates, IDs, FASTA headers and the `# Sequence Data` / `# Model Data` comments follow Prodigal's formats.
+
+A symlink named `prodigal` that points to `startle` runs `startle prodigal`, so tools that call `prodigal` can be tried with startle. It is not a complete replacement:
+
+- `-v` prints `startle <version>`, and the output names startle: tools that check for Prodigal or its version (such as Prokka) refuse to run.
+- `-p meta` needs a model bank (`STARTLE_BANK`). CheckM, CheckM2, GTDB-Tk and Prokka use this mode for genomes under 100 kb.
+- There are no scores, confidences or RBS motifs in the output, and `-s` is not implemented.
 
 Output: GFF3 with `CDS` features in 1-based inclusive coordinates that
 **include the stop codon**, with Prodigal-style `partial=XY` (the gene runs off

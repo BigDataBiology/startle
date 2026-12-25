@@ -38,7 +38,7 @@ pub use baseline::Gene;
 pub use code::{GeneticCode, SUPPORTED_TABLES};
 pub use model::{TrainedBank, TrainedModel};
 pub use orfs::{StopSite, Strand};
-pub use output::{CoordFormat, write_gbk, write_gff_genes, write_gff_header, write_nucleotides, write_proteins, write_sco};
+pub use output::{CoordFormat, write_gbk, write_gff_genes, write_gff_header, write_nucleotides, write_prodigal_gff, write_proteins, write_sco};
 
 /// One input sequence (contig, chromosome or plasmid).
 pub struct Contig {

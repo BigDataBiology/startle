@@ -161,12 +161,13 @@ pub fn write_nucleotides<W: Write>(
     Ok(())
 }
 
-/// Write Simple Coordinate Output (Prodigal `-f sco`) for one contig.
-pub fn write_sco<W: Write>(
+/// Write Prodigal's two comment lines before a contig's genes (`-f gff` and
+/// `-f sco`). Tools read the translation table from `transl_table`; `version`
+/// names startle, never Prodigal.
+fn write_data_comments<W: Write>(
     out: &mut W,
     contig: &Contig,
     seqnum: usize,
-    genes: &[Gene],
     table: u8,
     run_type: &str,
 ) -> Result<()> {
@@ -182,6 +183,51 @@ pub fn write_sco<W: Write>(
         "# Model Data: version=startle.v{};run_type={run_type};gc_cont={gc_pct:.2};transl_table={table}",
         env!("CARGO_PKG_VERSION"),
     )?;
+    Ok(())
+}
+
+/// Write one contig as Prodigal's `-f gff` does: the `# Sequence Data` and
+/// `# Model Data` comments, then `CDS` lines with IDs `<seqnum>_<n>`, as in the
+/// FASTA headers. Without the attributes startle has no values for (RBS motif,
+/// scores, confidence).
+pub fn write_prodigal_gff<W: Write>(
+    out: &mut W,
+    contig: &Contig,
+    seqnum: usize,
+    genes: &[Gene],
+    table: u8,
+    run_type: &str,
+) -> Result<()> {
+    write_data_comments(out, contig, seqnum, table, run_type)?;
+    for (i, g) in genes.iter().enumerate() {
+        let (pl, pr) = g.partial_left_right();
+        let gc = seq_gc(&gene_dna(&contig.seq, g));
+        let start_type = g.start_codon.map_or("Edge", |c| c.as_str());
+        writeln!(
+            out,
+            "{}\tstartle\tCDS\t{}\t{}\t.\t{}\t0\tID={seqnum}_{};partial={}{};start_type={start_type};gc_cont={gc:.3};",
+            contig.id,
+            g.left + 1,
+            g.right,
+            g.strand.as_str(),
+            i + 1,
+            pl as u8,
+            pr as u8,
+        )?;
+    }
+    Ok(())
+}
+
+/// Write Simple Coordinate Output (Prodigal `-f sco`) for one contig.
+pub fn write_sco<W: Write>(
+    out: &mut W,
+    contig: &Contig,
+    seqnum: usize,
+    genes: &[Gene],
+    table: u8,
+    run_type: &str,
+) -> Result<()> {
+    write_data_comments(out, contig, seqnum, table, run_type)?;
     for (i, g) in genes.iter().enumerate() {
         writeln!(out, ">{}_{}_{}_{}", i + 1, g.left + 1, g.right, g.strand.as_str())?;
     }
@@ -269,6 +315,18 @@ mod tests {
         write_sco(&mut sco, &contig, 1, &genes, 11, "Single").unwrap();
         let sco_s = String::from_utf8(sco).unwrap();
         assert!(sco_s.contains(">1_1_12_+\n>2_17_25_-\n"), "{sco_s}");
+
+        // Second contig, table 4: IDs and table must follow the arguments.
+        let mut gff = Vec::new();
+        write_prodigal_gff(&mut gff, &contig, 2, &genes, 4, "Single").unwrap();
+        let expected = format!(
+            "# Sequence Data: seqnum=2;seqlen=25;seqhdr=\"c1\"\n\
+             # Model Data: version=startle.v{};run_type=Single;gc_cont=40.00;transl_table=4\n\
+             c1\tstartle\tCDS\t1\t12\t.\t+\t0\tID=2_1;partial=00;start_type=GTG;gc_cont=0.667;\n\
+             c1\tstartle\tCDS\t17\t25\t.\t-\t0\tID=2_2;partial=00;start_type=ATG;gc_cont=0.222;\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(String::from_utf8(gff).unwrap(), expected);
 
         let mut gbk = Vec::new();
         write_gbk(&mut gbk, &contig, 1, &genes, 11, "Single").unwrap();

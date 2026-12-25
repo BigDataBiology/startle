@@ -81,10 +81,12 @@ Model variants are selected by CLI flags in one binary, not separate programs.
     `-a`/`--faa`/`--proteins`, `-d`/`--fna`/`--genes` (compressed by extension),
     `--meta`/`--bank`/`STARTLE_BANK`, `--save-model`/`--load-model`, `--stops`,
     `-c`/`--closed`, and hidden historical `--model coding-...` ablations.
-  - `startle prodigal`: drop-in Prodigal-compatible CLI (`-i`, `-o`, `-a`,
+  - `startle prodigal`: Prodigal's options and output formats (`-i`, `-o`, `-a`,
     `-d`, `-f gbk|gff|sco` [default `gbk`], `-p single|meta`, `-g 11` default,
     `-c`, `-m`, `-n`, `-q`, `-t`, `-v`, `-j`, `--load-bank`), using
-    `Features::full()`.
+    `Features::full()`. `-v` and the output must always say startle, never
+    pass for Prodigal, also through a `prodigal` symlink: tools that check for
+    Prodigal should fail.
   - `startle bank`: `build` (pool clusters into plain or deterministic `.gz`
     `startle-bank v1`) and `info`.
 - `src/output.rs`: I/O-free writers (`W: Write`) for GFF3, Prodigal-compatible

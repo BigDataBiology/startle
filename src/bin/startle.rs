@@ -114,7 +114,7 @@ struct Cli {
 enum Command {
     /// Predict genes in microbial genomes, MAGs, or metagenomes.
     Predict(PredictArgs),
-    /// Drop-in Prodigal-compatible interface (auto-selected when invoked as `prodigal`).
+    /// Prodigal-style interface: its options and output formats (auto-selected when invoked as `prodigal`).
     Prodigal(ProdigalArgs),
     /// Build or inspect metagenomic model banks (`startle-bank v1`).
     Bank(BankArgs),
@@ -229,9 +229,10 @@ enum ProdigalMode {
     Meta,
 }
 
-/// Drop-in Prodigal-compatible CLI (invoked directly when `argv[0]` is `prodigal`).
+/// Prodigal-style interface: its options and output formats (auto-selected when invoked as `prodigal`).
+// `display_name`: `-v` must say startle, also when invoked as `prodigal`.
 #[derive(Parser)]
-#[command(name = "prodigal", version, disable_version_flag = true)]
+#[command(name = "prodigal", display_name = "startle", version, disable_version_flag = true)]
 struct ProdigalArgs {
     /// Write protein translations to the selected file.
     #[arg(short = 'a', value_name = "TRANS_FILE")]
@@ -605,7 +606,8 @@ fn run_prodigal(args: ProdigalArgs) -> Result<()> {
                 writeln!(out, "# startle: flag {name}: {msg}")?;
             }
             for (i, c) in contigs.iter().enumerate() {
-                startle::write_gff_genes(&mut out, &c.id, &calls.genes[i])?;
+                let tbl = calls.contig_tables.get(i).copied().unwrap_or(11);
+                startle::write_prodigal_gff(&mut out, c, i + 1, &calls.genes[i], tbl, run_type)?;
             }
         }
         CoordFormat::Sco => {
