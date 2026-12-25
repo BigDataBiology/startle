@@ -356,6 +356,8 @@ fn main() -> Result<()> {
 /// and optional diagnostics.
 struct Calls {
     genes: Vec<Vec<Gene>>,
+    /// The score of each gene (None: the baselines have no scores).
+    scores: Option<Vec<Vec<f64>>>,
     contig_tables: Vec<u8>,
     missing: Vec<Vec<StopSite>>,
     rounds: Vec<predict::Round>,
@@ -405,8 +407,10 @@ fn run_predict(args: PredictArgs, warnings_are_errors: bool) -> Result<()> {
             None => (predict::predict_with_model_closed(&seqs, &loaded, args.closed)?, vec![]),
             Some(given) => predict::predict_at_stops_with_model(&seqs, given, &loaded)?,
         };
+        let (genes, scores) = split_scores(prediction.genes);
         Calls {
-            genes: prediction.genes.into_iter().map(unscored).collect(),
+            genes,
+            scores: Some(scores),
             contig_tables: vec![table; contigs.len()],
             missing,
             rounds: vec![],
@@ -493,7 +497,7 @@ fn run_predict(args: PredictArgs, warnings_are_errors: bool) -> Result<()> {
             writeln!(out, "# startle: flag {name}: {msg}")?;
         }
         for (i, c) in contigs.iter().enumerate() {
-            startle::write_gff_genes(&mut out, &c.id, &calls.genes[i])?;
+            startle::write_gff_genes(&mut out, &c.id, &calls.genes[i], calls.contig_scores(i))?;
         }
         out.finish()?;
     }
@@ -541,8 +545,10 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
                 let loaded = startle::load_model(tpath)?;
                 let table = loaded.table;
                 let pred = predict::predict_with_model_closed(&seqs, &loaded, args.closed)?;
+                let (genes, scores) = split_scores(pred.genes);
                 let calls = Calls {
-                    genes: pred.genes.into_iter().map(unscored).collect(),
+                    genes,
+                    scores: Some(scores),
                     contig_tables: vec![table; contigs.len()],
                     missing: vec![],
                     rounds: vec![],
@@ -604,7 +610,7 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
             }
             for (i, c) in contigs.iter().enumerate() {
                 let tbl = calls.contig_tables.get(i).copied().unwrap_or(11);
-                startle::write_prodigal_gff(&mut out, c, i + 1, &calls.genes[i], tbl, run_type)?;
+                startle::write_prodigal_gff(&mut out, c, i + 1, &calls.genes[i], calls.contig_scores(i), tbl, run_type)?;
             }
         }
         CoordFormat::Sco => {
@@ -616,7 +622,7 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
         CoordFormat::Gbk => {
             for (i, c) in contigs.iter().enumerate() {
                 let tbl = calls.contig_tables.get(i).copied().unwrap_or(11);
-                startle::write_gbk(&mut out, c, i + 1, &calls.genes[i], tbl, run_type)?;
+                startle::write_gbk(&mut out, c, i + 1, &calls.genes[i], calls.contig_scores(i), tbl, run_type)?;
             }
         }
     }
@@ -629,6 +635,13 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
         write_fna(fna_path, &contigs, &calls.genes)?;
     }
     Ok(())
+}
+
+impl Calls {
+    /// The scores of the genes of contig `i`, if there are any.
+    fn contig_scores(&self, i: usize) -> Option<&[f64]> {
+        self.scores.as_ref().map(|s| s[i].as_slice())
+    }
 }
 
 /// The flags of a run: what is unusual about the input or its calls (see
@@ -852,8 +865,10 @@ fn run_bank_mode(
         }
     }
     let contig_tables = choices.iter().map(|ch| ch.table).collect();
+    let (genes, scores) = split_scores(pred_genes);
     Ok(Calls {
-        genes: pred_genes.into_iter().map(unscored).collect(),
+        genes,
+        scores: Some(scores),
         contig_tables,
         missing: vec![],
         rounds: vec![],
@@ -941,6 +956,7 @@ fn call_genes(
             };
             Calls {
                 genes,
+                scores: None,
                 contig_tables: vec![table; seqs.len()],
                 missing,
                 rounds: vec![],
@@ -956,9 +972,12 @@ fn call_genes(
                 None => (predict::predict_with_options(seqs, code, features, max_rounds, gopts), vec![]),
                 Some(given) => predict::predict_at_stops(seqs, code, given, features, max_rounds),
             };
+            let flags = weak_model_flag(&prediction, seqs).into_iter().collect();
+            let (genes, scores) = split_scores(prediction.genes);
             Calls {
-                flags: weak_model_flag(&prediction, seqs).into_iter().collect(),
-                genes: prediction.genes.into_iter().map(unscored).collect(),
+                flags,
+                genes,
+                scores: Some(scores),
                 contig_tables: vec![table; seqs.len()],
                 missing,
                 rounds: prediction.rounds,
@@ -1119,6 +1138,7 @@ fn describe_beta(b: &startle::adjacency::Adjacency) -> String {
     }
 }
 
-fn unscored(genes: Vec<predict::Scored>) -> Vec<Gene> {
-    genes.into_iter().map(|s| s.gene).collect()
+/// The genes of each contig and their scores, apart.
+fn split_scores(contigs: Vec<Vec<predict::Scored>>) -> (Vec<Vec<Gene>>, Vec<Vec<f64>>) {
+    contigs.into_iter().map(|genes| genes.into_iter().map(|s| (s.gene, s.score)).unzip()).unzip()
 }

@@ -229,7 +229,7 @@ mod tests {
 
     #[test]
     fn gff_lines() {
-        let genes = vec![
+        let genes = [
             Gene { strand: Strand::Forward, left: 0, right: 90, partial_5p: true, partial_3p: false, start_codon: None },
             Gene { strand: Strand::Reverse, left: 100, right: 190, partial_5p: true, partial_3p: false, start_codon: None },
             Gene {
@@ -242,13 +242,14 @@ mod tests {
             },
         ];
         let mut buf = Vec::new();
-        write_gff_genes(&mut buf, "c", &genes).unwrap();
+        write_gff_genes(&mut buf, "c", &genes[..2], None).unwrap();
+        write_gff_genes(&mut buf, "d", &genes[2..], Some(&[-1.5])).unwrap();
         let text = String::from_utf8(buf).unwrap();
         assert_eq!(
             text,
             "c\tstartle\tCDS\t1\t90\t.\t+\t0\tID=c_1;partial=10;start_type=Edge\n\
              c\tstartle\tCDS\t101\t190\t.\t-\t0\tID=c_2;partial=01;start_type=Edge\n\
-             c\tstartle\tCDS\t201\t302\t.\t-\t0\tID=c_3;partial=10;start_type=GTG\n"
+             d\tstartle\tCDS\t201\t302\t-1.50\t-\t0\tID=d_1;partial=10;start_type=GTG\n"
         );
     }
 

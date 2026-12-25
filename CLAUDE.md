@@ -69,7 +69,13 @@ GFF3 with `CDS` features in 1-based inclusive contig coordinates **including
 the stop codon**, and a Prodigal-style `partial=XY` attribute (X/Y: the gene
 runs off the left/right contig edge; gaps count as edges), plus `ID`
 (`<contig>_<n>`) and `start_type` (`ATG`/`GTG`/`TTG`, or `Edge` for 5'-partial
-genes). Other tools parse this, so keep it stable.
+genes). Column 6 is the gene's score (`predict::Scored`, the α of the last
+round's model in nats, two decimals; `.` for the baselines); `startle
+prodigal` also writes it as `score=`, as Prodigal does, but no `conf`: the
+score is not calibrated (2–3 nats: 67% match the reference, not 92%). It ranks
+calls about as well as Prodigal's score does (false calls left when keeping
+the same number of reference genes; 23 genomes). Other tools parse this, so
+keep it stable.
 
 Model variants are selected by CLI flags in one binary, not separate programs.
 

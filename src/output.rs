@@ -66,19 +66,33 @@ pub fn write_gff_header<W: Write>(out: &mut W, contigs: &[Contig]) -> Result<()>
     Ok(())
 }
 
+/// The GFF score of gene `i`: its log-likelihood ratio
+/// ([`crate::predict::Scored`]), or `.` if the genes have no scores.
+fn gff_score(scores: Option<&[f64]>, i: usize) -> String {
+    scores.map_or_else(|| ".".to_string(), |s| format!("{:.2}", s[i]))
+}
+
+/// The `score=` attribute of gene `i` in Prodigal's formats, or nothing if the
+/// genes have no scores.
+fn score_attribute(scores: Option<&[f64]>, i: usize) -> String {
+    scores.map_or_else(String::new, |s| format!("score={:.2};", s[i]))
+}
+
 /// Write the genes of one contig as GFF3 `CDS` lines: 1-based inclusive
-/// coordinates including the stop codon, IDs `<contig>_<n>` (n from 1, in the
-/// order given) and Prodigal-style `partial=XY` and `start_type` attributes
-/// (`Edge` for 5'-partial genes).
-pub fn write_gff_genes<W: Write>(out: &mut W, contig_id: &str, genes: &[Gene]) -> Result<()> {
+/// coordinates including the stop codon, their `scores` (one per gene, if the
+/// model gives any), IDs `<contig>_<n>` (n from 1, in the order given) and
+/// Prodigal-style `partial=XY` and `start_type` attributes (`Edge` for
+/// 5'-partial genes).
+pub fn write_gff_genes<W: Write>(out: &mut W, contig_id: &str, genes: &[Gene], scores: Option<&[f64]>) -> Result<()> {
     for (i, g) in genes.iter().enumerate() {
         let (pl, pr) = g.partial_left_right();
         let start_type = g.start_codon.map_or("Edge", |c| c.as_str());
         writeln!(
             out,
-            "{contig_id}\tstartle\tCDS\t{}\t{}\t.\t{}\t0\tID={contig_id}_{};partial={}{};start_type={start_type}",
+            "{contig_id}\tstartle\tCDS\t{}\t{}\t{}\t{}\t0\tID={contig_id}_{};partial={}{};start_type={start_type}",
             g.left + 1,
             g.right,
+            gff_score(scores, i),
             g.strand.as_str(),
             i + 1,
             pl as u8,
@@ -189,13 +203,16 @@ fn write_data_comments<W: Write>(
 
 /// Write one contig as Prodigal's `-f gff` does: the `# Sequence Data` and
 /// `# Model Data` comments, then `CDS` lines with IDs `<seqnum>_<n>`, as in the
-/// FASTA headers. Without the attributes startle has no values for (RBS motif,
-/// scores, confidence).
+/// FASTA headers, and the score both in its column and as `score=`. Without
+/// the attributes startle has no values for (RBS motif, confidence, the parts
+/// of the score).
+#[allow(clippy::too_many_arguments)]
 pub fn write_prodigal_gff<W: Write>(
     out: &mut W,
     contig: &Contig,
     seqnum: usize,
     genes: &[Gene],
+    scores: Option<&[f64]>,
     table: u8,
     run_type: &str,
 ) -> Result<()> {
@@ -206,14 +223,16 @@ pub fn write_prodigal_gff<W: Write>(
         let start_type = g.start_codon.map_or("Edge", |c| c.as_str());
         writeln!(
             out,
-            "{}\tstartle\tCDS\t{}\t{}\t.\t{}\t0\tID={seqnum}_{};partial={}{};start_type={start_type};gc_cont={gc:.3};",
+            "{}\tstartle\tCDS\t{}\t{}\t{}\t{}\t0\tID={seqnum}_{};partial={}{};start_type={start_type};gc_cont={gc:.3};{}",
             contig.id,
             g.left + 1,
             g.right,
+            gff_score(scores, i),
             g.strand.as_str(),
             i + 1,
             pl as u8,
             pr as u8,
+            score_attribute(scores, i),
         )?;
     }
     Ok(())
@@ -236,12 +255,14 @@ pub fn write_sco<W: Write>(
 }
 
 /// Write minimal Prodigal-compatible GenBank feature table (Prodigal `-f gbk`)
-/// for one contig.
+/// for one contig, with the genes' `scores`, if any, as `score=`.
+#[allow(clippy::too_many_arguments)]
 pub fn write_gbk<W: Write>(
     out: &mut W,
     contig: &Contig,
     seqnum: usize,
     genes: &[Gene],
+    scores: Option<&[f64]>,
     table: u8,
     run_type: &str,
 ) -> Result<()> {
@@ -268,10 +289,11 @@ pub fn write_gbk<W: Write>(
         writeln!(out, "     CDS             {loc}")?;
         writeln!(
             out,
-            "                     /note=\"ID={seqnum}_{};partial={}{};start_type={start_type};gc_cont={gc:.3};\"",
+            "                     /note=\"ID={seqnum}_{};partial={}{};start_type={start_type};gc_cont={gc:.3};{}\"",
             i + 1,
             pl as u8,
             pr as u8,
+            score_attribute(scores, i),
         )?;
     }
     writeln!(out, "//")?;
@@ -319,18 +341,18 @@ mod tests {
 
         // Second contig, table 4: IDs and table must follow the arguments.
         let mut gff = Vec::new();
-        write_prodigal_gff(&mut gff, &contig, 2, &genes, 4, "Single").unwrap();
+        write_prodigal_gff(&mut gff, &contig, 2, &genes, Some(&[12.346, 6.0]), 4, "Single").unwrap();
         let expected = format!(
             "# Sequence Data: seqnum=2;seqlen=25;seqhdr=\"c1\"\n\
              # Model Data: version=startle.v{};run_type=Single;gc_cont=40.00;transl_table=4\n\
-             c1\tstartle\tCDS\t1\t12\t.\t+\t0\tID=2_1;partial=00;start_type=GTG;gc_cont=0.667;\n\
-             c1\tstartle\tCDS\t17\t25\t.\t-\t0\tID=2_2;partial=00;start_type=ATG;gc_cont=0.222;\n",
+             c1\tstartle\tCDS\t1\t12\t12.35\t+\t0\tID=2_1;partial=00;start_type=GTG;gc_cont=0.667;score=12.35;\n\
+             c1\tstartle\tCDS\t17\t25\t6.00\t-\t0\tID=2_2;partial=00;start_type=ATG;gc_cont=0.222;score=6.00;\n",
             env!("CARGO_PKG_VERSION")
         );
         assert_eq!(String::from_utf8(gff).unwrap(), expected);
 
         let mut gbk = Vec::new();
-        write_gbk(&mut gbk, &contig, 1, &genes, 11, "Single").unwrap();
+        write_gbk(&mut gbk, &contig, 1, &genes, None, 11, "Single").unwrap();
         let gbk_s = String::from_utf8(gbk).unwrap();
         assert!(gbk_s.contains("     CDS             1..12\n"), "{gbk_s}");
         assert!(gbk_s.contains("     CDS             complement(17..25)\n"), "{gbk_s}");

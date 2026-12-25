@@ -48,7 +48,7 @@ fn baselines_choose_different_starts() {
         let lines: Vec<_> = text.lines().filter(|l| !l.starts_with('#')).collect();
         assert_eq!(lines.len(), 1, "{model}: {text}");
         let f: Vec<_> = lines[0].split('\t').collect();
-        assert_eq!((f[0], f[2], f[6]), ("c", "CDS", "+"));
+        assert_eq!((f[0], f[2], f[5], f[6]), ("c", "CDS", ".", "+"));
         assert_eq!((f[3].parse::<usize>().unwrap(), f[4].parse::<usize>().unwrap()), (left, 201));
         assert_eq!(f[8], format!("ID=c_1;partial=00;start_type={start_type}"));
     }
@@ -689,6 +689,43 @@ fn odd_inputs_are_flagged() {
             }
         }
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Genes have scores in every mode that uses a model, the same in every format.
+#[test]
+fn gene_scores() {
+    let dir = std::env::temp_dir().join(format!("startle-test-scores-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let (fasta, model, bank) = (path("in.fa"), path("out.model"), path("test.bank"));
+    std::fs::write(&fasta, format!(">c1\n{}\n>c2\n{}\n", random_genome(35, false), random_genome(20, false))).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_startle")).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // Per gene: the score column and the attributes.
+    let genes = |gff: &str| -> Vec<(String, String)> {
+        let lines = gff.lines().filter(|l| !l.starts_with('#')).map(|l| l.split('\t').collect::<Vec<_>>());
+        lines.map(|f| (f[5].to_string(), f[8].to_string())).collect()
+    };
+    run(&["predict", "-g", "11", "-i", &fasta, "--save-model", &model]);
+    run(&["bank", "build", "-o", &bank, &model]);
+    let predicted = genes(&run(&["predict", "-g", "11", "-i", &fasta]));
+    let loaded = genes(&run(&["predict", "-i", &fasta, "--load-model", &model]));
+    let meta = genes(&run(&["predict", "-i", &fasta, "--meta", "--bank", &bank]));
+    let prodigal = genes(&run(&["prodigal", "-f", "gff", "-i", &fasta]));
+    for calls in [&predicted, &loaded, &meta, &prodigal] {
+        assert!(calls.len() >= 50, "{calls:?}");
+        assert!(calls.iter().all(|(s, _)| s.parse::<f64>().unwrap() > 0.0), "{calls:?}");
+    }
+    let scores = |calls: &[(String, String)]| calls.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>();
+    assert_eq!(scores(&predicted), scores(&prodigal));
+    assert!(prodigal.iter().all(|(s, a)| a.ends_with(&format!(";score={s};"))), "{prodigal:?}");
+    let gbk = run(&["prodigal", "-i", &fasta]);
+    let in_gbk: Vec<_> = gbk.lines().filter_map(|l| l.split_once("score=")).map(|(_, s)| s.trim_end_matches(";\"").to_string()).collect();
+    assert_eq!(in_gbk, scores(&prodigal));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

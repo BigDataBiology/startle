@@ -127,11 +127,25 @@ A symlink named `prodigal` that points to `startle` runs `startle prodigal`, so 
 
 - `-v` prints `startle <version>`, and the output names startle: tools that check for Prodigal or its version (such as Prokka) refuse to run.
 - `-p meta` needs a model bank (`STARTLE_BANK`). CheckM, CheckM2, GTDB-Tk and Prokka use this mode for genomes under 100 kb.
-- There are no scores, confidences or RBS motifs in the output, and `-s` is not implemented.
+- `score` is startle's own (see below), on another scale than Prodigal's: do not reuse a cut-off chosen for Prodigal. There are no confidences (`conf`), partial scores (`cscore`, `sscore`, ...) or RBS motifs in the output, and `-s` is not implemented.
 
 Output: GFF3 with `CDS` features in 1-based inclusive coordinates that
 **include the stop codon**, with Prodigal-style `partial=XY` (the gene runs off
-the left/right contig edge) and `start_type` attributes. Protein and nucleotide
+the left/right contig edge) and `start_type` attributes.
+
+The score (GFF column 6) says how much better the gene is explained as a gene
+than as intergenic sequence: the natural logarithm of the likelihood ratio,
+from its codons, start codon, the bases around its start, and its length. Use
+it to rank or filter the genes of one genome. It is not a probability, and it
+overstates the evidence, as it treats codons as nearly independent. On the 23
+genomes of our benchmark, 3% of the genes score 5 or less; 64% of these end at
+the stop codon of a gene in the reference annotation, against 98% of the others. Long
+genes score higher, so a high cut-off removes mostly short genes, real ones
+included. How a gene fits with its neighbours affects which genes are called,
+but is not in the score. Called genes score above zero, except with `--stops`,
+where every given stop gets a gene. The `longest` and `atg` baselines have no scores (`.`).
+
+Protein and nucleotide
 FASTA headers follow Prodigal's `>contig_N # start # end # strand # ID=...;partial=...;start_type=...;gc_cont=...` format.
 
 With `-g 11,4`, genes are called under table 11, and startle asks whether

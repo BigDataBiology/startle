@@ -385,8 +385,7 @@ Ideas not tried yet:
   (`starts.rs` still pools the other candidates): the wrong starts left are
   now mostly too short (`-mix`, verified: 74 too long, 138 too short;
   silver: 318 and 608);
-- per-gene scores in GFF column 6. The minimum length (90 bp) and the
-  score threshold (> 0) are untuned;
+- the minimum length (90 bp) and the score threshold (> 0) are untuned;
 - amino-acid entropy as a coding feature: the entropy density profile of
   an ORF's translation (each amino acid's share of the Shannon entropy of
   the composition, 20 values), as in GOODORFS (McNair et al. 2021,
@@ -1333,6 +1332,7 @@ Benchmarked across three suites:
 - Circular replicons: genes spanning the origin are not built (Prodigal
   does not build them either). Add `--circular`? The benchmark has no
   topology information, though its evaluator accepts such genes.
-- Output: GFF3 only, or also protein FASTA and per-gene score tables?
-  The downstream benchmark needs protein FASTA with Prodigal-compatible
-  headers; per-gene scores are still open.
+- Output: GFF3 with per-gene scores (α, column 6), protein FASTA with
+  Prodigal-compatible headers. Still open: calibrated confidences (α
+  overstates the evidence: 67% of calls at 2–3 nats are reference genes) and
+  how sure each start is.
