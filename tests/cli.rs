@@ -420,6 +420,16 @@ fn contig_adapt_and_stats_flag_foreign_contig() {
     assert_eq!(g1, g2, "multi-contig adaptation must be deterministic");
     assert!(g1.contains("# startle: flag heterogeneous_contigs:"), "expected heterogeneity flag in GFF:\n{g1}");
 
+    // It is a note, not a warning: not an error in strict mode.
+    let strict = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["predict", "-i", fasta.to_str().unwrap(), "-g", "11", "--warnings-are-errors"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8(strict.stderr).unwrap();
+    assert!(strict.status.success(), "{err}");
+    assert_eq!(String::from_utf8(strict.stdout).unwrap(), g1);
+    assert!(err.contains("startle: note: flag heterogeneous_contigs: ") && !err.contains("warning"), "{err}");
+
     // --no-contig-adapt disables flagging and adaptation.
     let gff3 = dir.join("out3.gff");
     let s3 = Command::new(env!("CARGO_BIN_EXE_startle"))

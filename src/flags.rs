@@ -9,6 +9,15 @@ use crate::Contig;
 
 pub type Flag = (String, String);
 
+/// Flags that are notes, not warnings: common in ordinary genomes, and startle
+/// already deals with them. `--warnings-are-errors` ignores them.
+const NOTES: &[&str] = &["heterogeneous_contigs"];
+
+/// Whether a flag is only a note, not a warning.
+pub fn is_note(flag: &Flag) -> bool {
+    NOTES.contains(&flag.0.as_str())
+}
+
 /// Flags for the sequences of one input.
 pub fn input_flags(contigs: &[Contig]) -> Vec<Flag> {
     let mut flags = Vec::new();

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use startle::baseline::{self, Gene, StartRule};
-use startle::flags::{Flag, input_flags};
+use startle::flags::{Flag, input_flags, is_note};
 use startle::output::CoordFormat;
 use startle::version::LONG_VERSION;
 use startle::{Contig, GeneticCode, StopSite, TrainedBank, TrainedModel, predict};
@@ -113,7 +113,8 @@ struct Cli {
     /// (at least 7 digits). Builds with uncommitted changes always fail.
     #[arg(long, global = true, value_name = "VERSION|COMMIT")]
     require_version: Option<String>,
-    /// Fail, without writing any output, if there is any warning (including any flag).
+    /// Fail, without writing any output, if there is any warning. Flags are warnings, except
+    /// `heterogeneous_contigs`, which is a note.
     #[arg(long, global = true)]
     warnings_are_errors: bool,
     #[command(subcommand)]
@@ -461,9 +462,8 @@ fn run_predict(args: PredictArgs, warnings_are_errors: bool) -> Result<()> {
         // The genes to call were given: there are warnings for stops without one.
         flags.retain(|(name, _)| name != "no_genes");
     }
-    let mut warnings = flag_warnings(&flags);
-    warnings.extend(unmatched_stop_warnings(&contigs, &calls.missing, &calls.contig_tables, stops.as_ref()));
-    report_warnings(&warnings, args.quiet, warnings_are_errors)?;
+    let stop_warnings = unmatched_stop_warnings(&contigs, &calls.missing, &calls.contig_tables, stops.as_ref());
+    report_warnings(&flags, stop_warnings, args.quiet, warnings_are_errors)?;
 
     if let Some(path) = &args.save_model {
         let mut trained = calls
@@ -581,7 +581,7 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
     };
 
     let flags = all_flags(&contigs, &calls);
-    report_warnings(&flag_warnings(&flags), args.quiet, warnings_are_errors)?;
+    report_warnings(&flags, Vec::new(), args.quiet, warnings_are_errors)?;
 
     if let Some((path, trained)) = &to_save {
         startle::save_model(trained, path)?;
@@ -668,19 +668,22 @@ fn all_flags(contigs: &[Contig], calls: &Calls) -> Vec<Flag> {
     flags
 }
 
-fn flag_warnings(flags: &[Flag]) -> Vec<String> {
-    flags.iter().map(|(name, msg)| format!("flag {name}: {msg}")).collect()
-}
-
-/// Print warnings to stderr (unless `quiet`), or fail if they are errors. To be
-/// called before any output is written.
-fn report_warnings(warnings: &[String], quiet: bool, are_errors: bool) -> Result<()> {
+/// Print flags and other warnings to stderr (unless `quiet`), or fail if there
+/// are warnings and they are errors (notes never are). To be called before any
+/// output is written.
+fn report_warnings(flags: &[Flag], other: Vec<String>, quiet: bool, are_errors: bool) -> Result<()> {
+    let (notes, warnings): (Vec<&Flag>, Vec<&Flag>) = flags.iter().partition(|f| is_note(f));
+    let text = |(name, msg): &Flag| format!("flag {name}: {msg}");
+    let warnings: Vec<String> = warnings.into_iter().map(text).chain(other).collect();
     if are_errors && !warnings.is_empty() {
         bail!("no output written, because of --warnings-are-errors:\n  {}", warnings.join("\n  "));
     }
     if !quiet {
         for w in warnings {
             eprintln!("startle: warning: {w}");
+        }
+        for n in notes {
+            eprintln!("startle: note: {}", text(n));
         }
     }
     Ok(())

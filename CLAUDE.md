@@ -104,7 +104,9 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   contigs (240 SPIRE MAGs: at most 14%; the 23 reference genomes in 5 kb pieces:
   77%; equal mixtures of 2–3 species: 13–41%, so missed).
   All warnings go through `report_warnings`, before any output is written, as
-  `--warnings-are-errors` must leave none.
+  `--warnings-are-errors` must leave none. `heterogeneous_contigs` is a note
+  (`flags::is_note`), not a warning: it fires on 5 of the 7 multi-contig
+  reference genomes (all plasmids) and on 81 of 240 SPIRE MAGs.
 - `build.rs`, `src/version.rs`: the git commit in `--version` (and `-dirty`,
   if a tracked file has changes) and `--require-version` (global option,
   checked before anything else). The commit comes from the checkout, else from

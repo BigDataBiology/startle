@@ -68,10 +68,10 @@ startle does not stop at an odd input: it calls what genes it can and flags what
 | `no_genes` | no genes were found |
 | `weak_coding_model` | the genes found do not support each other: the coding model learned from all the others does not predict a gene better than background sequence does. The input is too short to learn from (most genomes need 30–50 kb, some up to 100 kb), or is not a microbial genome; do not rely on the calls |
 | `not_one_genome` | most of the input does not match the one genome model learned from it: probably a metagenome, which needs `--meta`. Mixtures of a few species may only get `heterogeneous_contigs` |
-| `heterogeneous_contigs` | some contigs do not match the genome's model, e.g. divergent plasmids or contamination in a MAG. The model is refitted without them, and adapted to each of them, unless `--no-contig-adapt` is set |
+| `heterogeneous_contigs` | (a note, not a warning) some contigs do not match the genome's model, e.g. divergent plasmids or contamination in a MAG. The model is refitted without them, and adapted to each of them, unless `--no-contig-adapt` is set |
 | `mixed_code` | from `-g 11,4`: part of the genome seems to read TGA as an amino acid (see below) |
 
-With `--warnings-are-errors`, any warning, flags included, makes startle fail before it writes any output. This is strict: `heterogeneous_contigs` is common in ordinary genomes and MAGs. Inputs that cannot be read (not FASTA, or a truncated compressed file) are always errors.
+With `--warnings-are-errors`, any warning, flags included, makes startle fail before it writes any output. The exception is `heterogeneous_contigs`: it is common in ordinary genomes with plasmids and in MAGs, and startle adapts to those contigs, so it is only a note (`startle: note:` on stderr) and never makes startle fail. A contaminated MAG or a mixture of a few species can therefore pass; look for this flag in the GFF if that matters to you. Inputs that cannot be read (not FASTA, or a truncated compressed file) are always errors.
 
 The `gbk` and `sco` formats of `startle prodigal` have no place for flags: there they are only on stderr.
 
@@ -116,7 +116,7 @@ Development versions end in `-dev`: `0.3.1-dev` is not accepted as `0.3.1`. Buil
 | `--model-comment` | optional provenance comment stored in `--save-model` (defaults to `genome=<input>`) |
 | `--load-model` | predict directly using a saved `startle-model v1` file (skips self-training) |
 | `--require-version` | fail unless this is the given version or commit (see Reproducibility) |
-| `--warnings-are-errors` | fail, without writing any output, if there is any warning (see Flags) |
+| `--warnings-are-errors` | fail, without writing any output, if there is any warning (all flags but `heterogeneous_contigs`; see Flags) |
 | `-v`, `--verbose` / `-q`, `--quiet` | print training/heterogeneity/bank diagnostics to stderr, or suppress warnings |
 
 ### `startle prodigal` options
