@@ -142,7 +142,7 @@ impl TwoClassTables {
             down_pairs: [[0.0; 25]; DOWN / 2],
             down_last: [0.0; 5],
         });
-        for p in 0..(UP / 2) {
+        for (p, pairs) in t.up_pairs.iter_mut().enumerate() {
             let k0 = 2 * p;
             let k1 = k0 + 1;
             let mut s0 = [[0.0f64; 2]; 5];
@@ -153,11 +153,11 @@ impl TwoClassTables {
             }
             for (b0, v0) in s0.iter().enumerate() {
                 for (b1, v1) in s1.iter().enumerate() {
-                    t.up_pairs[p][b0 * 5 + b1] = [v0[0] + v1[0], v0[1] + v1[1]];
+                    pairs[b0 * 5 + b1] = [v0[0] + v1[0], v0[1] + v1[1]];
                 }
             }
         }
-        for p in 0..(DOWN / 2) {
+        for (p, pairs) in t.down_pairs.iter_mut().enumerate() {
             let k0 = UP + 2 * p;
             let k1 = k0 + 1;
             let mut s0 = [0.0f64; 5];
@@ -166,7 +166,7 @@ impl TwoClassTables {
             s1[..4].copy_from_slice(&w[k1]);
             for (b0, &v0) in s0.iter().enumerate() {
                 for (b1, &v1) in s1.iter().enumerate() {
-                    t.down_pairs[p][b0 * 5 + b1] = v0 + v1;
+                    pairs[b0 * 5 + b1] = v0 + v1;
                 }
             }
         }
