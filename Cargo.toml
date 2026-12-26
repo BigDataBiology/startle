@@ -10,6 +10,7 @@ description = "A gene predictor for microbial genomes"
 anyhow = "1.0.105"
 bzip2 = "0.6.1"
 clap = { version = "4.6.10", features = ["derive"] }
+clap_complete = "4.6"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "encoder", "optimization", "xz"] }
 needletail = { version = "0.7.4", default-features = false, features = ["flate2"] }

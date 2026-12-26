@@ -39,6 +39,7 @@ startle uses subcommands:
 - `startle predict` — modern gene-calling interface for genomes, MAGs, and metagenomes
 - `startle prodigal` — Prodigal's options and output formats (auto-selected when invoked via a `prodigal` symlink)
 - `startle bank` — build (`bank build`) or inspect (`bank info`) metagenomic model banks
+- `startle completions` — print a shell completion script (see below)
 
 ```bash
 # Modern interface (defaults: full model, automatic table 11/4 detection, multi-contig adaptation)
@@ -54,6 +55,19 @@ startle prodigal -i genome.fna -a proteins.faa -f gff -o genes.gff -q
 startle bank build -o models.bank.gz --spec clusters.tsv
 startle bank info models.bank.gz
 ```
+
+### Shell completion
+
+`startle completions SHELL` prints a completion script for bash, fish, [luish](https://github.com/luispedro/luish) or zsh. To load it in every shell, add the line for yours to its startup file:
+
+```bash
+source <(startle completions bash)                       # ~/.bashrc
+startle completions fish | source                        # ~/.config/fish/config.fish
+plugin load -c "$(startle completions luish)" startle    # ~/.config/luish/luishrc
+source <(startle completions zsh)                        # ~/.zshrc, after compinit
+```
+
+The luish script needs luish's standard plugin `std.completion`.
 
 ### Flags: unusual inputs
 

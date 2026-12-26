@@ -5,12 +5,16 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use startle::baseline::{self, Gene, StartRule};
 use startle::flags::{Flag, input_flags, is_note};
 use startle::output::CoordFormat;
 use startle::version::LONG_VERSION;
 use startle::{Contig, GeneticCode, StopSite, TrainedBank, TrainedModel, predict};
+
+// (not `src/bin/completions.rs`, which Cargo would take for another program)
+#[path = "startle/completions.rs"]
+mod completions;
 
 /// Print a line to stderr, as `eprintln!`, but without panicking if it cannot be
 /// written (e.g. `2>&1 | head`): the output files still matter.
@@ -137,6 +141,11 @@ enum Command {
     Prodigal(ProdigalArgs),
     /// Build or inspect metagenomic model banks (`startle-bank v1`).
     Bank(BankArgs),
+    /// Print a shell completion script to stdout.
+    Completions {
+        /// The shell to complete startle's command line in.
+        shell: completions::Shell,
+    },
 }
 
 #[derive(Args)]
@@ -325,7 +334,7 @@ enum BankCommand {
         #[arg(short = 's', long = "spec", value_name = "TSV")]
         spec: Option<PathBuf>,
         /// Direct model files (`path` or `cluster_name=path`), combined with `--spec` if given.
-        #[arg(value_name = "MODEL")]
+        #[arg(value_name = "MODEL", value_hint = clap::ValueHint::FilePath)]
         models: Vec<String>,
     },
     /// Print summary information about a `startle-bank v1` file (optionally compressed).
@@ -357,6 +366,12 @@ fn main() -> Result<()> {
         Command::Predict(args) => run_predict(args, cli.warnings_are_errors),
         Command::Prodigal(args) => run_prodigal(args, cli.warnings_are_errors),
         Command::Bank(args) => run_bank(args),
+        Command::Completions { shell } => {
+            let mut out = startle::create_output(None)?;
+            out.write_all(&completions::script(shell, Cli::command()))?;
+            out.finish()?;
+            Ok(())
+        }
     }
 }
 

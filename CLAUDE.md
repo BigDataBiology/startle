@@ -82,7 +82,7 @@ Model variants are selected by CLI flags in one binary, not separate programs.
 ## Architecture
 
 - `src/bin/startle.rs`: subcommand-based clap CLI (`predict`, `prodigal`,
-  `bank`), plus busybox `argv[0] == "prodigal"` auto-dispatch into `prodigal`.
+  `bank`, `completions`), plus busybox `argv[0] == "prodigal"` auto-dispatch into `prodigal`.
   Keep it thin; logic belongs in the library.
   - `startle predict`: modern interface defaulting to `Model::Default`
     (`-gen-stopfree`), `-g 11,4` in genomics self-training mode, and
@@ -99,6 +99,12 @@ Model variants are selected by CLI flags in one binary, not separate programs.
     Prodigal should fail.
   - `startle bank`: `build` (pool clusters into plain or deterministic `.gz`
     `startle-bank v1`) and `info`.
+  - `startle completions bash|fish|luish|zsh` (`src/bin/startle/completions.rs`):
+    scripts generated from the clap definition, so options need nothing extra
+    (a path given as a `String` needs a `value_hint`). bash, fish and zsh are
+    `clap_complete`'s; luish's is a spec for the engine of its `std.completion`
+    plugin. Test a luish script with `__luish_internal plugin load -c` and
+    `__luish_internal complete 'startle ...'`.
 - Flags (`src/flags.rs` for those of the sequences alone, `all_flags` in the
   CLI for the rest; table in the README): odd inputs are flagged on
   stderr and in the GFF, not errors, in `predict` and `prodigal` alike. Flag

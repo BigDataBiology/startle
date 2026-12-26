@@ -884,3 +884,46 @@ fn compressed_input_and_output() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn completion_scripts() {
+    let script = |shell: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_startle")).args(["completions", shell]).output().unwrap();
+        assert!(out.status.success(), "{shell}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for (shell, registers) in [
+        ("bash", "complete -F _startle"),
+        ("fish", "complete -c startle"),
+        ("luish", "sh::completer(\"startle\""),
+        ("zsh", "#compdef startle"),
+    ] {
+        let text = script(shell);
+        assert!(text.contains(registers), "{shell}");
+        for word in ["predict", "prodigal", "bank", "contig-stats", "longest"] {
+            assert!(text.contains(word), "{shell}: {word}");
+        }
+        // The historical models are hidden (the description of `default` names the full one).
+        let full = "coding-start-context-mix-length-beta-seed-overlap-gen-stopfree";
+        assert!(!text.replace(full, "").contains("coding-start"), "{shell}");
+    }
+
+    let luish = script("luish");
+    for line in [
+        r#""-a, --faa, --proteins <FILE>  Output protein"#,
+        r#""--contig-stats": "files","#,
+        r#""--max-rounds": "none","#,
+        r#""-f": ["gbk", "gff", "sco"],"#,
+        r#""--model": [#{value: "default", desc: ""#,
+        r#"(`seqid\\tstrand\\tstop`, 1-based)"#,
+        r#"args: [["bash", "fish", "luish", "zsh"], "none"],"#,
+        // `bank build MODEL...`, and `bank info BANK`
+        r#"args: ["files"],"#,
+        r#"args: ["files", "none"],"#,
+    ] {
+        assert!(luish.contains(line), "{line}");
+    }
+
+    let out = Command::new(env!("CARGO_BIN_EXE_startle")).args(["completions", "csh"]).output().unwrap();
+    assert!(!out.status.success());
+}
