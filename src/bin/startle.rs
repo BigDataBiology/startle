@@ -330,12 +330,37 @@ enum BankCommand {
         /// Optional provenance comment stored in the bank header.
         #[arg(long, value_name = "TEXT")]
         comment: Option<String>,
-        /// Two-column tab-separated cluster spec (`cluster_name\tmodel_path`, no header).
+        /// Tab-separated cluster spec (`cluster_name\tmodel_path[\t...]`, `#` comments ignored).
         #[arg(short = 's', long = "spec", value_name = "TSV")]
         spec: Option<PathBuf>,
+        /// Base directory for resolving relative `model_path` entries in `--spec`.
+        #[arg(long = "base-dir", value_name = "DIR")]
+        base_dir: Option<PathBuf>,
+        /// Omit pooled per-member comments (keeps the bank header comment only).
+        #[arg(long = "strip-member-comments")]
+        strip_member_comments: bool,
         /// Direct model files (`path` or `cluster_name=path`), combined with `--spec` if given.
         #[arg(value_name = "MODEL", value_hint = clap::ValueHint::FilePath)]
         models: Vec<String>,
+    },
+    /// Strip or replace comments in an existing `startle-bank v1` file
+    /// (preserves numeric parameters and CRC32 checksum).
+    Edit {
+        /// Input bank file (optionally compressed).
+        #[arg(value_name = "BANK")]
+        bank: PathBuf,
+        /// Output bank path (`.bank`, or e.g. `.bank.gz` / `.bank.zst`).
+        #[arg(short, long, value_name = "FILE")]
+        output: PathBuf,
+        /// Replace the bank header comment with TEXT.
+        #[arg(long, value_name = "TEXT")]
+        comment: Option<String>,
+        /// Strip both the bank header comment and all per-member comments.
+        #[arg(long = "strip-comments")]
+        strip_comments: bool,
+        /// Strip all per-member comments while keeping (or replacing) the bank header comment.
+        #[arg(long = "strip-member-comments")]
+        strip_member_comments: bool,
     },
     /// Print summary information about a `startle-bank v1` file (optionally compressed).
     Info {
@@ -742,7 +767,7 @@ fn weak_model_flag(prediction: &predict::Prediction, seqs: &[&[u8]]) -> Option<F
 
 fn run_bank(args: BankArgs) -> Result<()> {
     match args.command {
-        BankCommand::Build { output, comment, spec, models } => {
+        BankCommand::Build { output, comment, spec, base_dir, strip_member_comments, models } => {
             if spec.is_none() && models.is_empty() {
                 bail!("provide --spec CLUSTER_SPEC.tsv and/or model file paths");
             }
@@ -756,10 +781,19 @@ fn run_bank(args: BankArgs) -> Result<()> {
                         continue;
                     }
                     let parts: Vec<&str> = line.split('\t').collect();
-                    if parts.len() != 2 {
-                        bail!("{}:{}: expected 2 tab-separated fields (cluster_name\\tmodel_path)", spec_path.display(), i + 1);
+                    if parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() {
+                        bail!(
+                            "{}:{}: expected at least 2 tab-separated fields (cluster_name\\tmodel_path[\\t...])",
+                            spec_path.display(),
+                            i + 1
+                        );
                     }
-                    clusters.entry(parts[0].to_string()).or_default().push(PathBuf::from(parts[1]));
+                    let raw = PathBuf::from(parts[1]);
+                    let resolved = match &base_dir {
+                        Some(base) if raw.is_relative() => base.join(raw),
+                        _ => raw,
+                    };
+                    clusters.entry(parts[0].to_string()).or_default().push(resolved);
                 }
             }
             for item in &models {
@@ -784,13 +818,33 @@ fn run_bank(args: BankArgs) -> Result<()> {
             let mut bank_models = Vec::with_capacity(clusters.len());
             for (name, paths) in clusters {
                 let loaded: Vec<TrainedModel> = paths.iter().map(|p| startle::load_model(p)).collect::<Result<_>>()?;
-                let pooled = TrainedModel::pool(&loaded).with_context(|| format!("pooling cluster {name}"))?;
+                let mut pooled = TrainedModel::pool(&loaded).with_context(|| format!("pooling cluster {name}"))?;
+                if strip_member_comments {
+                    pooled.comment = None;
+                }
                 bank_models.push((name, pooled));
             }
             let bank_comment = comment.unwrap_or_else(|| format!("clusters={} members={total_members}", bank_models.len()));
             let bank = TrainedBank { comment: Some(bank_comment), models: bank_models };
             startle::save_bank(&bank, &output)?;
             log!("startle: wrote {} cluster models to {}", bank.models.len(), output.display());
+            Ok(())
+        }
+        BankCommand::Edit { bank, output, comment, strip_comments, strip_member_comments } => {
+            let mut loaded = startle::load_bank(&bank)?;
+            if strip_comments || strip_member_comments {
+                for (_, m) in &mut loaded.models {
+                    m.comment = None;
+                }
+            }
+            if strip_comments {
+                loaded.comment = None;
+            }
+            if let Some(text) = comment {
+                loaded.comment = if text.is_empty() { None } else { Some(text) };
+            }
+            startle::save_bank(&loaded, &output)?;
+            log!("startle: wrote {} cluster models to {} (crc32:{:08x})", loaded.models.len(), output.display(), loaded.crc32());
             Ok(())
         }
         BankCommand::Info { bank } => {

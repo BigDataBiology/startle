@@ -927,3 +927,81 @@ fn completion_scripts() {
     let out = Command::new(env!("CARGO_BIN_EXE_startle")).args(["completions", "csh"]).output().unwrap();
     assert!(!out.status.success());
 }
+
+#[test]
+fn bank_edit_and_portable_spec() {
+    let dir = std::env::temp_dir().join(format!("startle-test-bank-edit-{}", std::process::id()));
+    let models_dir = dir.join("models");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    let train_fa = dir.join("train.fa");
+    let m1 = models_dir.join("g1.model");
+    let spec = dir.join("portable.spec.tsv");
+    let bank_full = dir.join("full.bank.gz");
+    let bank_tight = dir.join("tight.bank.gz");
+    let bank_bare = dir.join("bare.bank.gz");
+    std::fs::write(&train_fa, format!(">t\n{}\n", random_genome(40, false))).unwrap();
+
+    let s = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args([
+            "predict", "-i", train_fa.to_str().unwrap(), "-o", dir.join("t.gff").to_str().unwrap(),
+            "-g", "11", "--save-model", m1.to_str().unwrap(),
+            "--model-comment", "genome=G1 fasta_sha256=deadbeef",
+        ])
+        .status()
+        .unwrap();
+    assert!(s.success());
+
+    // Spec with header comments, relative model_path, and extra provenance columns.
+    std::fs::write(
+        &spec,
+        "# startle-bank-spec v1\n# cluster\tmodel_path\tgenome_id\tfasta_sha256\nc0\tmodels/g1.model\tG1\tdeadbeef\n",
+    )
+    .unwrap();
+    let b = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args([
+            "bank", "build", "-o", bank_full.to_str().unwrap(),
+            "--spec", spec.to_str().unwrap(),
+            "--base-dir", dir.to_str().unwrap(),
+            "--comment", "initial bank comment",
+        ])
+        .output()
+        .unwrap();
+    assert!(b.status.success(), "stderr: {}", String::from_utf8_lossy(&b.stderr));
+
+    // Strip member comments and replace header comment -> exact same CRC32.
+    let e1 = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args([
+            "bank", "edit", bank_full.to_str().unwrap(),
+            "-o", bank_tight.to_str().unwrap(),
+            "--strip-member-comments",
+            "--comment", "dist bank v1",
+        ])
+        .output()
+        .unwrap();
+    assert!(e1.status.success(), "stderr: {}", String::from_utf8_lossy(&e1.stderr));
+
+    // Strip all comments -> exact same CRC32, no header or member comments.
+    let e2 = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args([
+            "bank", "edit", bank_full.to_str().unwrap(),
+            "-o", bank_bare.to_str().unwrap(),
+            "--strip-comments",
+        ])
+        .output()
+        .unwrap();
+    assert!(e2.status.success(), "stderr: {}", String::from_utf8_lossy(&e2.stderr));
+
+    let full = startle::load_bank(&bank_full).unwrap();
+    let tight = startle::load_bank(&bank_tight).unwrap();
+    let bare = startle::load_bank(&bank_bare).unwrap();
+    assert_eq!(full.crc32(), tight.crc32());
+    assert_eq!(full.crc32(), bare.crc32());
+    assert_eq!(full.comment.as_deref(), Some("initial bank comment"));
+    assert!(full.models[0].1.comment.as_deref().unwrap().contains("fasta_sha256=deadbeef"));
+    assert_eq!(tight.comment.as_deref(), Some("dist bank v1"));
+    assert_eq!(tight.models[0].1.comment, None);
+    assert_eq!(bare.comment, None);
+    assert_eq!(bare.models[0].1.comment, None);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
