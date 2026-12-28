@@ -1003,5 +1003,56 @@ fn bank_edit_and_portable_spec() {
     assert_eq!(bare.comment, None);
     assert_eq!(bare.models[0].1.comment, None);
 
+    // Setting and clearing gc_window in the bank header (reflected in bank info).
+    let bank_gw = dir.join("gw.bank.gz");
+    let e3 = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["bank", "edit", bank_tight.to_str().unwrap(), "-o", bank_gw.to_str().unwrap(), "--gc-window", "0.08"])
+        .output()
+        .unwrap();
+    assert!(e3.status.success(), "stderr: {}", String::from_utf8_lossy(&e3.stderr));
+    let loaded_gw = startle::load_bank(&bank_gw).unwrap();
+    assert_eq!(loaded_gw.gc_window, Some(0.08));
+    assert_ne!(loaded_gw.crc32(), tight.crc32());
+    let info = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["bank", "info", bank_gw.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(info.status.success());
+    assert!(String::from_utf8_lossy(&info.stdout).contains("# gc_window: 0.08\n"));
+
+    let bank_cleared = dir.join("cleared.bank.gz");
+    let e4 = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["bank", "edit", bank_gw.to_str().unwrap(), "-o", bank_cleared.to_str().unwrap(), "--clear-gc-window"])
+        .output()
+        .unwrap();
+    assert!(e4.status.success());
+    let loaded_cleared = startle::load_bank(&bank_cleared).unwrap();
+    assert_eq!(loaded_cleared.gc_window, None);
+    assert_eq!(loaded_cleared.crc32(), tight.crc32());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn bundled_k5_test_bank_loads_and_predicts() {
+    let bank_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/test_k5.bank.gz");
+    let loaded = startle::load_bank(&bank_path).unwrap();
+    assert_eq!(loaded.models.len(), 5);
+    assert_eq!(loaded.crc32(), 0x6863_c013);
+
+    let dir = std::env::temp_dir().join(format!("startle-test-k5-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fa = dir.join("contigs.fa");
+    let gff = dir.join("out.gff");
+    std::fs::write(&fa, format!(">c1\n{}\n>c2\n{}\n", random_genome(10, false), random_genome(10, true))).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["predict", "--meta", "--bank", bank_path.to_str().unwrap(), "-i", fa.to_str().unwrap(), "-o", gff.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let text = std::fs::read_to_string(&gff).unwrap();
+    assert!(text.contains("\tCDS\t"), "expected CDS predictions using test_k5 bank");
+
     std::fs::remove_dir_all(&dir).unwrap();
 }

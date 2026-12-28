@@ -195,7 +195,7 @@ fn damaged_models() {
 fn damaged_banks() {
     let model = TrainedModel::from_reader(model_text().as_bytes()).unwrap();
     let pooled = TrainedModel::pool(&[model.clone(), model.clone()]).unwrap();
-    let bank = TrainedBank { comment: None, models: vec![("a".into(), model), ("b".into(), pooled)] };
+    let bank = TrainedBank { comment: None, gc_window: None, models: vec![("a".into(), model), ("b".into(), pooled)] };
     let good = without_checksums(&text(|w| bank.to_writer(w)));
     let contigs = read_fasta_from(fasta(&genome(6, &mut Rng(4))).as_slice(), "test").unwrap();
     cases(400, |rng| {

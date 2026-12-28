@@ -186,8 +186,9 @@ struct PredictArgs {
     /// Metagenomic model bank file (`startle-bank v1`, optionally compressed).
     #[arg(long = "bank", visible_alias = "load-bank", value_name = "FILE")]
     bank: Option<PathBuf>,
-    /// With `--meta`/`--bank`: evaluate only bank models within this GC
-    /// distance of each contig (always keeping the closest per table).
+    /// With `--meta`/`--bank`: override the GC pre-filter window (defaults to
+    /// the bank's `gc_window` header, or `0.12` under `--meta`; always keeps
+    /// the closest model per table).
     #[arg(long = "gc-window", visible_alias = "bank-gc-window", value_name = "FLOAT")]
     gc_window: Option<f64>,
     /// With `--meta`/`--bank`: override MAP-EM prior strength in effective
@@ -339,12 +340,15 @@ enum BankCommand {
         /// Omit pooled per-member comments (keeps the bank header comment only).
         #[arg(long = "strip-member-comments")]
         strip_member_comments: bool,
+        /// Optional default GC pre-filter window stored in the bank header (e.g. `0.08`).
+        #[arg(long = "gc-window", value_name = "FLOAT")]
+        gc_window: Option<f64>,
         /// Direct model files (`path` or `cluster_name=path`), combined with `--spec` if given.
         #[arg(value_name = "MODEL", value_hint = clap::ValueHint::FilePath)]
         models: Vec<String>,
     },
-    /// Strip or replace comments in an existing `startle-bank v1` file
-    /// (preserves numeric parameters and CRC32 checksum).
+    /// Edit metadata (comments or default `gc_window`) in an existing `startle-bank v1`
+    /// file (comment-only edits preserve the CRC32 checksum).
     Edit {
         /// Input bank file (optionally compressed).
         #[arg(value_name = "BANK")]
@@ -361,6 +365,12 @@ enum BankCommand {
         /// Strip all per-member comments while keeping (or replacing) the bank header comment.
         #[arg(long = "strip-member-comments")]
         strip_member_comments: bool,
+        /// Set or replace the bank's default GC pre-filter window (e.g. `0.08`).
+        #[arg(long = "gc-window", value_name = "FLOAT", conflicts_with = "clear_gc_window")]
+        gc_window: Option<f64>,
+        /// Remove the bank's default `gc_window` header.
+        #[arg(long = "clear-gc-window")]
+        clear_gc_window: bool,
     },
     /// Print summary information about a `startle-bank v1` file (optionally compressed).
     Info {
@@ -767,7 +777,7 @@ fn weak_model_flag(prediction: &predict::Prediction, seqs: &[&[u8]]) -> Option<F
 
 fn run_bank(args: BankArgs) -> Result<()> {
     match args.command {
-        BankCommand::Build { output, comment, spec, base_dir, strip_member_comments, models } => {
+        BankCommand::Build { output, comment, spec, base_dir, strip_member_comments, gc_window, models } => {
             if spec.is_none() && models.is_empty() {
                 bail!("provide --spec CLUSTER_SPEC.tsv and/or model file paths");
             }
@@ -825,12 +835,12 @@ fn run_bank(args: BankArgs) -> Result<()> {
                 bank_models.push((name, pooled));
             }
             let bank_comment = comment.unwrap_or_else(|| format!("clusters={} members={total_members}", bank_models.len()));
-            let bank = TrainedBank { comment: Some(bank_comment), models: bank_models };
+            let bank = TrainedBank { comment: Some(bank_comment), gc_window, models: bank_models };
             startle::save_bank(&bank, &output)?;
             log!("startle: wrote {} cluster models to {}", bank.models.len(), output.display());
             Ok(())
         }
-        BankCommand::Edit { bank, output, comment, strip_comments, strip_member_comments } => {
+        BankCommand::Edit { bank, output, comment, strip_comments, strip_member_comments, gc_window, clear_gc_window } => {
             let mut loaded = startle::load_bank(&bank)?;
             if strip_comments || strip_member_comments {
                 for (_, m) in &mut loaded.models {
@@ -843,6 +853,11 @@ fn run_bank(args: BankArgs) -> Result<()> {
             if let Some(text) = comment {
                 loaded.comment = if text.is_empty() { None } else { Some(text) };
             }
+            if clear_gc_window {
+                loaded.gc_window = None;
+            } else if let Some(gw) = gc_window {
+                loaded.gc_window = Some(gw);
+            }
             startle::save_bank(&loaded, &output)?;
             log!("startle: wrote {} cluster models to {} (crc32:{:08x})", loaded.models.len(), output.display(), loaded.crc32());
             Ok(())
@@ -851,6 +866,9 @@ fn run_bank(args: BankArgs) -> Result<()> {
             let loaded = startle::load_bank(&bank)?;
             let mut out = startle::create_output(None)?;
             writeln!(out, "# checksum: crc32:{:08x}", loaded.crc32())?;
+            if let Some(gw) = loaded.gc_window {
+                writeln!(out, "# gc_window: {gw}")?;
+            }
             if let Some(c) = &loaded.comment {
                 for line in c.lines() {
                     writeln!(out, "# comment: {line}")?;
@@ -918,7 +936,7 @@ fn run_bank_mode(
         None => (defaults.adapt, defaults.adapt_prior_genes),
     };
     let opts = predict::BankOptions {
-        gc_window: gc_window.or(defaults.gc_window),
+        gc_window: gc_window.or(bank.gc_window).or(defaults.gc_window),
         screen_top: defaults.screen_top,
         adapt,
         adapt_prior_genes,

@@ -2545,7 +2545,7 @@ mod tests {
         let pooled = TrainedModel::pool(&[m1.clone(), m1.clone()]).unwrap();
         assert!((pooled.gc() - m1.gc()).abs() < 1e-6);
 
-        let bank = TrainedBank { comment: None, models: vec![("t4".into(), m4), ("t11".into(), pooled)] };
+        let bank = TrainedBank { comment: None, gc_window: None, models: vec![("t4".into(), m4), ("t11".into(), pooled)] };
         let mut buf = Vec::new();
         bank.to_writer(&mut buf).unwrap();
         let loaded = TrainedBank::from_reader(std::io::BufReader::new(buf.as_slice())).unwrap();

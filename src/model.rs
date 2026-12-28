@@ -30,12 +30,22 @@ const BANK_HEADER: &str = "startle-bank v1";
 /// which the models are computed, holds every integer exactly.
 const MAX_TOTAL: u64 = 1 << f64::MANTISSA_DIGITS;
 
+fn validate_gc_window(gw: f64) -> Result<()> {
+    if !gw.is_finite() || gw <= 0.0 || gw > 1.0 {
+        bail!("invalid gc_window {gw}: expected finite value in (0, 1]");
+    }
+    Ok(())
+}
+
 /// A named bank of pre-trained models (for metagenomic mode).
 #[derive(Clone, Debug, Default)]
 pub struct TrainedBank {
     /// Optional free-form provenance comment (serialized as `comment ...` lines
     /// after `startle-bank v1`).
     pub comment: Option<String>,
+    /// Optional default GC pre-filter window (serialized as `gc_window <f64>`
+    /// in the bank header; overrideable on the CLI with `--gc-window`).
+    pub gc_window: Option<f64>,
     pub models: Vec<(String, TrainedModel)>,
 }
 
@@ -45,6 +55,10 @@ impl TrainedBank {
         writeln!(cw, "{BANK_HEADER} {}", self.models.len())?;
         if let Some(c) = &self.comment {
             write_comment(&mut cw, c)?;
+        }
+        if let Some(gw) = self.gc_window {
+            validate_gc_window(gw)?;
+            writeln!(cw, "gc_window {gw}")?;
         }
         for (name, m) in &self.models {
             writeln!(cw, "member {name}")?;
@@ -61,6 +75,9 @@ impl TrainedBank {
         let _ = writeln!(cw, "{BANK_HEADER} {}", self.models.len());
         if let Some(c) = &self.comment {
             let _ = write_comment(&mut cw, c);
+        }
+        if let Some(gw) = self.gc_window {
+            let _ = writeln!(cw, "gc_window {gw}");
         }
         for (name, m) in &self.models {
             let _ = writeln!(cw, "member {name}");
@@ -85,6 +102,7 @@ impl TrainedBank {
         let rest = hdr.strip_prefix(&format!("{BANK_HEADER} ")).ok_or_else(|| anyhow::anyhow!("unsupported bank header {hdr:?}"))?;
         let n: usize = rest.trim().parse().context("invalid bank model count")?;
         let mut comment_lines = Vec::new();
+        let mut gc_window: Option<f64> = None;
         let mut first_member: Option<String> = None;
         let mut trailing_checksum: Option<u32> = None;
         loop {
@@ -101,6 +119,15 @@ impl TrainedBank {
             }
             if let Some(c) = parse_comment_line(s) {
                 comment_lines.push(c.to_string());
+                continue;
+            }
+            if let Some(rest) = s.strip_prefix("gc_window ") {
+                if gc_window.is_some() {
+                    bail!("duplicate gc_window header in model bank");
+                }
+                let v: f64 = rest.trim().parse().context("invalid gc_window value")?;
+                validate_gc_window(v)?;
+                gc_window = Some(v);
                 continue;
             }
             if n == 0
@@ -157,7 +184,7 @@ impl TrainedBank {
                 bail!("bank checksum mismatch: expected crc32:{expected:08x}, computed crc32:{actual:08x}");
             }
         }
-        Ok(TrainedBank { comment, models })
+        Ok(TrainedBank { comment, gc_window, models })
     }
 
     /// Deserialize a bank from raw bytes, optionally compressed (see
@@ -1277,25 +1304,38 @@ mod tests {
         assert_eq!(pooled.comment.as_deref(), Some("pooled(2): genome=alpha.fna line2; genome=beta.fna"));
         let bank = TrainedBank {
             comment: Some("test-bank v1\nsecond line".to_string()),
+            gc_window: Some(0.08),
             models: vec![("c0".to_string(), pooled)],
         };
         let mut bbuf = Vec::new();
         bank.to_writer(&mut bbuf).unwrap();
         let btxt = String::from_utf8(bbuf.clone()).unwrap();
-        assert!(btxt.starts_with("startle-bank v1 1\ncomment test-bank v1\ncomment second line\nmember c0\n"));
+        assert!(btxt.starts_with("startle-bank v1 1\ncomment test-bank v1\ncomment second line\ngc_window 0.08\nmember c0\n"));
         let bank_rt = TrainedBank::from_bytes(&bbuf).unwrap();
         assert_eq!(bank_rt.comment.as_deref(), Some("test-bank v1\nsecond line"));
+        assert_eq!(bank_rt.gc_window, Some(0.08));
         assert_eq!(bank_rt.models[0].1.comment.as_deref(), Some("pooled(2): genome=alpha.fna line2; genome=beta.fna"));
 
-        // Backwards compatibility: bank and model without comment or checksum lines parse cleanly.
+        // Changing gc_window updates the checksum; invalid gc_window values are rejected.
+        let mut bank_other_gw = bank.clone();
+        bank_other_gw.gc_window = Some(0.10);
+        assert_ne!(bank_other_gw.crc32(), bank.crc32());
+        for bad_gw in [0.0, -0.05, 1.5, f64::NAN, f64::INFINITY] {
+            let mut bad_b = bank.clone();
+            bad_b.gc_window = Some(bad_gw);
+            assert!(bad_b.to_writer(&mut Vec::new()).is_err());
+        }
+
+        // Backwards compatibility: bank and model without comment, gc_window, or checksum lines parse cleanly.
         let no_meta_bank: String = btxt
             .lines()
-            .filter(|l| !l.starts_with("comment") && !l.starts_with("checksum "))
+            .filter(|l| !l.starts_with("comment") && !l.starts_with("gc_window ") && !l.starts_with("checksum "))
             .collect::<Vec<_>>()
             .join("\n")
             + "\n";
         let bank_nc = TrainedBank::from_bytes(no_meta_bank.as_bytes()).unwrap();
         assert!(bank_nc.comment.is_none());
+        assert!(bank_nc.gc_window.is_none());
         assert!(bank_nc.models[0].1.comment.is_none());
 
         // Editing a comment line does NOT invalidate the CRC32 checksum.

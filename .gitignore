@@ -5,3 +5,4 @@
 *.bank.xz
 *.bank.zst
 *.bank.zstd
+!tests/data/*.bank.gz

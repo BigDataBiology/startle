@@ -43,7 +43,7 @@ fn main() -> Result<()> {
         let pooled = TrainedModel::pool(&loaded).with_context(|| format!("pooling cluster {name}"))?;
         models.push((name, pooled));
     }
-    let bank = TrainedBank { comment: None, models };
+    let bank = TrainedBank { comment: None, gc_window: None, models };
     startle::save_bank(&bank, &out_path)?;
     eprintln!("wrote {} cluster models to {}", bank.models.len(), out_path.display());
     Ok(())
