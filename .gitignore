@@ -1,4 +1,5 @@
 /target/
+/site/
 *.bank
 *.bank.gz
 *.bank.bz2
