@@ -9,8 +9,10 @@ contig via threshold-free Empirical Bayes MAP-EM adaptation.
 
 ## Official v0.1 Bank (GlobDB r232)
 
-The official v0.1 banks are archived on Zenodo and built deterministically from
-**GlobDB r232** (GTDB r232 taxonomy) using
+The official v0.1 banks are archived on Zenodo at
+**[doi:10.5281/zenodo.25732372](https://doi.org/10.5281/zenodo.25732372)**
+(pinned in `bank.toml` and embedded in prebuilt release binaries) and built
+deterministically from **GlobDB r232** (GTDB r232 taxonomy) using
 [startle-benchmarks](https://github.com/BigDataBiology/startle-benchmarks):
 
 - **46,161** high-quality prokaryotic clades selected (`completeness >= 90%`,

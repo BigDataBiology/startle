@@ -907,6 +907,34 @@ fn default_genome_comment(input: Option<&Path>) -> String {
     }
 }
 
+#[cfg(not(startle_embedded_bank))]
+const DEFAULT_BANK_DOI: &str = "https://doi.org/10.5281/zenodo.25732372";
+
+#[cfg(startle_embedded_bank)]
+const EMBEDDED_BANK_BYTES: &[u8] = include_bytes!(env!("STARTLE_EMBED_BANK_PATH"));
+
+fn load_bank_for_meta(bank_opt: Option<&Path>) -> Result<TrainedBank> {
+    if let Some(p) = bank_opt {
+        return startle::load_bank(p);
+    }
+    if let Some(p) = std::env::var_os("STARTLE_BANK")
+        && !p.is_empty()
+    {
+        return startle::load_bank(Path::new(&p));
+    }
+    #[cfg(startle_embedded_bank)]
+    {
+        TrainedBank::from_bytes(EMBEDDED_BANK_BYTES).context("invalid embedded default model bank")
+    }
+    #[cfg(not(startle_embedded_bank))]
+    {
+        bail!(
+            "metagenomic mode requires a model bank: pass --bank/--load-bank PATH, \
+             set STARTLE_BANK, or download the default bank from {DEFAULT_BANK_DOI}"
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_bank_mode(
     contigs: &[Contig],
@@ -918,13 +946,7 @@ fn run_bank_mode(
     closed: bool,
     verbose: bool,
 ) -> Result<Calls> {
-    let bank_path = match bank_opt {
-        Some(p) => p.to_path_buf(),
-        None => std::env::var_os("STARTLE_BANK")
-            .map(PathBuf::from)
-            .ok_or_else(|| anyhow::anyhow!("metagenomic mode requires a model bank: pass --bank/--load-bank PATH or set STARTLE_BANK"))?,
-    };
-    let bank = startle::load_bank(&bank_path)?;
+    let bank = load_bank_for_meta(bank_opt)?;
     let defaults = if use_meta_defaults {
         predict::BankOptions::meta_default()
     } else {

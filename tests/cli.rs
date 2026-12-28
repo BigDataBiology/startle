@@ -349,13 +349,18 @@ fn meta_mode_runs_and_checks_conflicts() {
         .unwrap();
     assert!(s3.success());
 
-    // Error cases: --meta without a bank, or combined with --stops / -g 11,4.
-    let bad_nobank = Command::new(env!("CARGO_BIN_EXE_startle"))
+    // --meta without --bank uses embedded default bank when compiled with STARTLE_EMBED_BANK,
+    // and fails with an informative message otherwise.
+    let nobank = Command::new(env!("CARGO_BIN_EXE_startle"))
         .env_remove("STARTLE_BANK")
         .args(["predict", "-i", query_fa.to_str().unwrap(), "-o", out3.to_str().unwrap(), "--meta"])
         .status()
         .unwrap();
-    assert!(!bad_nobank.success());
+    if cfg!(startle_embedded_bank) {
+        assert!(nobank.success(), "--meta without --bank should succeed with embedded bank");
+    } else {
+        assert!(!nobank.success(), "--meta without --bank should fail when no bank is embedded");
+    }
     let (ok, _) = run("meta-conflict", ">c\nACGT\n", &["--meta", "--stops", "/nonexistent"]);
     assert!(!ok);
     let (ok, _) = run("meta-conflict2", ">c\nACGT\n", &["--meta", "-g", "11,4"]);

@@ -1,0 +1,7 @@
+# Official default metagenomic model bank for startle v0.1.
+# Used by release builds (STARTLE_EMBED_BANK) and documented for source builds.
+doi = "10.5281/zenodo.25732372"
+file = "startle-bank-v0.1-globdb-r232-k75.bank.gz"
+url = "https://zenodo.org/records/25732372/files/startle-bank-v0.1-globdb-r232-k75.bank.gz?download=1"
+sha256 = "018b7c3206fe7308e1fb6fa51b972103b9fce95d523041d1b122715d78a39bdb"
+crc32 = "f8db9285"

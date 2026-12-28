@@ -29,15 +29,24 @@ cargo test
 
 ## Metagenomic Model Bank
 
-For `--meta` mode, `startle` uses a pre-trained `startle-bank v1` file built
-from GlobDB r232 (recommended default: `k=75`, 2.6 MB).
+Prebuilt release binaries **embed the default v0.1 GlobDB r232 model bank**
+(`k=75`, `2.6 MB`, [doi:10.5281/zenodo.25732372](https://doi.org/10.5281/zenodo.25732372)),
+so `startle predict --meta` and `startle prodigal -p meta` work out of the box.
 
-- Download the v0.1 bank from Zenodo (see [Model Banks](banks.md)), then either
-  pass `--bank path/to/bank.gz` or set `STARTLE_BANK`:
+When building from source, download the bank from Zenodo (see `bank.toml` for
+the pinned URL and SHA-256) and either pass it at runtime or embed it at build
+time:
 
 ```bash
-export STARTLE_BANK=/path/to/startle-bank-v0.1-globdb-r232-k75.bank.gz
+curl -fL "https://zenodo.org/records/25732372/files/startle-bank-v0.1-globdb-r232-k75.bank.gz?download=1" \
+  -o startle-bank-v0.1-globdb-r232-k75.bank.gz
+
+# Option A: pass at runtime via --bank or STARTLE_BANK
+export STARTLE_BANK=$PWD/startle-bank-v0.1-globdb-r232-k75.bank.gz
 startle predict --meta contigs.fa.gz -o genes.gff
+
+# Option B: embed directly into your compiled binary
+STARTLE_EMBED_BANK=$PWD/startle-bank-v0.1-globdb-r232-k75.bank.gz cargo build --release
 ```
 
 ## Shell Completions

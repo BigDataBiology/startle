@@ -25,6 +25,21 @@ fn main() {
     println!("cargo:rustc-env=STARTLE_COMMIT={commit}");
     println!("cargo:rustc-env=STARTLE_DIRTY={}", if dirty { "1" } else { "" });
     println!("cargo:rustc-env=STARTLE_LONG_VERSION={version} (git revision: {revision})");
+
+    println!("cargo:rustc-check-cfg=cfg(startle_embedded_bank)");
+    println!("cargo:rerun-if-env-changed=STARTLE_EMBED_BANK");
+    if let Some(raw) = std::env::var_os("STARTLE_EMBED_BANK")
+        && !raw.is_empty()
+    {
+        let p = PathBuf::from(&raw);
+        let full = if p.is_absolute() { p } else { dir.join(p) };
+        let canon = full
+            .canonicalize()
+            .unwrap_or_else(|e| panic!("STARTLE_EMBED_BANK={} not readable: {e}", full.display()));
+        println!("cargo:rerun-if-changed={}", canon.display());
+        println!("cargo:rustc-cfg=startle_embedded_bank");
+        println!("cargo:rustc-env=STARTLE_EMBED_BANK_PATH={}", canon.display());
+    }
 }
 
 /// Output of a git command run in `dir`, or None if it fails.

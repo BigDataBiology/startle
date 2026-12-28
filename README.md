@@ -30,8 +30,8 @@ cargo test
 # Single genome or MAG (defaults: full model, -g 11,4 auto-detection, multi-contig adaptation)
 startle predict genome.fna.gz -o genes.gff -a proteins.faa -d genes.fna
 
-# Metagenomic contigs (using a pre-trained model bank, or STARTLE_BANK)
-startle predict --meta --bank models.bank.gz -i contigs.fna.gz -o genes.gff -a proteins.faa
+# Metagenomic contigs (prebuilt binaries embed the default Zenodo bank; source builds use --bank / STARTLE_BANK)
+startle predict --meta contigs.fna.gz -o genes.gff -a proteins.faa
 
 # Prodigal-compatible CLI & output formats (also auto-selected via a `prodigal` symlink)
 startle prodigal -i genome.fna -a proteins.faa -f gff -o genes.gff -q
