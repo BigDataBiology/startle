@@ -31,16 +31,17 @@
 //! Each round's statistics come back as a [`Round`], for diagnostics.
 //!
 //! As in the baselines, an ORF open at its 5' end gives only a 5'-partial gene
-//! from the edge, genes are at least [`MIN_GENE_LEN`] bp in full mode, and
-//! contigs are linear.
+//! from the edge, and genes are at least [`MIN_GENE_LEN`] bp in full mode.
+//! `Prepared` unrolls circular contigs first, and `adjacency::decode_circle`
+//! links the last gene back to the first. Everything else runs unchanged.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use crate::baseline::{self, Gene, MAX_OVERLAP, MIN_GENE_LEN, StartRule};
 use crate::code::{Encoded, GeneticCode};
 use crate::coding::{CodingModel, HexamerCounts, OrfSuffixScores, SuffixArena};
-use crate::orfs::{self, Orf, StopSite, Strand};
+use crate::orfs::{self, Orf, StopSite, Strand, Topology};
 use crate::adjacency::{self, Adjacency, AdjacencyCounts};
 use crate::context::{self, ContextCounts, ContextModel, UPSTREAM_CLASSES, Window};
 use crate::heterogeneity::ContigFit;
@@ -272,13 +273,15 @@ pub struct GenomicsOptions {
     pub adapt_contigs: bool,
     /// Closed ends (`-c`): disallow partial genes running off contig edges.
     pub closed: bool,
+    /// Whether the contigs are circular, allowing genes to cross the origin.
+    pub topology: Topology,
     /// Worker threads for multi-contig genomes (`1` = single-threaded).
     pub threads: usize,
 }
 
 impl Default for GenomicsOptions {
     fn default() -> Self {
-        GenomicsOptions { check_contigs: true, adapt_contigs: true, closed: false, threads: 1 }
+        Self { check_contigs: true, adapt_contigs: true, closed: false, topology: Topology::Linear, threads: 1 }
     }
 }
 
@@ -385,7 +388,11 @@ fn round_stats(prepared: &[Prepared], genes: &[Vec<Scored>], prev: &[Vec<Scored>
 
 /// A contig with its reverse complement, both encoded, and its ORFs.
 struct Prepared<'a> {
-    seq: &'a [u8],
+    /// Contig sequence, unrolled via `orfs::unroll` if circular. ORFs and genes
+    /// here use its coordinates.
+    seq: Cow<'a, [u8]>,
+    /// The length of the circle, if it is one.
+    circle: Option<usize>,
     /// The contig and its reverse complement, encoded.
     enc: [Encoded; 2],
     orfs: Vec<Orf>,
@@ -414,7 +421,52 @@ struct Prepared<'a> {
 /// that the next round's training need not score them again.
 type StartScores = Vec<f64>;
 
-impl Prepared<'_> {
+impl<'a> Prepared<'a> {
+    /// Without what [`Self::index`] fills in.
+    fn new(seq: Cow<'a, [u8]>, circle: Option<usize>, enc: [Encoded; 2], code: &GeneticCode, min_len: usize, closed: bool) -> Self {
+        let mut orfs = orfs::orfs_encoded(&enc[0], &enc[1], code, min_len);
+        if let Some(n) = circle {
+            orfs::keep_one_copy(&mut orfs, n, seq.len(), min_len);
+        }
+        if closed {
+            orfs::close_ends(&mut orfs, min_len);
+        }
+        Prepared {
+            seq,
+            circle,
+            enc,
+            orfs,
+            min_len,
+            orf_by_end: Default::default(),
+            orf_by_end_built: false,
+            start_offsets: Vec::new(),
+            start_windows: Vec::new(),
+            sf_rates: Vec::new(),
+            dinuc_prefix: None,
+        }
+    }
+
+    /// The length of the contig (not unrolled).
+    fn contig_len(&self) -> usize {
+        self.circle.unwrap_or(self.seq.len())
+    }
+
+    /// Count the background hexamers of the contig, both strands.
+    fn add_background(&self, counts: &mut HexamerCounts) {
+        match self.circle {
+            Some(n) => counts.add_background_circle(&self.enc[0], n),
+            None => counts.add_background_both_strands(&self.enc[0]),
+        }
+    }
+
+    /// Count the pairs of consecutive genes of a call on the contig.
+    fn add_pairs(&self, pairs: &mut AdjacencyCounts, genes: &[Scored]) {
+        match self.circle {
+            Some(n) => pairs.add_scored_circle(genes, n),
+            None => pairs.add_scored_contig(genes),
+        }
+    }
+
     /// Fill `orf_by_end`, `start_offsets`, and `start_windows` for the current `orfs`.
     fn index(&mut self) {
         self.index_starts();
@@ -516,8 +568,8 @@ impl Prepared<'_> {
     }
 }
 
-fn prepare<'a>(contigs: &[&'a [u8]], code: &GeneticCode, min_len: usize) -> Vec<Prepared<'a>> {
-    prepare_parallel(contigs, code, min_len, false, 1)
+fn prepare<'a>(contigs: &[&'a [u8]], code: &GeneticCode, min_len: usize, topology: Topology) -> Vec<Prepared<'a>> {
+    prepare_parallel(contigs, code, min_len, false, topology, 1)
 }
 
 fn prepare_parallel<'a>(
@@ -525,32 +577,36 @@ fn prepare_parallel<'a>(
     code: &GeneticCode,
     min_len: usize,
     closed: bool,
+    topology: Topology,
     threads: usize,
 ) -> Vec<Prepared<'a>> {
     let weights: Vec<usize> = contigs.iter().map(|s| s.len()).collect();
     crate::parallel::map_weighted(&weights, threads, |i| {
         let seq = contigs[i];
-        let fwd = Encoded::new(seq);
-        let rev = fwd.reverse_complement();
-        let mut orfs = orfs::orfs_encoded(&fwd, &rev, code, min_len);
-        if closed {
-            orfs::close_ends(&mut orfs, min_len);
-        }
-        let mut p = Prepared {
-            seq,
-            enc: [fwd, rev],
-            orfs,
-            min_len,
-            orf_by_end: Default::default(),
-            orf_by_end_built: false,
-            start_offsets: Vec::new(),
-            start_windows: Vec::new(),
-            sf_rates: Vec::new(),
-            dinuc_prefix: None,
+        let circle = topology.circle(seq);
+        let seq = match circle {
+            Some(_) => Cow::Owned(orfs::unroll(seq, orfs::unrolled_len(seq, code))),
+            None => Cow::Borrowed(seq),
         };
+        let fwd = Encoded::new(&seq);
+        let rev = fwd.reverse_complement();
+        let mut p = Prepared::new(seq, circle, [fwd, rev], code, min_len, closed);
         p.index();
         p
     })
+}
+
+/// Maps a call on `prepared` to contig coordinates. On circles, `left < n`, and
+/// `right > n` if origin-spanning.
+fn on_contigs(circles: impl IntoIterator<Item = Option<usize>>, genes: &mut [Vec<Scored>]) {
+    for (circle, gs) in circles.into_iter().zip(genes) {
+        if let Some(n) = circle {
+            for s in gs.iter_mut() {
+                s.gene.move_to_first_lap(n);
+            }
+            gs.sort_by_key(|c| (c.gene.left, c.gene.right, c.gene.strand == Strand::Reverse));
+        }
+    }
 }
 
 /// End of the gene body (strand coordinates): before the stop codon, or the
@@ -703,7 +759,7 @@ fn strand_span(g: &Gene, n: usize) -> (usize, usize) {
 fn background(prepared: &[Prepared]) -> HexamerCounts {
     let mut counts = HexamerCounts::new();
     for p in prepared {
-        counts.add_background_both_strands(&p.enc[0]);
+        p.add_background(&mut counts);
     }
     counts
 }
@@ -843,7 +899,7 @@ fn train_masked(
         }
         let n = p.seq.len();
         if (features.adjacency || features.generative) && learn {
-            pairs.add_scored_contig(gs);
+            p.add_pairs(&mut pairs, gs);
         }
         let find_orfs = learn_starts || ctx.is_some();
         for g in gs.iter().map(|s| &s.gene).filter(|g| !g.partial_5p && !g.partial_3p) {
@@ -1185,15 +1241,25 @@ fn predict_contig_with_score_scratch(
                 nonneg: model.nonneg_shared,
                 saved_ig_per_bp: model.saved_ig_per_bp,
             };
-            let res = adjacency::decode_counting_once_with_score_into(&scratch.cands, &shared, beta, &mut scratch.dp);
+            let res = match p.circle {
+                Some(n) => adjacency::decode_circle(&scratch.cands, Some(&shared), beta, n),
+                None => adjacency::decode_counting_once_with_score_into(&scratch.cands, &shared, beta, &mut scratch.dp),
+            };
             scratch.evidence = shared.evidence;
             res
         }
-        Some(beta) => adjacency::decode_with_score(candidates(p, model, &scratch.context, start_scores), beta),
-        None => {
-            let gs = decode(candidates(p, model, &scratch.context, start_scores));
-            let s = gs.iter().map(|c| c.score).sum();
-            (gs, s)
+        beta => {
+            let cands = candidates(p, model, &scratch.context, start_scores);
+            match (p.circle, beta) {
+                (Some(n), Some(beta)) => adjacency::decode_circle(&cands, None, beta, n),
+                (Some(n), None) => adjacency::decode_circle(&cands, None, &Adjacency::zero(), n),
+                (None, Some(beta)) => adjacency::decode_with_score(cands, beta),
+                (None, None) => {
+                    let gs = decode(cands);
+                    let s = gs.iter().map(|c| c.score).sum();
+                    (gs, s)
+                }
+            }
         }
     }
 }
@@ -1381,7 +1447,8 @@ pub fn predict_with_options(
     opts: GenomicsOptions,
 ) -> Prediction {
     let threads = opts.threads.max(1);
-    let mut prepared = prepare_parallel(contigs, code, MIN_GENE_LEN, opts.closed, threads);
+    let mut prepared = prepare_parallel(contigs, code, MIN_GENE_LEN, opts.closed, opts.topology, threads);
+    let circles: Vec<Option<usize>> = prepared.iter().map(|p| p.circle).collect();
     let weights: Vec<usize> = prepared.iter().map(|p| p.seq.len()).collect();
     // Seed from ORFs >= MIN_SEED_LEN resolved by universal codon-position
     // frame score (falling back to the `longest` baseline if too few ORFs
@@ -1398,21 +1465,24 @@ pub fn predict_with_options(
                 (sc > 0.0).then_some(Scored { gene, score: sc })
             })
             .collect();
-        decode(cands)
+        match p.circle {
+            Some(n) => adjacency::decode_circle(&cands, None, &Adjacency::zero(), n).0,
+            None => decode(cands),
+        }
     });
     let seed = if frame_seed.iter().map(Vec::len).sum::<usize>() >= crate::length::MIN_GENES {
         frame_seed
     } else {
         crate::parallel::map_weighted(&weights, threads, |i| {
             let p = &prepared[i];
-            baseline::predict_from_orfs(&p.orfs, p.seq.len(), StartRule::Longest)
+            baseline::predict_from_orfs(&p.orfs, p.seq.len(), StartRule::Longest, p.circle)
                 .into_iter()
                 .filter(|g| g.len() >= MIN_SEED_LEN)
                 .map(|gene| Scored { gene, score: 0.0 })
                 .collect()
         })
     };
-    let (mut pred, mut prev_scores, seed) = self_train_state(&mut prepared, code, seed, features, max_rounds, threads, predict_contig);
+    let (mut pred, prev_scores, seed) = self_train_state(&mut prepared, code, seed, features, max_rounds, threads, predict_contig);
     pred.held_out_llr = pred.model.as_ref().map(|m| {
         let bodies: Vec<(&Encoded, usize, usize)> = prepared
             .iter()
@@ -1426,11 +1496,28 @@ pub fn predict_with_options(
             .collect();
         m.hexamers.held_out_llr(&bodies, code)
     });
-    if !(opts.check_contigs || opts.adapt_contigs) || prepared.len() < 2 {
-        return pred;
+    if (opts.check_contigs || opts.adapt_contigs) && prepared.len() >= 2 {
+        fit_contigs(&mut pred, prepared, prev_scores, &seed, code, features, opts);
     }
+    on_contigs(circles, &mut pred.genes);
+    pred
+}
+
+/// After self-training on several contigs, analyze how each fits the model.
+/// With [`GenomicsOptions::adapt_contigs`], refit without the discordant ones
+/// and adapt the model to each of them.
+fn fit_contigs(
+    pred: &mut Prediction,
+    mut prepared: Vec<Prepared>,
+    mut prev_scores: Vec<StartScores>,
+    seed: &[Vec<Scored>],
+    code: &GeneticCode,
+    features: Features,
+    opts: GenomicsOptions,
+) {
+    let threads = opts.threads.max(1);
     let Some(mut host_trained) = pred.model.clone() else {
-        return pred;
+        return;
     };
 
     // Build per-contig observations and run scale-matched heterogeneity analysis.
@@ -1440,7 +1527,15 @@ pub fn predict_with_options(
         .enumerate()
         .map(|(i, p)| {
             let n = p.seq.len();
-            let (start_events, ctx_events) = crate::heterogeneity::extract_start_events(&gene_vecs[i], n, |g| {
+            let len = p.contig_len();
+            let forward = &p.enc[0].bases;
+            // On a circle, not the cut.
+            let origin = p.circle.map_or(0, |n| baseline::origin(&gene_vecs[i], n));
+            let bases = match p.circle {
+                Some(_) => Cow::Owned([&forward[origin..len], &forward[..origin + 3]].concat()),
+                None => Cow::Borrowed(&forward[..]),
+            };
+            let (start_events, ctx_events) = crate::heterogeneity::extract_start_events(&gene_vecs[i], origin, len, |g| {
                 let (a, b) = strand_span(g, n);
                 let k = p.find_orf(g.strand, b)?;
                 let o = &p.orfs[k];
@@ -1460,6 +1555,9 @@ pub fn predict_with_options(
                 Some((st_idx, ctx_win))
             });
             crate::heterogeneity::ContigObs {
+                len,
+                origin,
+                bases,
                 enc_fwd: &p.enc[0],
                 enc_rev: &p.enc[1],
                 genes: &gene_vecs[i],
@@ -1472,12 +1570,12 @@ pub fn predict_with_options(
 
     if opts.adapt_contigs && host_trained.learned && het.contigs.iter().any(ContigFit::is_discordant) {
         let is_host: Vec<bool> = het.contigs.iter().map(|c| !c.is_discordant()).collect();
-        let total_bases: usize = prepared.iter().map(|p| p.seq.len()).sum();
+        let total_bases: usize = prepared.iter().map(Prepared::contig_len).sum();
         let host_bases: usize = prepared
             .iter()
             .zip(&is_host)
             .filter(|(_, h)| **h)
-            .map(|(p, _)| p.seq.len())
+            .map(|(p, _)| p.contig_len())
             .sum();
         let host_complete: usize = pred
             .genes
@@ -1496,7 +1594,7 @@ pub fn predict_with_options(
                 if !is_host[i] {
                     continue;
                 }
-                host_bg.add_background_both_strands(&p.enc[0]);
+                p.add_background(&mut host_bg);
             }
             if features.stopfree {
                 let bg_model = host_bg.model();
@@ -1535,7 +1633,7 @@ pub fn predict_with_options(
                 }
             }
             if features.seed_coding {
-                for (i, (p, gs)) in prepared.iter().zip(&seed).enumerate() {
+                for (i, (p, gs)) in prepared.iter().zip(seed).enumerate() {
                     if !is_host[i] {
                         continue;
                     }
@@ -1633,7 +1731,6 @@ pub fn predict_with_options(
     }
 
     pred.heterogeneity = Some(het);
-    pred
 }
 
 fn adapt_discordant_contig(
@@ -1647,7 +1744,7 @@ fn adapt_discordant_contig(
 ) -> (Vec<Scored>, bool, f64) {
     let n = p.seq.len();
     let mut obs_hex = HexamerCounts::new();
-    obs_hex.add_background_both_strands(&p.enc[0]);
+    p.add_background(&mut obs_hex);
     let mut obs_starts = StartCounts::new();
     let mut obs_ctx = ContextCounts::new();
     let mut obs_lengths = LengthCounts::new();
@@ -1710,7 +1807,7 @@ fn adapt_discordant_contig(
     let changed = new_genes.len() != old_genes.len()
         || new_genes.iter().zip(&old_genes).any(|(a, b)| a.gene != b.gene);
     let raw_genes: Vec<Gene> = new_genes.iter().map(|s| s.gene.clone()).collect();
-    let density = crate::coding_density(&[p.seq], &[raw_genes]);
+    let density = crate::covered_bases(&raw_genes, p.contig_len()) as f64 / p.contig_len().max(1) as f64;
     (new_genes, changed, density)
 }
 
@@ -1738,6 +1835,8 @@ pub struct BankOptions {
     pub adapt_rounds: usize,
     /// Closed ends (`-c`): disallow partial genes running off contig edges.
     pub closed: bool,
+    /// Whether the contigs are circular, allowing genes to cross the origin.
+    pub topology: Topology,
     /// Worker threads across contigs (`1` = single-threaded).
     pub threads: usize,
 }
@@ -1751,6 +1850,7 @@ impl Default for BankOptions {
             adapt_prior_genes: None,
             adapt_rounds: 0,
             closed: false,
+            topology: Topology::Linear,
             threads: 1,
         }
     }
@@ -1762,14 +1862,15 @@ impl BankOptions {
     /// screening keeping the top 8 models per translation table for full DP
     /// evaluation, and threshold-free Empirical Bayes MAP adaptation for 3
     /// rounds on any contig with at least one complete gene.
-    pub fn meta_default() -> Self {
-        BankOptions {
+    pub const fn meta_default() -> Self {
+        Self {
             gc_window: Some(META_GC_WINDOW),
             screen_top: Some(META_SCREEN_TOP),
             adapt: true,
             adapt_prior_genes: None,
             adapt_rounds: META_ADAPT_ROUNDS,
             closed: false,
+            topology: Topology::Linear,
             threads: 1,
         }
     }
@@ -1900,28 +2001,6 @@ impl<'a> BankEntry<'a> {
     }
 }
 
-/// Prepare one contig's ORFs for a given `code`, reusing pre-encoded strands.
-fn prepare_one<'a>(seq: &'a [u8], enc: [Encoded; 2], code: &GeneticCode, closed: bool) -> Prepared<'a> {
-    let mut orfs = orfs::orfs_encoded(&enc[0], &enc[1], code, MIN_GENE_LEN);
-    if closed {
-        orfs::close_ends(&mut orfs, MIN_GENE_LEN);
-    }
-    let mut p = Prepared {
-        seq,
-        enc,
-        orfs,
-        min_len: MIN_GENE_LEN,
-        orf_by_end: Default::default(),
-        orf_by_end_built: false,
-        start_offsets: Vec::new(),
-        start_windows: Vec::new(),
-        sf_rates: Vec::new(),
-        dinuc_prefix: None,
-    };
-    p.index_starts();
-    p
-}
-
 /// Adapt `winner` to a single prepared contig `p`, starting from initial call
 /// `genes` and `init_start_scores` under the unadapted winning model, for
 /// `rounds` MAP-EM rounds. Uses conjugate Empirical Bayes prior strengths (or a
@@ -1958,7 +2037,7 @@ fn adapt_contig_core(
     let mut scores = Vec::new();
     // Contig background hexamers are invariant across adaptation rounds.
     let mut bg_obs = HexamerCounts::new();
-    bg_obs.add_background_both_strands(&p.enc[0]);
+    p.add_background(&mut bg_obs);
 
     for _ in 0..rounds.max(1) {
         let mut obs_hex = bg_obs.clone();
@@ -1970,7 +2049,7 @@ fn adapt_contig_core(
         let mut pairs = prior.adjacency.clone();
 
         let n = p.seq.len();
-        pairs.add_scored_contig(&genes);
+        p.add_pairs(&mut pairs, &genes);
         for g in genes.iter().map(|s| &s.gene) {
             let (a, b) = strand_span(g, n);
             let seq = p.strand_seq(g.strand);
@@ -2221,11 +2300,26 @@ fn predict_bank_contig(
 ) -> (Vec<Scored>, BankChoice) {
     let entries = &prepared.entries;
     let tables = &prepared.tables;
-    let enc_fwd = Encoded::new(seq);
+    let circle = opts.topology.circle(seq);
+    let unrolled = match circle {
+        // Far enough for all of the bank's tables.
+        Some(_) => {
+            let len = |&t: &u8| orfs::unrolled_len(seq, &entries.iter().find(|e| e.trained.table == t).expect("a model per table").code);
+            Cow::Owned(orfs::unroll(seq, tables.iter().map(len).max().expect("a table")))
+        }
+        None => Cow::Borrowed(seq),
+    };
+    // Linear contigs start in intergenic DNA with this probability. Circles
+    // have no start.
+    let ln_start = |e: &BankEntry| if circle.is_some() { 0.0 } else { e.ln_pi_ig };
+    let enc_fwd = Encoded::new(&unrolled);
     let enc_rev = enc_fwd.reverse_complement();
-    scratch.bg_counts.fill_from_encoded(&enc_fwd, &enc_rev, &mut scratch.bg, &mut scratch.bg_touched);
+    match circle {
+        Some(n) => scratch.bg_counts.fill_from_circle(&enc_fwd, &enc_rev, n, &mut scratch.bg, &mut scratch.bg_touched),
+        None => scratch.bg_counts.fill_from_encoded(&enc_fwd, &enc_rev, &mut scratch.bg, &mut scratch.bg_touched),
+    }
     let (mut gc_n, mut acgt_n) = (0usize, 0usize);
-    for &b in &enc_fwd.bases {
+    for &b in &enc_fwd.bases[..seq.len()] {
         acgt_n += usize::from(b < 4);
         gc_n += usize::from(b == 1 || b == 2);
     }
@@ -2274,7 +2368,7 @@ fn predict_bank_contig(
                 let e = &entries[idx];
                 let (c_lp, t_lp) = e.ensure_bg();
                 let bg_ll = scratch.bg_counts.log_lik(c_lp, t_lp);
-                let null_ll = e.ln_pi_ig + seq.len() as f64 * e.ln_1m_q + bg_ll;
+                let null_ll = ln_start(e) + seq.len() as f64 * e.ln_1m_q + bg_ll;
                 scratch.tbl_scores.push((null_ll, idx, bg_ll));
             }
             if scratch.tbl_scores.len() > top_m {
@@ -2302,6 +2396,12 @@ fn predict_bank_contig(
             scratch.needed_tables.push((t, idx, need_sf));
         }
     }
+    let dinuc_prefix = scratch
+        .needed_tables
+        .iter()
+        .any(|&(_, _, need_sf)| need_sf)
+        .then(|| crate::coding::DinucPrefix::new(&enc_fwd))
+        .flatten();
     let mut by_table: Vec<(u8, Prepared, Vec<crate::coding::OrfLocalCounts>)> =
         Vec::with_capacity(scratch.needed_tables.len());
     let mut enc_pair = Some([enc_fwd, enc_rev]);
@@ -2311,9 +2411,9 @@ fn predict_bank_contig(
         } else {
             enc_pair.as_ref().expect("encoded pair").clone()
         };
-        let p = prepare_one(seq, enc, &entries[rep_idx].code, opts.closed);
+        let mut p = Prepared::new(Cow::Borrowed(&unrolled), circle, enc, &entries[rep_idx].code, MIN_GENE_LEN, opts.closed);
+        p.index_starts();
         let local_counts = if need_sf && !p.orfs.is_empty() {
-            let dp = crate::coding::DinucPrefix::new(&p.enc[0]);
             let fwd_bases = &p.enc[0].bases;
             p.orfs
                 .iter()
@@ -2321,7 +2421,7 @@ fn predict_bank_contig(
                     let s = p.strand_seq(o.strand);
                     let be = body_end(o);
                     let sc = (!o.open_3p).then(|| s.codon(o.end - 3)).flatten();
-                    match &dp {
+                    match &dinuc_prefix {
                         Some(prefix) => prefix.span_counts(fwd_bases, o.strand == Strand::Reverse, o.begin, be, sc),
                         None => crate::coding::OrfLocalCounts::from_span(s, o.begin, be, sc),
                     }
@@ -2371,7 +2471,7 @@ fn predict_bank_contig(
         }
         start_scores.clear();
         let (genes, dp_score) = predict_contig_with_score_scratch(p, &bm.model, &mut start_scores, &mut scratch.scoring);
-        let ll = e.ln_pi_ig + seq.len() as f64 * e.ln_1m_q + bg_ll + dp_score;
+        let ll = ln_start(e) + seq.len() as f64 * e.ln_1m_q + bg_ll + dp_score;
         if ll > best_ll {
             best_ll = ll;
             best_idx = idx;
@@ -2412,6 +2512,7 @@ fn predict_bank_contig(
         scratch.best_start_scores = best_start_scores;
     }
 
+    on_contigs([circle], std::slice::from_mut(&mut best_genes));
     (
         best_genes,
         BankChoice {
@@ -2433,30 +2534,47 @@ pub fn predict_with_model(contigs: &[&[u8]], trained: &TrainedModel) -> anyhow::
 
 /// As [`predict_with_model`], optionally enforcing closed contig ends (`-c`).
 pub fn predict_with_model_closed(contigs: &[&[u8]], trained: &TrainedModel, closed: bool) -> anyhow::Result<Prediction> {
-    predict_with_model_options(contigs, trained, closed, 1)
+    predict_with_model_options(contigs, trained, closed, Topology::Linear, 1)
 }
 
-/// As [`predict_with_model_closed`], parallelising across contigs with `threads`.
+/// As [`predict_with_model_closed`], with contigs of the given `topology`,
+/// parallelising across them with `threads`.
 pub fn predict_with_model_options(
     contigs: &[&[u8]],
     trained: &TrainedModel,
     closed: bool,
+    topology: Topology,
     threads: usize,
 ) -> anyhow::Result<Prediction> {
     let threads = threads.max(1);
     let code = GeneticCode::new(trained.table)?;
-    let mut prepared = prepare_parallel(contigs, &code, MIN_GENE_LEN, closed, threads);
+    let mut prepared = prepare_parallel(contigs, &code, MIN_GENE_LEN, closed, topology, threads);
     if trained.features.stopfree {
         populate_sf_rates_parallel(&mut prepared, &trained.hexamers, &code, threads);
     }
     let max_codons = prepared.iter().flat_map(|p| p.orfs.iter().map(|o| (o.end - o.begin) / 3)).max().unwrap_or(0);
     let model = build_model(trained, &code, max_codons);
     let weights: Vec<usize> = prepared.iter().map(|p| p.seq.len()).collect();
-    let genes: Vec<Vec<Scored>> = crate::parallel::map_weighted(&weights, threads, |i| {
+    let mut genes: Vec<Vec<Scored>> = crate::parallel::map_weighted(&weights, threads, |i| {
         let mut start_scores = Vec::new();
         predict_contig(&prepared[i], &model, &mut start_scores)
     });
+    on_contigs(prepared.iter().map(|p| p.circle), &mut genes);
     Ok(Prediction { genes, rounds: Vec::new(), model: Some(trained.clone()), heterogeneity: None, held_out_llr: None })
+}
+
+/// Keep only the ORFs ending at the given stops of each contig. Returns the
+/// stops without one ([`baseline::keep_at_stops`]).
+fn keep_at_stops(prepared: &mut [Prepared], stops: &[Vec<StopSite>]) -> Vec<Vec<StopSite>> {
+    prepared
+        .iter_mut()
+        .zip(stops)
+        .map(|(p, given)| {
+            let missing = baseline::keep_at_stops(&mut p.orfs, p.seq.len(), given, p.circle);
+            p.index();
+            missing
+        })
+        .collect()
 }
 
 /// Oracle-stop prediction using a pre-trained [`TrainedModel`] directly (no
@@ -2465,33 +2583,19 @@ pub fn predict_at_stops_with_model(
     contigs: &[&[u8]],
     stops: &[Vec<StopSite>],
     trained: &TrainedModel,
+    topology: Topology,
 ) -> anyhow::Result<(Prediction, Vec<Vec<StopSite>>)> {
     assert_eq!(contigs.len(), stops.len());
     let code = GeneticCode::new(trained.table)?;
-    let mut prepared = prepare(contigs, &code, 0);
-    let mut missing = Vec::new();
-    for (p, given) in prepared.iter_mut().zip(stops) {
-        let n = p.seq.len();
-        let wanted: HashSet<StopSite> = given.iter().copied().collect();
-        let mut found = HashSet::new();
-        p.orfs.retain(|o| {
-            let keep = o.stop_site(n).is_some_and(|s| wanted.contains(&s)) && (o.open_5p || !o.starts.is_empty());
-            if keep {
-                found.insert(o.stop_site(n).unwrap());
-            }
-            keep
-        });
-        p.index();
-        let mut seen = HashSet::new();
-        missing.push(given.iter().copied().filter(|s| !found.contains(s) && seen.insert(*s)).collect());
-    }
+    let mut prepared = prepare(contigs, &code, 0, topology);
+    let missing = keep_at_stops(&mut prepared, stops);
     if trained.features.stopfree {
         populate_sf_rates(&mut prepared, &trained.hexamers, &code);
     }
     let max_codons = prepared.iter().flat_map(|p| p.orfs.iter().map(|o| (o.end - o.begin) / 3)).max().unwrap_or(0);
     let model = build_model(trained, &code, max_codons);
     let mut start_scores = Vec::new();
-    let genes: Vec<Vec<Scored>> = prepared
+    let mut genes: Vec<Vec<Scored>> = prepared
         .iter()
         .map(|p| {
             start_scores.clear();
@@ -2512,6 +2616,7 @@ pub fn predict_at_stops_with_model(
             gs
         })
         .collect();
+    on_contigs(prepared.iter().map(|p| p.circle), &mut genes);
     Ok((Prediction { genes, rounds: Vec::new(), model: Some(trained.clone()), heterogeneity: None, held_out_llr: None }, missing))
 }
 
@@ -2527,36 +2632,24 @@ pub fn predict_at_stops(
     stops: &[Vec<StopSite>],
     features: Features,
     max_rounds: usize,
+    topology: Topology,
 ) -> (Prediction, Vec<Vec<StopSite>>) {
     assert_eq!(contigs.len(), stops.len());
-    let mut prepared = prepare(contigs, code, 0);
-    let mut missing = Vec::new();
-    for (p, given) in prepared.iter_mut().zip(stops) {
-        let n = p.seq.len();
-        let wanted: HashSet<StopSite> = given.iter().copied().collect();
-        let mut found = HashSet::new();
-        p.orfs.retain(|o| {
-            let keep = o.stop_site(n).is_some_and(|s| wanted.contains(&s)) && (o.open_5p || !o.starts.is_empty());
-            if keep {
-                found.insert(o.stop_site(n).unwrap());
-            }
-            keep
-        });
-        p.index();
-        let mut seen = HashSet::new();
-        missing.push(given.iter().copied().filter(|s| !found.contains(s) && seen.insert(*s)).collect());
-    }
+    let mut prepared = prepare(contigs, code, 0, topology);
+    let missing = keep_at_stops(&mut prepared, stops);
     // Seed: the most upstream start of each ORF.
     let seed = prepared
         .iter()
         .map(|p| {
-            let (genes, _) = baseline::predict_at_stops(p.seq, code, StartRule::Longest, &p.orfs.iter().filter_map(|o| o.stop_site(p.seq.len())).collect::<Vec<_>>());
-            genes.into_iter().map(|gene| Scored { gene, score: 0.0 }).collect()
+            let gene = |o| baseline::orf_gene(o, p.seq.len(), StartRule::Longest);
+            let mut genes: Vec<Scored> = p.orfs.iter().filter_map(gene).map(|gene| Scored { gene, score: 0.0 }).collect();
+            genes.sort_by_key(|c| (c.gene.left, c.gene.right, c.gene.strand == Strand::Reverse));
+            genes
         })
         .collect();
     // The seed is the given stops' genes: no call to narrow.
     let features = Features { seed_coding: false, ..features };
-    let genes = self_train(&mut prepared, code, seed, features, max_rounds, |p, model, start_scores| {
+    let mut prediction = self_train(&mut prepared, code, seed, features, max_rounds, |p, model, start_scores| {
         let n = p.seq.len();
         let context = p.context_weights(model);
         let mut genes: Vec<Scored> = p
@@ -2574,11 +2667,14 @@ pub fn predict_at_stops(
         genes.sort_by_key(|c| (c.gene.left, c.gene.right, c.gene.strand == Strand::Reverse));
         genes
     });
-    (genes, missing)
+    on_contigs(prepared.iter().map(|p| p.circle), &mut prediction.genes);
+    (prediction, missing)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
     use crate::code::StartCodon::Atg;
     use crate::orfs::reverse_complement;
@@ -2707,7 +2803,7 @@ mod tests {
         let sites: Vec<StopSite> = truth.iter().map(|&(_, r)| StopSite { strand: Strand::Forward, pos: r }).collect();
         let exact = |features| {
             let (Prediction { genes: oracle, rounds, .. }, missing) =
-                predict_at_stops(&[&seq], &code, std::slice::from_ref(&sites), features, DEFAULT_MAX_ROUNDS);
+                predict_at_stops(&[&seq], &code, std::slice::from_ref(&sites), features, DEFAULT_MAX_ROUNDS, Topology::Linear);
             assert!(missing[0].is_empty());
             check_rounds(&rounds, &oracle, DEFAULT_MAX_ROUNDS);
             if features.start_prior && rounds.len() > 1 {
@@ -2741,7 +2837,7 @@ mod tests {
         let no_start = StopSite { strand: Strand::Forward, pos: 27 };
         let not_a_stop = StopSite { strand: Strand::Forward, pos: 15 };
         let (Prediction { genes, .. }, missing) =
-            predict_at_stops(&[seq], &code, &[vec![not_a_stop, plus, no_start, plus]], Features::default(), 1);
+            predict_at_stops(&[seq], &code, &[vec![not_a_stop, plus, no_start, plus]], Features::default(), 1, Topology::Linear);
         assert_eq!(genes[0].len(), 1);
         assert_eq!((genes[0][0].gene.left, genes[0][0].gene.right), (3, 18));
         assert_eq!(missing[0], vec![not_a_stop, no_start]);
@@ -2802,11 +2898,11 @@ mod tests {
         let code = GeneticCode::new(11).unwrap();
         let mut state = 11;
         let (seq, _) = synthetic_genome(&mut state);
-        let prepared = prepare(&[&seq], &code, MIN_GENE_LEN);
+        let prepared = prepare(&[&seq], &code, MIN_GENE_LEN, Topology::Linear);
         let bg = background(&prepared);
         let call = predict(&[&seq], &code, Features::default(), 3).genes;
         let seed: Vec<Vec<Scored>> = vec![
-            baseline::predict(&seq, &code, StartRule::Longest)
+            baseline::predict(&seq, &code, StartRule::Longest, Topology::Linear)
                 .into_iter()
                 .filter(|g| g.len() >= MIN_SEED_LEN)
                 .map(|gene| Scored { gene, score: 0.0 })
@@ -2867,7 +2963,7 @@ mod tests {
         let (gs_ad, _) = predict_with_bank(
             &[&seq1],
             &loaded,
-            BankOptions { gc_window: Some(0.1), screen_top: Some(8), adapt: true, adapt_prior_genes: Some(50.0), adapt_rounds: 2, closed: false, threads: 1 },
+            BankOptions { gc_window: Some(0.1), screen_top: Some(8), adapt: true, adapt_prior_genes: Some(50.0), adapt_rounds: 2, closed: false, topology: Topology::Linear, threads: 1 },
         )
         .unwrap();
         assert!(!gs_ad[0].is_empty());
@@ -2911,8 +3007,8 @@ mod tests {
                 assert_eq!(ga.score.to_bits(), gb.score.to_bits());
             }
         }
-        let m1_rep = predict_with_model_options(&multi, &m1, false, 1).unwrap();
-        let m4_rep = predict_with_model_options(&multi, &m1, false, 4).unwrap();
+        let m1_rep = predict_with_model_options(&multi, &m1, false, Topology::Linear, 1).unwrap();
+        let m4_rep = predict_with_model_options(&multi, &m1, false, Topology::Linear, 4).unwrap();
         for (a, b) in m1_rep.genes.iter().zip(&m4_rep.genes) {
             assert_eq!(a.len(), b.len());
             for (ga, gb) in a.iter().zip(b) {
@@ -2999,7 +3095,7 @@ mod tests {
         let code = GeneticCode::new(11).unwrap();
         // One forward ORF: TAA, then TTG at 3, GTG at 9, ATG at 15, stop at 21.
         let seq = b"TAATTGAAAGTGAAAATGAAATAA";
-        let p = prepare(&[seq], &code, 0);
+        let p = prepare(&[seq], &code, 0, Topology::Linear);
         let model = |w: [f64; 3]| Model {
             coding: crate::coding::HexamerCounts::new().model(),
             start: StartPrior::with_weights(w),
@@ -3036,7 +3132,6 @@ mod tests {
         let r = round_stats(&p, &[vec![gene(9, Gtg)]], &[vec![gene(9, Gtg)]], &model([0.0; 3]));
         assert_eq!((r.new, r.start_codons, r.upstream_starts, r.trimmed_bp), (0, [0, 1, 0], 1, 6));
     }
-
     #[test]
     fn bank_scratch_reuse_matches_fresh() {
         let code = GeneticCode::new(11).unwrap();
@@ -3054,22 +3149,137 @@ mod tests {
         }
         let contigs: &[&[u8]] = &[&seq1, short, b"", &ambig, &rc1, short, &seq1];
 
-        for adapt in [false, true] {
-            let opts = BankOptions { adapt, ..BankOptions::meta_default() };
-            let mut reused = BankScratch::new();
-            for seq in contigs {
-                let mut fresh = BankScratch::new();
-                let (got_g, got_c) = prepared.predict_contig(seq, opts, &mut reused);
-                let (want_g, want_c) = prepared.predict_contig(seq, opts, &mut fresh);
-                assert_eq!(got_g.len(), want_g.len());
-                for (a, b) in got_g.iter().zip(&want_g) {
-                    assert_eq!(a.gene, b.gene);
-                    assert_eq!(a.score.to_bits(), b.score.to_bits());
+        for topology in [Topology::Linear, Topology::Circular] {
+            for adapt in [false, true] {
+                let opts = BankOptions { adapt, topology, ..BankOptions::meta_default() };
+                let mut reused = BankScratch::new();
+                for seq in contigs {
+                    let mut fresh = BankScratch::new();
+                    let (got_g, got_c) = prepared.predict_contig(seq, opts, &mut reused);
+                    let (want_g, want_c) = prepared.predict_contig(seq, opts, &mut fresh);
+                    assert_eq!(got_g.len(), want_g.len());
+                    for (a, b) in got_g.iter().zip(&want_g) {
+                        assert_eq!(a.gene, b.gene);
+                        assert_eq!(a.score.to_bits(), b.score.to_bits());
+                    }
+                    assert_eq!(got_c.model_idx, want_c.model_idx);
+                    assert_eq!(got_c.table, want_c.table);
+                    assert_eq!(got_c.log_lik.to_bits(), want_c.log_lik.to_bits());
                 }
-                assert_eq!(got_c.model_idx, want_c.model_idx);
-                assert_eq!(got_c.table, want_c.table);
-                assert_eq!(got_c.log_lik.to_bits(), want_c.log_lik.to_bits());
             }
+        }
+    }
+
+    /// Genes on a circle of `n` bases, first `turn` bases of it cut off and put
+    /// at the end.
+    fn placed(genes: &[Scored], turn: usize, n: usize) -> Vec<(usize, usize, bool, Option<crate::code::StartCodon>, i64)> {
+        let mut v: Vec<_> = genes
+            .iter()
+            .map(|s| {
+                let g = &s.gene;
+                assert!(g.left < n && g.len() <= n, "{g:?} on {n} bp");
+                ((g.left + turn) % n, g.len(), g.strand == Strand::Reverse, g.start_codon, (s.score * 1e6).round() as i64)
+            })
+            .collect();
+        v.sort_by_key(|g| (g.0, g.1, g.2));
+        v
+    }
+
+    #[test]
+    fn a_circle_has_the_same_genes_wherever_it_is_cut() {
+        let code = GeneticCode::new(11).unwrap();
+        let mut state = 31;
+        let (seq, truth) = synthetic_genome(&mut state);
+        let (small, small_truth) = {
+            let (s, t) = synthetic_genome(&mut state);
+            (s[..t[5].1 + 40].to_vec(), t[2])
+        };
+        let (n, m) = (seq.len(), small.len());
+        // In a gene, right at its start, in its stop codon, between two genes.
+        let cuts = [0, truth[7].0 + 100, truth[7].0, truth[7].1 - 1, truth[7].1 + 10];
+        let turned = |s: &[u8], turn: usize| [&s[turn..], &s[..turn]].concat();
+        let options = GenomicsOptions { topology: Topology::Circular, ..Default::default() };
+        let linear = predict(&[&seq], &code, Features::full(), DEFAULT_MAX_ROUNDS);
+        let bank = TrainedBank { comment: None, gc_window: None, models: vec![("m".into(), linear.model.unwrap())] };
+        let all_modes = |turn: usize, small_turn: usize| {
+            let (a, b) = (turned(&seq, turn), turned(&small, small_turn));
+            let contigs: [&[u8]; 2] = [&a, &b];
+            let full = predict_with_options(&contigs, &code, Features::full(), DEFAULT_MAX_ROUNDS, options);
+            // How the contigs fit one model, which decides what is adapted.
+            let fit: Vec<i64> = full.heterogeneity.unwrap().contigs.iter().map(|c| (c.log_bf * 1e6).round() as i64).collect();
+            let mut calls = vec![
+                full.genes,
+                predict_with_options(&contigs, &code, Features::default(), 3, options).genes,
+                predict_with_model_options(&contigs, &bank.models[0].1, false, Topology::Circular, 1).unwrap().genes,
+                predict_with_bank(&contigs, &bank, BankOptions { topology: Topology::Circular, ..BankOptions::meta_default() }).unwrap().0,
+            ];
+            let stops: Vec<Vec<StopSite>> = [(truth[7], turn, n), (small_truth, small_turn, m)]
+                .map(|(gene, turn, n)| vec![StopSite { strand: Strand::Forward, pos: (gene.1 - 1 + n - turn) % n + 1 }])
+                .into();
+            let (p, missing) = predict_at_stops(&contigs, &code, &stops, Features::full(), 2, Topology::Circular);
+            assert!(missing.iter().all(Vec::is_empty), "{missing:?}");
+            calls.push(p.genes);
+            let (p, missing) = predict_at_stops_with_model(&contigs, &stops, &bank.models[0].1, Topology::Circular).unwrap();
+            assert!(missing.iter().all(Vec::is_empty), "{missing:?}");
+            calls.push(p.genes);
+            (calls.iter().map(|c| [placed(&c[0], turn, n), placed(&c[1], small_turn, m)]).collect::<Vec<_>>(), fit)
+        };
+        let (whole, whole_fit) = all_modes(0, 0);
+        assert!(whole[0][0].iter().any(|g| (g.0, g.1) == (truth[7].0, truth[7].1 - truth[7].0)));
+        for turn in cuts {
+            let (again, fit) = all_modes(turn, small_truth.0 + 50);
+            assert_eq!(fit, whole_fit, "cut at {turn}");
+            for (mode, (a, b)) in whole.iter().zip(&again).enumerate() {
+                assert_eq!(a, b, "mode {mode}, cut at {turn}");
+            }
+        }
+        // Nothing is partial, and closed ends change nothing.
+        let closed = predict_with_options(&[&seq], &code, Features::full(), DEFAULT_MAX_ROUNDS, GenomicsOptions { closed: true, ..options });
+        let open = predict_with_options(&[&seq], &code, Features::full(), DEFAULT_MAX_ROUNDS, options);
+        assert_eq!(closed.genes, open.genes);
+        assert!(open.genes[0].iter().all(|s| !s.gene.partial_5p && !s.gene.partial_3p));
+    }
+
+    #[test]
+    fn the_likelihood_of_a_circle_has_no_start() {
+        // Without genes, going round twice is twice as unlikely (in logs). Not
+        // so for a linear contig: it has to start.
+        let code = GeneticCode::new(11).unwrap();
+        let (genome, _) = synthetic_genome(&mut 3);
+        let model = predict(&[&genome], &code, Features::full(), 3).model.unwrap();
+        let bank = TrainedBank { comment: None, gc_window: None, models: vec![("m".into(), model)] };
+        let once = b"TTAATTAATTAAGCTTAATTAATTAACG".to_vec();
+        let twice = once.repeat(2);
+        let ln_p = |topology| {
+            let options = BankOptions { topology, ..BankOptions::meta_default() };
+            let (genes, choices) = predict_with_bank(&[&once, &twice], &bank, options).unwrap();
+            assert!(genes.iter().all(Vec::is_empty));
+            (choices[0].log_lik, choices[1].log_lik)
+        };
+        let (a, b) = ln_p(Topology::Circular);
+        assert!((2.0 * a - b).abs() < 1e-9, "{a} {b}");
+        let (a, b) = ln_p(Topology::Linear);
+        assert!((2.0 * a - b).abs() > 0.1, "{a} {b}");
+    }
+
+    #[test]
+    fn a_gap_in_a_circle_is_still_an_edge() {
+        let code = GeneticCode::new(11).unwrap();
+        let (seq, truth) = synthetic_genome(&mut 12);
+        // The circle is cut in a gap of 60 in the middle of a gene: anywhere in
+        // it, also where neither side is long enough to be a gap by itself.
+        let cut = truth[9].0.midpoint(truth[9].1);
+        let options = GenomicsOptions { topology: Topology::Circular, ..Default::default() };
+        let mut whole = None;
+        for before in [0, 5, 15, 29, 30, 31, 45, 55, 60] {
+            let seq = [&vec![b'N'; 60 - before], &seq[cut..], &seq[..cut], &vec![b'N'; before]].concat();
+            let genes = predict_with_options(&[&seq], &code, Features::full(), DEFAULT_MAX_ROUNDS, options).genes.remove(0);
+            let partial: Vec<(bool, bool)> =
+                genes.iter().map(|s| (s.gene.partial_5p, s.gene.partial_3p)).filter(|p| p.0 || p.1).collect();
+            assert_eq!(partial, [(true, false), (false, true)], "{before} N at the end");
+            assert!(genes.iter().all(|s| s.gene.right <= seq.len()));
+            let genes = placed(&genes, before, seq.len());
+            assert_eq!(whole.get_or_insert_with(|| genes.clone()), &genes, "{before} N at the end");
         }
     }
 }

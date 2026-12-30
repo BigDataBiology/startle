@@ -12,14 +12,14 @@ use std::time::{Instant, SystemTime};
 use anyhow::{Context, Result, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use startle::baseline::{self, Gene, StartRule};
-use startle::flags::{Flag, input_flags_threads, is_note};
+use startle::flags::{Flag, circle_flags_threads, input_flags_threads, is_note};
 use startle::output::CoordFormat;
 use startle::report::{
     GenomeReport, GenomeStatus, RunReport, discover_fasta_files, format_utc_filename_timestamp,
     format_utc_timestamp, gc_fraction, gc_fraction_threads, stem_from_filename,
 };
 use startle::version::LONG_VERSION;
-use startle::{Contig, GeneticCode, StopSite, TrainedBank, TrainedModel, predict};
+use startle::{Contig, GeneticCode, StopSite, Topology, TrainedBank, TrainedModel, predict};
 
 // (not `src/bin/completions.rs`, which Cargo would take for another program)
 #[path = "startle/completions.rs"]
@@ -272,6 +272,10 @@ struct PredictArgs {
     /// Closed ends: disallow partial genes running off contig edges.
     #[arg(short = 'c', long)]
     closed: bool,
+    /// Treat input contigs as circular and enable calling genes spanning the
+    /// origin.
+    #[arg(long)]
+    circular: bool,
     /// In genomics mode on multi-contig inputs: disable default per-contig
     /// heterogeneity detection, host refitting, and Empirical Bayes adaptation.
     #[arg(long)]
@@ -356,6 +360,10 @@ struct ProdigalArgs {
     /// Closed ends: do not allow genes to run off contig edges.
     #[arg(short = 'c')]
     closed: bool,
+    /// Treat all inputs as circular and call origin-spanning genes
+    /// (not a Prodigal option, end > length, NCBI style).
+    #[arg(long)]
+    circular: bool,
     /// Write nucleotide sequences of genes to the selected file.
     #[arg(short = 'd', value_name = "NUC_FILE")]
     nucleotides: Option<PathBuf>,
@@ -481,6 +489,10 @@ enum BankCommand {
     },
 }
 
+fn topology(circular: bool) -> Topology {
+    if circular { Topology::Circular } else { Topology::Linear }
+}
+
 fn invoked_as_prodigal() -> bool {
     std::env::args_os()
         .next()
@@ -593,7 +605,7 @@ fn run_predict(args: PredictArgs, warnings_are_errors: bool) -> Result<()> {
         log_verbose_calls(&contigs, &calls);
     }
 
-    let mut flags = all_flags(&contigs, &calls, threads);
+    let mut flags = all_flags(&contigs, &calls, threads, topology(args.circular));
     if stops.is_some() {
         // The genes to call were given: there are warnings for stops without one.
         flags.retain(|(name, _)| name != "no_genes");
@@ -623,7 +635,7 @@ fn run_predict(args: PredictArgs, warnings_are_errors: bool) -> Result<()> {
         || args.report_md.is_some()
         || args.log.is_some();
     if args.gff.is_some() || !any_output {
-        write_predict_gff(args.gff.as_deref(), &contigs, &calls, &flags, threads)?;
+        write_predict_gff(args.gff.as_deref(), &contigs, &calls, &flags, threads, topology(args.circular))?;
     }
 
     if let Some(faa_path) = &args.faa {
@@ -742,6 +754,9 @@ fn non_default_options(
     if args.closed {
         opts.push("--closed".to_string());
     }
+    if args.circular {
+        opts.push("--circular".to_string());
+    }
     if args.no_stop_codon {
         opts.push("--no-stop-codon".to_string());
     }
@@ -761,12 +776,12 @@ fn predict_one(
     threads: usize,
 ) -> Result<Calls> {
     if let Some(prepared) = prepared_bank {
-        run_bank_mode(contigs, seqs, prepared, args.meta, args.gc_window, args.adapt_prior, args.closed, threads, args.verbose)
+        run_bank_mode(contigs, seqs, prepared, args.meta, args.gc_window, args.adapt_prior, args.closed, topology(args.circular), threads, args.verbose)
     } else if let Some(loaded) = loaded_model {
         let table = loaded.table;
         let (prediction, missing) = match given {
-            None => (predict::predict_with_model_options(seqs, loaded, args.closed, threads)?, vec![]),
-            Some(given) => predict::predict_at_stops_with_model(seqs, given, loaded)?,
+            None => (predict::predict_with_model_options(seqs, loaded, args.closed, topology(args.circular), threads)?, vec![]),
+            Some(given) => predict::predict_at_stops_with_model(seqs, given, loaded, topology(args.circular))?,
         };
         let (genes, scores) = split_scores(prediction.genes);
         Ok(Calls {
@@ -794,6 +809,7 @@ fn predict_one(
             check_contigs: !args.no_contig_adapt || args.contig_stats.is_some(),
             adapt_contigs: !args.no_contig_adapt,
             closed: args.closed,
+            topology: topology(args.circular),
             threads,
         };
         run_genomics_mode(args.model, table, seqs, given, args.max_rounds as usize, gopts, args.verbose)
@@ -824,7 +840,14 @@ fn log_verbose_calls(contigs: &[Contig], calls: &Calls) {
     }
 }
 
-fn write_predict_gff(path: Option<&Path>, contigs: &[Contig], calls: &Calls, flags: &[Flag], threads: usize) -> Result<()> {
+fn write_predict_gff(
+    path: Option<&Path>,
+    contigs: &[Contig],
+    calls: &Calls,
+    flags: &[Flag],
+    threads: usize,
+    topology: Topology,
+) -> Result<()> {
     let mut out = startle::create_output(path)?;
     startle::write_gff_header(&mut out, contigs)?;
     for note in &calls.header_comments {
@@ -835,6 +858,9 @@ fn write_predict_gff(path: Option<&Path>, contigs: &[Contig], calls: &Calls, fla
     }
     if threads <= 1 || contigs.len() <= 1 {
         for (i, c) in contigs.iter().enumerate() {
+            if topology == Topology::Circular {
+                startle::write_gff_region(&mut out, c)?;
+            }
             startle::write_gff_genes(&mut out, &c.id, &calls.genes[i], calls.contig_scores(i))?;
         }
     } else {
@@ -847,6 +873,9 @@ fn write_predict_gff(path: Option<&Path>, contigs: &[Contig], calls: &Calls, fla
             let mut buf = Vec::new();
             for (i, c) in contigs[start..end].iter().enumerate() {
                 let idx = start + i;
+                if topology == Topology::Circular {
+                    startle::write_gff_region(&mut buf, c)?;
+                }
                 startle::write_gff_genes(&mut buf, &c.id, &calls.genes[idx], calls.contig_scores(idx))?;
             }
             Ok(buf)
@@ -1068,7 +1097,7 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
                          io_threads: usize|
      -> Result<GenomeReport> {
         let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
-        let flags = all_flags(contigs, calls, io_threads);
+        let flags = all_flags(contigs, calls, io_threads, topology(args.circular));
         let has_warnings = flags.iter().any(|f| !is_note(f));
         let status = if warnings_are_errors && has_warnings {
             GenomeStatus::Error
@@ -1112,7 +1141,7 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
             }
             if let Some(dir) = &gff_dir {
                 let path = dir.join(format!("{}.gff{comp_suffix}", item.stem));
-                write_predict_gff(Some(&path), contigs, calls, &flags, io_threads)?;
+                write_predict_gff(Some(&path), contigs, calls, &flags, io_threads, topology(args.circular))?;
             }
             if let Some(dir) = &faa_dir {
                 let path = dir.join(format!("{}.faa{comp_suffix}", item.stem));
@@ -1141,7 +1170,7 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
         && threads > 1
         && total_files > 1
     {
-        let bank_opts = bank_options_for_run(prepared, args.meta, args.gc_window, args.adapt_prior, args.closed, 1);
+        let bank_opts = bank_options_for_run(prepared, args.meta, args.gc_window, args.adapt_prior, args.closed, topology(args.circular), 1);
         let mut file_order: Vec<usize> = (0..total_files).collect();
         file_order.sort_unstable_by(|&a, &b| file_weights[b].cmp(&file_weights[a]).then_with(|| a.cmp(&b)));
         let max_in_flight = threads.min(total_files);
@@ -1570,7 +1599,7 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
         ProdigalMode::Meta => {
             let bank = load_bank_for_meta(args.bank.as_deref(), threads)?;
             let prepared = predict::PreparedBank::new(&bank, None)?;
-            let calls = run_bank_mode(&contigs, &seqs, &prepared, true, None, None, args.closed, threads, false)?;
+            let calls = run_bank_mode(&contigs, &seqs, &prepared, true, None, None, args.closed, topology(args.circular), threads, false)?;
             (calls, "Metagenomic")
         }
         ProdigalMode::Single => {
@@ -1579,7 +1608,7 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
             {
                 let loaded = startle::load_model(tpath)?;
                 let table = loaded.table;
-                let pred = predict::predict_with_model_options(&seqs, &loaded, args.closed, threads)?;
+                let pred = predict::predict_with_model_options(&seqs, &loaded, args.closed, topology(args.circular), threads)?;
                 let (genes, scores) = split_scores(pred.genes);
                 let calls = Calls {
                     genes,
@@ -1598,6 +1627,7 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
                     check_contigs: true,
                     adapt_contigs: true,
                     closed: args.closed,
+                    topology: topology(args.circular),
                     threads,
                 };
                 let calls = run_genomics_mode(
@@ -1622,7 +1652,8 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
         }
     };
 
-    let flags = all_flags(&contigs, &calls, threads);
+    let topo = topology(args.circular);
+    let flags = all_flags(&contigs, &calls, threads, topo);
     report_warnings(&flags, Vec::new(), args.quiet, warnings_are_errors)?;
 
     if let Some((path, trained)) = &to_save {
@@ -1648,7 +1679,7 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
         for (i, c) in contigs.iter().enumerate() {
             let tbl = calls.contig_tables.get(i).copied().unwrap_or(11);
             match fmt {
-                CoordFormat::Gff => startle::write_prodigal_gff(&mut out, c, i + 1, &calls.genes[i], calls.contig_scores(i), tbl, run_type)?,
+                CoordFormat::Gff => startle::write_prodigal_gff(&mut out, c, i + 1, &calls.genes[i], calls.contig_scores(i), tbl, run_type, topo)?,
                 CoordFormat::Sco => startle::write_sco(&mut out, c, i + 1, &calls.genes[i], tbl, run_type)?,
                 CoordFormat::Gbk => startle::write_gbk(&mut out, c, i + 1, &calls.genes[i], calls.contig_scores(i), tbl, run_type)?,
             }
@@ -1665,7 +1696,7 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
                 let i = start + j;
                 let tbl = calls.contig_tables.get(i).copied().unwrap_or(11);
                 match fmt {
-                    CoordFormat::Gff => startle::write_prodigal_gff(&mut buf, c, i + 1, &calls.genes[i], calls.contig_scores(i), tbl, run_type)?,
+                    CoordFormat::Gff => startle::write_prodigal_gff(&mut buf, c, i + 1, &calls.genes[i], calls.contig_scores(i), tbl, run_type, topo)?,
                     CoordFormat::Sco => startle::write_sco(&mut buf, c, i + 1, &calls.genes[i], tbl, run_type)?,
                     CoordFormat::Gbk => startle::write_gbk(&mut buf, c, i + 1, &calls.genes[i], calls.contig_scores(i), tbl, run_type)?,
                 }
@@ -1696,8 +1727,11 @@ impl Calls {
 
 /// The flags of a run: what is unusual about the input or its calls (see
 /// [`startle::flags`]).
-fn all_flags(contigs: &[Contig], calls: &Calls, threads: usize) -> Vec<Flag> {
+fn all_flags(contigs: &[Contig], calls: &Calls, threads: usize, topology: Topology) -> Vec<Flag> {
     let mut flags = input_flags_threads(contigs, threads);
+    if topology == Topology::Circular {
+        flags.extend(circle_flags_threads(contigs, threads));
+    }
     flags.extend(calls.flags.iter().cloned());
     let no_sequence = contigs.iter().all(|c| c.seq.is_empty());
     let mut flag = |name: &str, msg: String| flags.push((name.to_string(), msg));
@@ -1941,6 +1975,7 @@ fn bank_options_for_run(
     gc_window: Option<f64>,
     adapt_prior: Option<f64>,
     closed: bool,
+    topology: Topology,
     threads: usize,
 ) -> predict::BankOptions {
     let defaults = if use_meta_defaults {
@@ -1964,6 +1999,7 @@ fn bank_options_for_run(
         adapt_prior_genes,
         adapt_rounds: defaults.adapt_rounds,
         closed,
+        topology,
         threads,
     }
 }
@@ -2009,10 +2045,11 @@ fn run_bank_mode(
     gc_window: Option<f64>,
     adapt_prior: Option<f64>,
     closed: bool,
+    topology: Topology,
     threads: usize,
     verbose: bool,
 ) -> Result<Calls> {
-    let opts = bank_options_for_run(prepared, use_meta_defaults, gc_window, adapt_prior, closed, threads);
+    let opts = bank_options_for_run(prepared, use_meta_defaults, gc_window, adapt_prior, closed, topology, threads);
     let (pred_genes, choices) = predict::predict_with_prepared_bank(seqs, prepared, opts)?;
     if verbose {
         log_verbose_bank_choices(contigs, &choices);
@@ -2033,7 +2070,7 @@ fn run_genomics_mode(
         Table::Fixed(id) => Ok(call_genes(model, &GeneticCode::new(id)?, seqs, given, max_rounds, gopts)),
         Table::Choose11Or4 => {
             let calls_11 = call_genes(model, &GeneticCode::new(11)?, seqs, None, max_rounds, gopts);
-            let choice = startle::recoding::choose_11_or_4(seqs, &calls_11.genes);
+            let choice = startle::recoding::choose_11_or_4(seqs, &calls_11.genes, gopts.topology);
             let density_11 = startle::coding_density(seqs, &calls_11.genes);
             let (mut calls, density_4) = if choice.table == 4 {
                 let calls_4 = call_genes(model, &GeneticCode::new(4)?, seqs, None, max_rounds, gopts);
@@ -2082,7 +2119,7 @@ fn call_genes(
                 None => {
                     let weights: Vec<usize> = seqs.iter().map(|s| s.len()).collect();
                     let gs = startle::parallel::map_weighted(&weights, gopts.threads, |i| {
-                        let mut gs = baseline::predict(seqs[i], code, rule);
+                        let mut gs = baseline::predict(seqs[i], code, rule, gopts.topology);
                         if gopts.closed {
                             gs.retain(|g| !g.partial_5p && !g.partial_3p);
                         }
@@ -2091,7 +2128,7 @@ fn call_genes(
                     (gs, vec![])
                 }
                 Some(given) => {
-                    seqs.iter().zip(given).map(|(s, g)| baseline::predict_at_stops(s, code, rule, g)).unzip()
+                    seqs.iter().zip(given).map(|(s, g)| baseline::predict_at_stops(s, code, rule, g, gopts.topology)).unzip()
                 }
             };
             Calls {
@@ -2110,7 +2147,7 @@ fn call_genes(
             let features = model.features();
             let (prediction, missing) = match given {
                 None => (predict::predict_with_options(seqs, code, features, max_rounds, gopts), vec![]),
-                Some(given) => predict::predict_at_stops(seqs, code, given, features, max_rounds),
+                Some(given) => predict::predict_at_stops(seqs, code, given, features, max_rounds, gopts.topology),
             };
             let flags = weak_model_flag(&prediction, seqs).into_iter().collect();
             let (genes, scores) = split_scores(prediction.genes);

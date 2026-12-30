@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 
 use startle::compress::{self, Format};
 use startle::predict::{self, BankOptions, Scored};
-use startle::{Contig, TrainedBank, TrainedModel};
+use startle::{Contig, Topology, TrainedBank, TrainedModel};
 
 /// The hexamer counts of the seed model, for [`HEXAMERS`].
 const HEXAMER_COUNTS: &str = include_str!("hexamers.txt");
@@ -86,6 +86,10 @@ pub fn fasta(data: &[u8]) {
     }
     let genes = predict::predict_with_model(&seqs(&contigs), &MODEL).unwrap().genes;
     check_genes(&contigs, &genes);
+    let genes = predict::predict_with_model_options(&seqs(&contigs), &MODEL, false, Topology::Circular, 1).unwrap().genes;
+    for (c, g) in contigs.iter().zip(&genes).flat_map(|(c, gs)| gs.iter().map(move |g| (c, g))) {
+        assert!(g.gene.left < c.seq.len() && (1..=c.seq.len()).contains(&g.gene.len()), "{g:?} on {} bp", c.seq.len());
+    }
 
     let mut wrapped = Vec::new();
     for c in &contigs {
@@ -133,6 +137,6 @@ pub fn bank(data: &[u8]) {
 pub fn stops(data: &[u8]) {
     let Ok(mut stops) = startle::read_stops(data) else { return };
     let given: Vec<_> = CONTIGS.iter().map(|c| stops.remove(&c.id).unwrap_or_default()).collect();
-    let (prediction, _) = predict::predict_at_stops_with_model(&seqs(&CONTIGS), &given, &MODEL).unwrap();
+    let (prediction, _) = predict::predict_at_stops_with_model(&seqs(&CONTIGS), &given, &MODEL, Topology::Linear).unwrap();
     check_genes(&CONTIGS, &prediction.genes);
 }

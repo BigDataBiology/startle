@@ -12,9 +12,11 @@
 //! Sequence edges: an ORF that reaches a contig edge, or a long run of
 //! ambiguous bases (see [`MIN_GAP`]), without an in-frame stop is open there.
 //! An ORF open at its 5' end may continue past the edge, so it can be called
-//! as a 5'-partial gene; one open at its 3' end lacks its stop. Contigs are
-//! treated as linear: genes spanning the origin of a circular replicon are
-//! not built yet.
+//! as a 5'-partial gene; one open at its 3' end lacks its stop.
+//!
+//! For circular sequences ([`Topology`]), `unroll` appends enough leading
+//! bases that origin-spanning ORFs read as linear. Then `keep_one_copy` retains
+//! one copy of each ORF.
 
 use crate::code::{CODON_ATG, CODON_GTG, CODON_STOP, CODON_TTG, Encoded, GeneticCode, NO_BASE, NO_CODON, StartCodon};
 
@@ -36,6 +38,23 @@ impl Strand {
             Strand::Forward => "+",
             Strand::Reverse => "-",
         }
+    }
+}
+
+/// Whether sequences have two ends or none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Topology {
+    #[default]
+    Linear,
+    /// The last base connects to the first, so genes may cross the origin.
+    Circular,
+}
+
+impl Topology {
+    /// The length of the circle, if `seq` is one. (Below 3 bp there is no codon
+    /// to go round with, so it is as good as linear.)
+    pub(crate) fn circle(self, seq: &[u8]) -> Option<usize> {
+        (self == Self::Circular && seq.len() >= 3).then_some(seq.len())
     }
 }
 
@@ -89,7 +108,7 @@ pub struct StopSite {
 impl Orf {
     /// The stop of this ORF as a [`StopSite`] on a contig of length `len`, or
     /// None if it has no stop (`open_3p`).
-    pub fn stop_site(&self, len: usize) -> Option<StopSite> {
+    pub const fn stop_site(&self, len: usize) -> Option<StopSite> {
         if self.open_3p {
             return None;
         }
@@ -101,18 +120,19 @@ impl Orf {
     }
 }
 
+fn complement(b: u8) -> u8 {
+    match b {
+        b'A' => b'T',
+        b'C' => b'G',
+        b'G' => b'C',
+        b'T' => b'A',
+        _ => b'N',
+    }
+}
+
 /// Reverse complement (upper case; anything but A/C/G/T becomes N).
 pub fn reverse_complement(seq: &[u8]) -> Vec<u8> {
-    seq.iter()
-        .rev()
-        .map(|&b| match b {
-            b'A' => b'T',
-            b'C' => b'G',
-            b'G' => b'C',
-            b'T' => b'A',
-            _ => b'N',
-        })
-        .collect()
+    seq.iter().rev().map(|&b| complement(b)).collect()
 }
 
 /// Map a half-open interval `[a, b)` in strand coordinates to a half-open
@@ -252,6 +272,66 @@ pub fn orfs_encoded(forward: &Encoded, reverse: &Encoded, code: &GeneticCode, mi
     let mut out = orfs_on_strand_encoded(forward, Strand::Forward, code, min_len);
     out.extend(orfs_on_strand_encoded(reverse, Strand::Reverse, code, min_len));
     out
+}
+
+/// Bases flanking each ORF to cover the upstream start window and distinguish
+/// real gaps from short `N` runs (±2 bp for frame alignment).
+const FLANK: usize = MIN_GAP + 2;
+const _: () = assert!(FLANK >= crate::context::UP);
+
+/// Unrolled length so every ORF of `code` appears whole with [`FLANK`] bp on
+/// both sides. Set by the furthest next stop (3' forward, 5' reverse) from
+/// `n + FLANK` across all frames.
+pub(crate) fn unrolled_len(seq: &[u8], code: &GeneticCode) -> usize {
+    let n = seq.len();
+    // Frame codons repeat after one lap if `n` divides by 3, else three. A
+    // frame without a stop by then has none.
+    let laps = if n.is_multiple_of(3) { n } else { 3 * n };
+    let base = |i: usize| seq[i % n];
+    let forward_stop = |i: usize| code.is_stop_at(&[base(i), base(i + 1), base(i + 2)], 0);
+    let reverse_stop = |i: usize| code.is_stop_at(&[base(i + 2), base(i + 1), base(i)].map(complement), 0);
+    let reach = (0..3)
+        .map(|frame| {
+            let first = n + FLANK + frame;
+            let codons = || (first..first + laps).step_by(3);
+            let past = |stop: Option<usize>| stop.map_or(first + laps, |i| i + 3);
+            past(codons().find(|&i| forward_stop(i))).max(past(codons().find(|&i| reverse_stop(i))))
+        })
+        .max()
+        .expect("three frames");
+    reach + FLANK
+}
+
+/// The first `len` bases read going round the circle `seq`.
+pub(crate) fn unroll(seq: &[u8], len: usize) -> Vec<u8> {
+    let mut out = seq.repeat(len / seq.len());
+    out.extend_from_slice(&seq[..len % seq.len()]);
+    out
+}
+
+/// Keep one whole copy per ORF (`FLANK` bp padding) by taking starts in
+/// `[FLANK, n + FLANK)`. Trim the 5' end of ORFs longer than `n`.
+pub(crate) fn keep_one_copy(orfs: &mut Vec<Orf>, n: usize, len: usize, min_len: usize) {
+    orfs.retain_mut(|o| {
+        let (left, right) = to_contig(o.strand, o.begin, o.end, len);
+        if left < FLANK || left >= n + FLANK || right + FLANK > len {
+            return false;
+        }
+        if o.end - o.begin > n {
+            o.begin = o.end - n / 3 * 3;
+            o.starts.retain(|s| s.pos >= o.begin);
+        }
+        o.max_len() >= min_len
+    });
+}
+
+/// Like [`orfs`] on a circle, also returning the unrolled length for the ORF
+/// coordinates.
+pub(crate) fn orfs_on_circle(seq: &[u8], code: &GeneticCode, min_len: usize) -> (Vec<Orf>, usize) {
+    let len = unrolled_len(seq, code);
+    let mut out = orfs(&unroll(seq, len), code, min_len);
+    keep_one_copy(&mut out, seq.len(), len, min_len);
+    (out, len)
 }
 
 /// Enforce closed contig ends (Prodigal `-c`): drop 3'-open ORFs and disallow
@@ -479,5 +559,66 @@ mod tests {
             let (l, r) = to_contig(Strand::Reverse, a, a + 3, seq.len());
             assert_eq!(reverse_complement(&seq[l..r]), rc[a..a + 3].to_vec());
         }
+    }
+
+    /// The ORFs of a circle, on it: strand, begin and starts modulo its length,
+    /// length and open ends.
+    fn on_circle(seq: &[u8], code: &GeneticCode, turned: usize) -> Vec<(bool, usize, usize, Vec<usize>, bool, bool)> {
+        let n = seq.len();
+        let (orfs, len) = orfs_on_circle(seq, code, 0);
+        let mut out: Vec<_> = orfs
+            .iter()
+            .map(|o| {
+                let (left, _) = to_contig(o.strand, o.begin, o.end, len);
+                let starts = o.starts.iter().map(|s| o.end - s.pos).collect();
+                (o.strand == Strand::Reverse, (left + turned) % n, o.end - o.begin, starts, o.open_5p, o.open_3p)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn orfs_of_a_circle_do_not_depend_on_the_cut() {
+        let mut state = 8;
+        let mut around = 0;
+        for table in [11, 4] {
+            let code = GeneticCode::new(table).unwrap();
+            for len in [3, 4, 5, 6, 29, 90, 100, 101, 1000, 5000] {
+                for case in 0..12 {
+                    let mut seq = random_seq(len, &mut state, case % 3 == 0);
+                    if case % 4 == 1 {
+                        // Few stops: ORFs that go round more than once.
+                        seq.iter_mut().filter(|b| **b == b'T').for_each(|b| *b = b'C');
+                        seq[len / 2] = b'T';
+                    }
+                    if case % 4 == 2 && len > 200 {
+                        seq[20..20 + MIN_GAP].fill(b'N');
+                    }
+                    let all = on_circle(&seq, &code, 0);
+                    // Every stop codon ends one ORF, as long as the circle at most.
+                    let mut twice = seq.repeat(2);
+                    twice.extend_from_slice(&seq);
+                    let rc = reverse_complement(&twice);
+                    let stops: usize = [&twice, &rc].iter().map(|s| (0..len).filter(|&i| code.is_stop_at(s, i)).count()).sum();
+                    assert_eq!(all.iter().filter(|o| !o.5).count(), stops, "{len} bp");
+                    assert!(all.iter().all(|o| o.2 <= len && o.3.iter().all(|&s| s <= o.2)));
+                    around += all.iter().filter(|o| o.2 + 3 > len).count();
+                    // Every way of cutting the gap, too.
+                    let in_gap = if case % 4 == 2 && len > 200 { 20..20 + MIN_GAP } else { 0..0 };
+                    for turn in [1, 2, len / 3, len - 1].into_iter().chain(in_gap) {
+                        let turned = [&seq[turn..], &seq[..turn]].concat();
+                        assert_eq!(on_circle(&turned, &code, turn), all, "{len} bp turned by {turn}");
+                    }
+                }
+            }
+        }
+        assert!(around > 0, "no ORF goes all the way round");
+        // Concrete origin-spanning ORF split mid-codon (GAAA TAA CC | TAA ATG AA), with min_len filtering.
+        let (orfs, _) = orfs_on_circle(b"GAAATAACCTAAATGAA", &t11(), 9);
+        let genes: Vec<_> = orfs.iter().filter(|o| o.strand == Strand::Forward && !o.starts.is_empty()).collect();
+        assert_eq!(genes.len(), 1, "{orfs:?}");
+        assert_eq!((genes[0].starts[0].pos % 17, genes[0].end - genes[0].starts[0].pos), (12, 12));
+        assert!(!genes[0].open_5p && !genes[0].open_3p);
     }
 }

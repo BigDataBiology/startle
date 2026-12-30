@@ -191,11 +191,33 @@ impl HexamerCounts {
     /// counts via [`RC_HEX`] (exact match to calling [`Self::add_background_encoded`]
     /// on both `fwd` and `rev`).
     pub fn add_background_both_strands(&mut self, fwd: &Encoded) {
-        let bases = &fwd.bases;
+        self.add_background_bases(&fwd.bases, fwd.has_ambig);
+    }
+
+    /// Like [`Self::add_background_both_strands`] for an unrolled circle of `n`
+    /// bases (`orfs::unroll`). Counts every hexamer, dinucleotide, and base once,
+    /// including those across the origin.
+    pub(crate) fn add_background_circle(&mut self, unrolled: &Encoded, n: usize) {
+        // `n` hexamers span `n + 5` bases, so the last 5 bases and 4
+        // dinucleotides would be counted twice.
+        self.add_background_bases(&unrolled.bases[..n + 5], unrolled.has_ambig);
+        let twice = &unrolled.bases[n..n + 5];
+        for b in twice.iter().filter(|&&b| b != NO_BASE).map(|&b| usize::from(b)) {
+            self.bg_bases[b] -= 1;
+            self.bg_bases[3 - b] -= 1;
+        }
+        for w in twice.windows(2).filter(|w| !w.contains(&NO_BASE)) {
+            let (b, c) = (usize::from(w[0]), usize::from(w[1]));
+            self.bg_dinucs[b][c] -= 1;
+            self.bg_dinucs[3 - c][3 - b] -= 1;
+        }
+    }
+
+    fn add_background_bases(&mut self, bases: &[u8], has_ambig: bool) {
         let mut hex = [0u32; N_HEXAMERS];
         let mut b_cnt = [0u64; 4];
         let mut di = [[0u64; 4]; 4];
-        if !fwd.has_ambig {
+        if !has_ambig {
             if let Some(&first) = bases.first() {
                 let mut prev = first as usize & 3;
                 b_cnt[prev] += 1;
@@ -935,19 +957,31 @@ impl BgContigCounts {
         scratch: &mut [u32; N_HEXAMERS],
         touched: &mut Vec<u16>,
     ) {
+        self.fill_from_slices(&fwd.bases, &fwd.codons, &rev.codons, fwd.has_ambig, scratch, touched);
+    }
+
+    fn fill_from_slices(
+        &mut self,
+        fwd_bases: &[u8],
+        fwd_codons: &[u8],
+        rev_codons: &[u8],
+        has_ambig: bool,
+        scratch: &mut [u32; N_HEXAMERS],
+        touched: &mut Vec<u16>,
+    ) {
         self.first_codons.clear();
         self.transitions.clear();
         touched.clear();
         let mut fc_arr = [0u32; 64];
-        let n = fwd.len();
-        if !fwd.has_ambig && n >= 6 {
+        let n = fwd_bases.len();
+        if !has_ambig && n >= 6 {
             // Clean sequence: every position 0..n-5 is a transition in exactly
             // one forward frame, and its reverse complement in one reverse frame.
             for f in 0..3 {
-                fc_arr[fwd.codons[f] as usize & 63] += 1;
-                fc_arr[rev.codons[f] as usize & 63] += 1;
+                fc_arr[fwd_codons[f] as usize & 63] += 1;
+                fc_arr[rev_codons[f] as usize & 63] += 1;
             }
-            let bases = &fwd.bases;
+            let bases = fwd_bases;
             let mut idx = ((bases[0] as usize & 3) << 8)
                 | ((bases[1] as usize & 3) << 6)
                 | ((bases[2] as usize & 3) << 4)
@@ -981,8 +1015,7 @@ impl BgContigCounts {
             return;
         }
         let mut codons_scored = 0usize;
-        for seq in [fwd, rev] {
-            let n = seq.len();
+        for codons in [fwd_codons, rev_codons] {
             if n < 3 {
                 continue;
             }
@@ -990,7 +1023,7 @@ impl BgContigCounts {
                 let mut i = frame;
                 let mut prev: Option<usize> = None;
                 while i + 3 <= n {
-                    let c = seq.codons[i];
+                    let c = codons[i];
                     if c != crate::code::NO_CODON {
                         let cu = c as usize;
                         match prev {
@@ -1024,6 +1057,40 @@ impl BgContigCounts {
             self.transitions.push((h, cnt as f64));
         }
         self.scale = if codons_scored == 0 { 0.0 } else { n as f64 / (3.0 * codons_scored as f64) };
+    }
+
+    /// As [`Self::fill_from_encoded`] for an unrolled circle of `n` bases. Every
+    /// codon has a predecessor, so frame-opening codons (repeated at `n + 5`)
+    /// are excluded.
+    pub(crate) fn fill_from_circle(
+        &mut self,
+        fwd: &Encoded,
+        rev: &Encoded,
+        n: usize,
+        scratch: &mut [u32; N_HEXAMERS],
+        touched: &mut Vec<u16>,
+    ) {
+        let len = n + 5;
+        let rev_off = rev.len() - len;
+        let fwd_codons = &fwd.codons[..len - 2];
+        let rev_codons = &rev.codons[rev_off..rev_off + len - 2];
+        self.fill_from_slices(&fwd.bases[..len], fwd_codons, rev_codons, fwd.has_ambig, scratch, touched);
+        let mut codons_scored: f64 = self.first_codons.iter().map(|c| c.1).chain(self.transitions.iter().map(|t| t.1)).sum();
+        for &c in fwd_codons[..3].iter().chain(&rev_codons[..3]).filter(|&&c| c != crate::code::NO_CODON) {
+            self.first_codons.iter_mut().find(|f| f.0 == c).expect("it was counted").1 -= 1.0;
+            codons_scored -= 1.0;
+        }
+        self.first_codons.retain(|f| f.1 > 0.0);
+        self.scale = if codons_scored > 0.0 { n as f64 / (3.0 * codons_scored) } else { 0.0 };
+    }
+
+    /// Owned wrapper around [`Self::fill_from_circle`].
+    #[cfg(test)]
+    pub(crate) fn from_circle(fwd: &Encoded, rev: &Encoded, n: usize, scratch: &mut [u32; N_HEXAMERS]) -> Self {
+        let mut out = Self::default();
+        let mut touched = Vec::new();
+        out.fill_from_circle(fwd, rev, n, scratch, &mut touched);
+        out
     }
 
     /// Exact background codon-chain log-likelihood (matching
@@ -1800,7 +1867,6 @@ mod tests {
         }
         assert!((sm_ad - sm_base).abs() < 1e-12);
     }
-
     #[test]
     fn bg_contig_counts_reuse_matches_fresh() {
         let mut h = HexamerCounts::new();
@@ -1828,6 +1894,45 @@ mod tests {
             assert_eq!(reused.first_codons, fresh.first_codons);
             assert_eq!(reused.transitions, fresh.transitions);
             assert_eq!(reused.log_lik(&codon_lp, &trans_lp).to_bits(), fresh.log_lik(&codon_lp, &trans_lp).to_bits());
+        }
+    }
+
+    #[test]
+    fn a_circle_is_counted_once_wherever_it_is_cut() {
+        let mut state = 4u64;
+        for n in [7, 100, 3001] {
+            for with_n in [false, true] {
+                let seq: Vec<u8> = (0..n)
+                    .map(|_| {
+                        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        let r = (state >> 33) as usize;
+                        if with_n && r.is_multiple_of(40) { b'N' } else { b"ACGT"[r % 4] }
+                    })
+                    .collect();
+                let mut before: Option<(HexamerCounts, f64)> = None;
+                for turn in [0, 1, n / 2, n - 1] {
+                    let turned = [&seq[turn..], &seq[..turn]].concat();
+                    let unrolled = Encoded::new(&crate::orfs::unroll(&turned, n + 40));
+                    let mut counts = HexamerCounts::new();
+                    counts.add_background_circle(&unrolled, n);
+                    let acgt = 2 * seq.iter().filter(|b| **b != b'N').count() as u64;
+                    assert_eq!(counts.bg_bases.iter().sum::<u64>(), acgt);
+                    if !with_n {
+                        assert_eq!(counts.background.iter().sum::<u64>(), 2 * n as u64);
+                        assert_eq!(counts.bg_dinucs.iter().flatten().sum::<u64>(), 2 * n as u64);
+                    }
+                    // A bank's view of it, under any model.
+                    let bg = BgContigCounts::from_circle(&unrolled, &unrolled.reverse_complement(), n, &mut [0; N_HEXAMERS]);
+                    let codon_lp: [f64; 64] = std::array::from_fn(|c| -(c as f64) - 1.0);
+                    let trans_lp: [f64; N_HEXAMERS] = std::array::from_fn(|h| -((h * 7 % 13) as f64) - 0.5);
+                    let ll = bg.log_lik(&codon_lp, &trans_lp);
+                    if let Some((c, l)) = &before {
+                        assert_eq!((&c.background, c.bg_bases, c.bg_dinucs), (&counts.background, counts.bg_bases, counts.bg_dinucs));
+                        assert!((l - ll).abs() < 1e-9 * l.abs().max(1.0), "{l} {ll}");
+                    }
+                    before = Some((counts, ll));
+                }
+            }
         }
     }
 }

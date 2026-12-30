@@ -25,6 +25,7 @@
 //! constants below), and a contig is treated as discordant if that is the more
 //! likely ([`ContigFit::is_discordant`]).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -131,6 +132,14 @@ pub struct Heterogeneity {
 
 /// Precomputed per-contig gene-derived observations for heterogeneity analysis.
 pub(crate) struct ContigObs<'a> {
+    /// Length of the contig.
+    pub len: usize,
+    /// Dispersion block start offset. Zero if linear, cut-independent on circles.
+    pub origin: usize,
+    /// Bases of the contig from `origin` onward. Circles wrap all the way
+    /// round and append their first 3 bases.
+    pub bases: Cow<'a, [u8]>,
+    /// Gene strands (unrolled length > `len` for circles, see [`crate::orfs::unroll`]).
     pub enc_fwd: &'a Encoded,
     pub enc_rev: &'a Encoded,
     pub genes: &'a [Gene],
@@ -138,6 +147,11 @@ pub(crate) struct ContigObs<'a> {
     pub start_events: Vec<(usize, usize)>,
     /// Confident upstream context base indices (`[u8; CTX_UP]`, `>= 4` = missing) with `midpoint_bp`.
     pub ctx_events: Vec<(usize, [u8; CTX_UP])>,
+}
+
+/// The midpoint of a gene, from `origin` on a contig of length `len`.
+pub(crate) const fn midpoint(g: &Gene, origin: usize, len: usize) -> usize {
+    (g.left.midpoint(g.right) % len + len - origin) % len
 }
 
 /// Per-gene confident start/context event lists `(midpoint_bp, value)`.
@@ -215,24 +229,6 @@ fn count_coding_codons(obs: &ContigObs) -> [f64; 64] {
         add_gene_codons(obs.enc_fwd, obs.enc_rev, g, n, &mut cnt);
     }
     cnt
-}
-
-fn coding_density_one(genes: &[Gene], len: usize) -> f64 {
-    if len == 0 {
-        return 0.0;
-    }
-    let mut spans: Vec<(usize, usize)> = genes.iter().map(|g| (g.left, g.right)).collect();
-    spans.sort_unstable();
-    let mut covered = 0usize;
-    let mut end = 0usize;
-    for (left, right) in spans {
-        let l = left.max(end);
-        if right > l {
-            covered += right - l;
-            end = right;
-        }
-    }
-    covered as f64 / len as f64
 }
 
 fn gc_fraction(bases: &[u8]) -> f64 {
@@ -386,16 +382,16 @@ fn block_size_for(lens: &[usize], w_host: &[f64], bucket: usize) -> usize {
 }
 
 fn scale_matched_4mer_alpha(obs: &[ContigObs], counts: &[[f64; N_CANON_4MERS]], w_host: &[f64], bucket: usize) -> f64 {
-    let lens: Vec<usize> = obs.iter().map(|o| o.enc_fwd.bases.len()).collect();
+    let lens: Vec<usize> = obs.iter().map(|o| o.len).collect();
     let blk = block_size_for(&lens, w_host, bucket);
     let mut acc = KleinmanAcc::new();
     for (o, &w) in obs.iter().zip(w_host) {
-        if w < MIN_HOST_WEIGHT || o.enc_fwd.bases.len() < 2 * blk {
+        if w < MIN_HOST_WEIGHT || o.len < 2 * blk {
             continue;
         }
-        let n_blk = o.enc_fwd.bases.len() / blk;
+        let n_blk = o.len / blk;
         let blocks: Vec<Vec<f64>> = (0..n_blk)
-            .map(|bi| count_4mers(&o.enc_fwd.bases[bi * blk..(bi + 1) * blk]).to_vec())
+            .map(|bi| count_4mers(&o.bases[bi * blk..(bi + 1) * blk]).to_vec())
             .collect();
         acc.add_group(&blocks, w);
     }
@@ -421,19 +417,19 @@ fn scale_matched_coding_alpha(
     w_host: &[f64],
     bucket: usize,
 ) -> f64 {
-    let lens: Vec<usize> = obs.iter().map(|o| o.enc_fwd.bases.len()).collect();
+    let lens: Vec<usize> = obs.iter().map(|o| o.len).collect();
     let blk = block_size_for(&lens, w_host, bucket);
     let mut acc = KleinmanAcc::new();
     for (o, &w) in obs.iter().zip(w_host) {
-        let len = o.enc_fwd.bases.len();
+        let len = o.len;
         if w < MIN_HOST_WEIGHT || len < 2 * blk {
             continue;
         }
         let n_blk = len / blk;
         let mut raw_blocks = vec![[0.0f64; 64]; n_blk];
         for g in o.genes {
-            let bi = ((g.left + g.right) / 2 / blk).min(n_blk - 1);
-            add_gene_codons(o.enc_fwd, o.enc_rev, g, len, &mut raw_blocks[bi]);
+            let bi = (midpoint(g, o.origin, len) / blk).min(n_blk - 1);
+            add_gene_codons(o.enc_fwd, o.enc_rev, g, o.enc_fwd.len(), &mut raw_blocks[bi]);
         }
         let blocks: Vec<Vec<f64>> = raw_blocks
             .iter()
@@ -462,12 +458,12 @@ fn scale_matched_start_alphas(
     w_host: &[f64],
     bucket: usize,
 ) -> (f64, f64) {
-    let lens: Vec<usize> = obs.iter().map(|o| o.enc_fwd.bases.len()).collect();
+    let lens: Vec<usize> = obs.iter().map(|o| o.len).collect();
     let blk = block_size_for(&lens, w_host, bucket);
     let mut acc_st = KleinmanAcc::new();
     let mut acc_ctx = KleinmanAcc::new();
     for (o, &w) in obs.iter().zip(w_host) {
-        let len = o.enc_fwd.bases.len();
+        let len = o.len;
         if w < MIN_HOST_WEIGHT || len < 2 * blk {
             continue;
         }
@@ -525,13 +521,10 @@ fn scale_matched_start_alphas(
 /// Analyze contig heterogeneity across a multi-contig genome (`obs.len() >= 2`).
 pub(crate) fn analyze(obs: &[ContigObs], code: &GeneticCode) -> Heterogeneity {
     let m = obs.len();
-    let lens: Vec<usize> = obs.iter().map(|o| o.enc_fwd.bases.len()).collect();
-    let gcs: Vec<f64> = obs.iter().map(|o| gc_fraction(&o.enc_fwd.bases)).collect();
-    let densities: Vec<f64> = obs
-        .iter()
-        .map(|o| coding_density_one(o.genes, o.enc_fwd.bases.len()))
-        .collect();
-    let comp_counts: Vec<[f64; N_CANON_4MERS]> = obs.iter().map(|o| count_4mers(&o.enc_fwd.bases)).collect();
+    let lens: Vec<usize> = obs.iter().map(|o| o.len).collect();
+    let gcs: Vec<f64> = obs.iter().map(|o| gc_fraction(&o.bases[..o.len])).collect();
+    let densities: Vec<f64> = obs.iter().map(|o| crate::covered_bases(o.genes, o.len) as f64 / o.len.max(1) as f64).collect();
+    let comp_counts: Vec<[f64; N_CANON_4MERS]> = obs.iter().map(|o| count_4mers(&o.bases)).collect();
     let cod_counts: Vec<[f64; 64]> = obs.iter().map(count_coding_codons).collect();
     let mut start_counts = vec![[0.0f64; 3]; m];
     let mut ctx_counts = vec![[[0.0f64; 4]; CTX_UP]; m];
@@ -957,7 +950,8 @@ pub(crate) fn estimate_contig_eb_prior(
 /// and start scores (for [`analyze`]).
 pub(crate) fn extract_start_events(
     genes: &[Gene],
-    seq_len: usize,
+    origin: usize,
+    len: usize,
     is_confident: impl Fn(&Gene) -> Option<(usize, Option<[u8; CTX_UP]>)>,
 ) -> StartEvents {
     let mut start_events = Vec::new();
@@ -966,10 +960,7 @@ pub(crate) fn extract_start_events(
         if g.partial_5p || g.start_codon.is_none() {
             continue;
         }
-        let mid = (g.left + g.right) / 2;
-        if mid >= seq_len {
-            continue;
-        }
+        let mid = midpoint(g, origin, len);
         if let Some((st_idx, ctx_win)) = is_confident(g) {
             start_events.push((mid, st_idx));
             if let Some(w) = ctx_win {

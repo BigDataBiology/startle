@@ -5,6 +5,10 @@ first release is in `docs/model-history.md`.
 
 ## 0.2.0 (unreleased)
 
+- `--circular` (`startle predict`, `startle prodigal`) treats all inputs as
+  circular and calls genes across the origin, independent of cut point. Follows
+  NCBI/PGAP conventions (`end > length` in GFF3, `join` in GenBank). Adds
+  `repeated_ends` when a sequence repeats its start at its end.
 - Compact binary model bank format (`STBK\x01`, `--binary` on `startle bank build`
   and `startle bank edit`, auto-detected on load) and direct single-pass zstd
   decompression for in-memory banks: release builds now embed the default `k=75`

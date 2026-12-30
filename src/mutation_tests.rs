@@ -9,7 +9,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::orfs::StopSite;
 use crate::predict::{self, BankOptions, Features, Scored};
-use crate::{Contig, GeneticCode, Strand, TrainedBank, TrainedModel, read_fasta_from, read_stops};
+use crate::{Contig, GeneticCode, Strand, Topology, TrainedBank, TrainedModel, read_fasta_from, read_stops};
 
 /// xorshift64.
 struct Rng(u64);
@@ -126,11 +126,15 @@ fn cases(n: u64, case: impl Fn(&mut Rng)) {
     }
 }
 
-fn check_genes(contigs: &[Contig], genes: &[Vec<Scored>]) {
+fn check_genes(contigs: &[Contig], genes: &[Vec<Scored>], topology: Topology) {
     assert_eq!(contigs.len(), genes.len());
     for (c, gs) in contigs.iter().zip(genes) {
+        let n = c.seq.len();
         for g in gs {
-            assert!(g.gene.left < g.gene.right && g.gene.right <= c.seq.len(), "{:?} on {} bp", g.gene, c.seq.len());
+            let (left, right) = (g.gene.left, g.gene.right);
+            // On a circle, a gene may cross the end, but not go round twice.
+            let max = if topology == Topology::Circular { left + n } else { n };
+            assert!(left < n && left < right && right <= max, "{:?} on {n} bp", g.gene);
             assert!(g.score.is_finite(), "{g:?}");
         }
     }
@@ -165,11 +169,16 @@ fn damaged_fasta() {
     cases(60, |rng| {
         let Ok(contigs) = read_fasta_from(mutate_bytes(&good, rng).as_slice(), "test") else { return };
         let p = predict::predict(&seqs(&contigs), &code, Features::full(), 5);
-        check_genes(&contigs, &p.genes);
+        check_genes(&contigs, &p.genes, Topology::Linear);
         // Whatever it was trained on, a model that was written can be read.
         if let Some(m) = p.model {
             TrainedModel::from_reader(text(|w| m.to_writer(w)).as_bytes()).unwrap();
         }
+        let options = predict::GenomicsOptions { topology: Topology::Circular, ..Default::default() };
+        let p = predict::predict_with_options(&seqs(&contigs), &code, Features::full(), 3, options);
+        check_genes(&contigs, &p.genes, Topology::Circular);
+        let genes: Vec<_> = p.genes.iter().map(|gs| gs.iter().map(|s| s.gene.clone()).collect()).collect();
+        crate::recoding::choose_11_or_4(&seqs(&contigs), &genes, Topology::Circular);
     });
 }
 
@@ -181,7 +190,7 @@ fn damaged_models() {
     cases(1500, |rng| {
         let Ok(m) = TrainedModel::from_reader(mutate_lines(&good, rng).as_bytes()) else { return };
         let p = predict::predict_with_model(&seqs(&contigs), &m).unwrap();
-        check_genes(&contigs, &p.genes);
+        check_genes(&contigs, &p.genes, Topology::Linear);
         // As `startle bank build` does; refused if tables or features differ.
         // (The result can be refused too: scaling a model of few genes and
         // absurdly large counts to 1,000 genes takes them out of range.)
@@ -201,7 +210,7 @@ fn damaged_banks() {
     cases(400, |rng| {
         let Ok(bank) = TrainedBank::from_bytes(mutate_lines(&good, rng).as_bytes()) else { return };
         if let Ok((genes, _)) = predict::predict_with_bank(&seqs(&contigs), &bank, BankOptions::meta_default()) {
-            check_genes(&contigs, &genes);
+            check_genes(&contigs, &genes, Topology::Linear);
         }
     });
 }
@@ -226,8 +235,10 @@ fn damaged_stop_lists() {
         bad.extend_from_slice(format!("c1\t{}\t{}\n", rng.pick(&["+", "-"]), rng.pick(&["1", "2", "3", "18446744073709551615"])).as_bytes());
         let Ok(mut stops) = read_stops(bad.as_slice()) else { return };
         let given: Vec<Vec<StopSite>> = contigs.iter().map(|c| stops.remove(&c.id).unwrap_or_default()).collect();
-        let (p, _) = predict::predict_at_stops(&seqs(&contigs), &code, &given, Features::full(), 2);
+        let (p, _) = predict::predict_at_stops(&seqs(&contigs), &code, &given, Features::full(), 2, Topology::Linear);
         assert_eq!(p.genes.len(), contigs.len());
+        let (p, _) = predict::predict_at_stops(&seqs(&contigs), &code, &given, Features::full(), 2, Topology::Circular);
+        check_genes(&contigs, &p.genes, Topology::Circular);
     });
 }
 

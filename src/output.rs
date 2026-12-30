@@ -12,7 +12,7 @@ use anyhow::Result;
 use crate::Contig;
 use crate::baseline::Gene;
 use crate::code::GeneticCode;
-use crate::orfs::{Strand, reverse_complement};
+use crate::orfs::{Strand, Topology, reverse_complement};
 
 /// Coordinate output format for `startle prodigal -f`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,12 +23,17 @@ pub enum CoordFormat {
 }
 
 /// Extract a gene's 5'→3' coding nucleotide sequence (including stop codon when
-/// `!g.partial_3p`, reverse-complemented on the `-` strand).
+/// `!g.partial_3p`, reverse-complemented on the `-` strand). A gene ending past
+/// the end of the contig crosses the origin of a circle.
 pub fn gene_dna(contig_seq: &[u8], g: &Gene) -> Vec<u8> {
-    let slice = &contig_seq[g.left..g.right];
+    let n = contig_seq.len();
+    let mut dna = contig_seq[g.left..g.right.min(n)].to_vec();
+    if g.right > n {
+        dna.extend_from_slice(&contig_seq[..g.right - n]);
+    }
     match g.strand {
-        Strand::Forward => slice.to_vec(),
-        Strand::Reverse => reverse_complement(slice),
+        Strand::Forward => dna,
+        Strand::Reverse => reverse_complement(&dna),
     }
 }
 
@@ -106,6 +111,15 @@ impl std::fmt::Display for ScoreAttr {
     }
 }
 
+/// Write a PGAP-style GFF3 `region` line marking a circular contig. Empty
+/// contigs are skipped.
+pub fn write_gff_region<W: Write>(out: &mut W, contig: &Contig) -> Result<()> {
+    let (id, n) = (&contig.id, contig.seq.len());
+    if n > 0 {
+        writeln!(out, "{id}\tstartle\tregion\t1\t{n}\t.\t+\t.\tID={id}:1..{n};Is_circular=true")?;
+    }
+    Ok(())
+}
 /// The GFF score of gene `i`: its log-likelihood ratio
 /// ([`crate::predict::Scored`]), or `.` if the genes have no scores.
 fn gff_score(scores: Option<&[f64]>, i: usize) -> GffScore {
@@ -122,7 +136,8 @@ fn score_attribute(scores: Option<&[f64]>, i: usize) -> ScoreAttr {
 /// coordinates including the stop codon, their `scores` (one per gene, if the
 /// model gives any), IDs `<contig>_<n>` (n from 1, in the order given) and
 /// Prodigal-style `partial=XY` and `start_type` attributes (`Edge` for
-/// 5'-partial genes).
+/// 5'-partial genes). An origin-spanning gene is one line whose end exceeds
+/// the contig length, matching GFF3 and NCBI.
 pub fn write_gff_genes<W: Write>(out: &mut W, contig_id: &str, genes: &[Gene], scores: Option<&[f64]>) -> Result<()> {
     for (i, g) in genes.iter().enumerate() {
         let (pl, pr) = g.partial_left_right();
@@ -243,7 +258,8 @@ fn write_data_comments<W: Write>(
 
 /// Write one contig as Prodigal's `-f gff` does: the `# Sequence Data` and
 /// `# Model Data` comments, then `CDS` lines with IDs `<seqnum>_<n>`, as in the
-/// FASTA headers, and the score both in its column and as `score=`. Without
+/// FASTA headers (after a `region` line for a circle: [`write_gff_region`]),
+/// and the score both in its column and as `score=`. Without
 /// the attributes startle has no values for (RBS motif, confidence, the parts
 /// of the score).
 #[allow(clippy::too_many_arguments)]
@@ -255,8 +271,12 @@ pub fn write_prodigal_gff<W: Write>(
     scores: Option<&[f64]>,
     table: u8,
     run_type: &str,
+    topology: Topology,
 ) -> Result<()> {
     write_data_comments(out, contig, seqnum, table, run_type)?;
+    if topology == Topology::Circular {
+        write_gff_region(out, contig)?;
+    }
     for (i, g) in genes.iter().enumerate() {
         let (pl, pr) = g.partial_left_right();
         let gc = seq_gc(&gene_dna(&contig.seq, g));
@@ -317,11 +337,20 @@ pub fn write_gbk<W: Write>(
     writeln!(out, "FEATURES             Location/Qualifiers")?;
     for (i, g) in genes.iter().enumerate() {
         let (pl, pr) = g.partial_left_right();
+        let n = contig.seq.len();
         let left_s = if pl { format!("<{}", g.left + 1) } else { format!("{}", g.left + 1) };
-        let right_s = if pr { format!(">{}", g.right) } else { format!("{}", g.right) };
+        let right_s = |right: usize| if pr { format!(">{right}") } else { format!("{right}") };
+        let span = if g.right > n {
+            // NCBI writes single-base parts as a bare coordinate unless 3'-partial.
+            let first = if g.left + 1 == n { left_s } else { format!("{left_s}..{n}") };
+            let last = if g.right - n == 1 && !pr { "1".to_string() } else { format!("1..{}", right_s(g.right - n)) };
+            format!("join({first},{last})")
+        } else {
+            format!("{left_s}..{}", right_s(g.right))
+        };
         let loc = match g.strand {
-            Strand::Forward => format!("{left_s}..{right_s}"),
-            Strand::Reverse => format!("complement({left_s}..{right_s})"),
+            Strand::Forward => span,
+            Strand::Reverse => format!("complement({span})"),
         };
         let dna = gene_dna(&contig.seq, g);
         let gc = seq_gc(&dna);
@@ -381,7 +410,7 @@ mod tests {
 
         // Second contig, table 4: IDs and table must follow the arguments.
         let mut gff = Vec::new();
-        write_prodigal_gff(&mut gff, &contig, 2, &genes, Some(&[12.346, 6.0]), 4, "Single").unwrap();
+        write_prodigal_gff(&mut gff, &contig, 2, &genes, Some(&[12.346, 6.0]), 4, "Single", Topology::Linear).unwrap();
         let expected = format!(
             "# Sequence Data: seqnum=2;seqlen=25;seqhdr=\"c1\"\n\
              # Model Data: version=startle.v{};run_type=Single;gc_cont=40.00;transl_table=4\n\
@@ -397,5 +426,57 @@ mod tests {
         assert!(gbk_s.contains("     CDS             1..12\n"), "{gbk_s}");
         assert!(gbk_s.contains("     CDS             complement(17..25)\n"), "{gbk_s}");
         assert!(gbk_s.ends_with("//\n"), "{gbk_s}");
+    }
+
+    #[test]
+    fn genes_across_the_origin() {
+        // GCCTAA..ATGGCC: ATG GCC GCC TAA from 13 on; and on the other strand.
+        let fwd = b"GCCTAACCCCCCATGGCC".to_vec();
+        let gene = |strand, left, right| Gene { strand, left, right, partial_5p: false, partial_3p: false, start_codon: Some(StartCodon::Atg) };
+        for (seq, g, loc, sign) in [
+            (fwd.clone(), gene(Strand::Forward, 12, 24), "join(13..18,1..6)", "+"),
+            (reverse_complement(&fwd), gene(Strand::Reverse, 12, 24), "complement(join(13..18,1..6))", "-"),
+        ] {
+            let contig = Contig { id: "p".into(), seq };
+            assert_eq!(gene_dna(&contig.seq, &g), b"ATGGCCGCCTAA");
+            let genes = [g];
+            let mut gff = Vec::new();
+            write_gff_region(&mut gff, &contig).unwrap();
+            write_gff_genes(&mut gff, "p", &genes, None).unwrap();
+            assert_eq!(
+                String::from_utf8(gff).unwrap(),
+                format!(
+                    "p\tstartle\tregion\t1\t18\t.\t+\t.\tID=p:1..18;Is_circular=true\n\
+                     p\tstartle\tCDS\t13\t24\t.\t{sign}\t0\tID=p_1;partial=00;start_type=ATG\n"
+                )
+            );
+            let mut gbk = Vec::new();
+            write_gbk(&mut gbk, &contig, 1, &genes, None, 11, "Single").unwrap();
+            let gbk = String::from_utf8(gbk).unwrap();
+            assert!(gbk.contains(&format!("     CDS             {loc}\n")), "{gbk}");
+            let mut faa = Vec::new();
+            write_proteins(&mut faa, &contig, 1, &genes, &GeneticCode::new(11).unwrap(), true).unwrap();
+            let faa = String::from_utf8(faa).unwrap();
+            assert!(faa.starts_with(">p_1 # 13 # 24 # ") && faa.ends_with("\nMAA*\n"), "{faa}");
+        }
+        // One base on a side of the origin is a number, as in PGAP's files.
+        for (left, loc) in [(17, "join(18,1..11)"), (7, "join(8..18,1)")] {
+            let contig = Contig { id: "p".into(), seq: fwd.clone() };
+            let mut gbk = Vec::new();
+            write_gbk(&mut gbk, &contig, 1, &[gene(Strand::Forward, left, left + 12)], None, 11, "Single").unwrap();
+            assert!(String::from_utf8(gbk).unwrap().contains(&format!(" {loc}\n")), "{loc}");
+        }
+        // Cut short by a gap, as PGAP and NCBI's flat file writer have it.
+        let contig = Contig { id: "p".into(), seq: fwd };
+        for (left, right, partial_5p, loc) in [
+            (12, 24, true, "join(13..18,1..>6)"),
+            (12, 19, true, "join(13..18,1..>1)"),
+            (17, 24, false, "join(<18,1..6)"),
+        ] {
+            let g = Gene { partial_5p, partial_3p: !partial_5p, ..gene(Strand::Reverse, left, right) };
+            let mut gbk = Vec::new();
+            write_gbk(&mut gbk, &contig, 1, &[g], None, 11, "Single").unwrap();
+            assert!(String::from_utf8(gbk).unwrap().contains(&format!(" complement({loc})\n")), "{loc}");
+        }
     }
 }

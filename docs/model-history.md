@@ -42,7 +42,7 @@ These set the floor that any real model has to beat.
 - **Exit:** baselines run on E. coli and the table-4 genome. Their numbers
   bracket the problem: how far "longest ORF" is from Prodigal.
 
-Status (2026-12-15): **done** except circular replicons. ORF enumeration
+Status (2026-12-15): **done** except circular replicons (since then: `--circular`). ORF enumeration
 and both baselines (`--model longest|atg`; overlaps of up to 60 bp allowed
 on either strand), and oracle-stop mode (`--stops`: one gene per given stop,
 its start by the `--model` rule).

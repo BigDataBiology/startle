@@ -1536,3 +1536,156 @@ fn multithreading_is_bit_for_bit_identical_across_modes() {
 
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// The two-start gene (201 bp on `longest`), cut in the middle and put on both
+/// ends of a circle: its gene crosses the origin.
+#[test]
+fn circular_sequences() {
+    let whole = two_start_gene();
+    let n = whole.len();
+    let fasta = format!(">p some plasmid\n{}{}\n", &whole[100..], &whole[..100]);
+    let region = format!("p\tstartle\tregion\t1\t{n}\t.\t+\t.\tID=p:1..{n};Is_circular=true");
+    let left = n - 100 + 13;
+    let cds = format!("p\tstartle\tCDS\t{left}\t{}\t.\t+\t0\tID=p_1;partial=00;start_type=GTG", left + 188);
+
+    // Linear: nothing said about circles, and no whole gene.
+    let (ok, text) = run("circle-linear", &fasta, &["--model", "longest"]);
+    assert!(ok && !text.contains("region\t") && !text.contains("partial=00"), "{text}");
+    let (ok, text) = run("circle", &fasta, &["--model", "longest", "--circular"]);
+    assert!(ok);
+    assert_eq!(text.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(), [&region, &cds]);
+
+    let dir = std::env::temp_dir().join(format!("startle-test-circle-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    // Its stop, on the circle or as the GFF has it.
+    for pos in [left + 188 - n, left + 188] {
+        std::fs::write(path("stops.tsv"), format!("p\t+\t{pos}\n")).unwrap();
+        let (ok, text) = run("circle-stops", &fasta, &["--model", "longest", "--circular", "--stops", &path("stops.tsv")]);
+        assert!(ok && text.lines().any(|l| l == cds), "{text}");
+    }
+
+    // The other outputs: the whole gene, and --circular in the report. The ends
+    // of a sequence that says its first bases again are flagged.
+    let repeated = format!("{}{}{}", &whole[100..], &whole[..100], &whole[100..130]);
+    std::fs::write(path("in.fna"), &fasta).unwrap();
+    std::fs::write(path("repeated.fna"), format!(">r\n{repeated}\n")).unwrap();
+    let startle = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_startle")).args(args).output().unwrap();
+    let (input, fna, faa, report) = (path("in.fna"), path("genes.fna"), path("genes.faa"), path("report.tsv"));
+    let out = startle(&["predict", "--model", "longest", "--circular", &input, "-d", &fna, "-a", &faa, "--report", &report]);
+    assert!(out.status.success(), "{out:?}");
+    let read = |p: &str| std::fs::read_to_string(p).unwrap();
+    let (header, dna) = read(&fna).split_once('\n').map(|(h, s)| (h.to_string(), s.replace('\n', ""))).unwrap();
+    assert!(header.starts_with(&format!(">p_1 # {left} # {} # 1 # ", left + 188)), "{header}");
+    assert_eq!(dna, whole[12..201]);
+    assert!(read(&faa).ends_with("K*\n") && read(&report).contains("# options: --model longest --circular\n"), "{}", read(&report));
+    let flagged = |args: &[&str]| String::from_utf8(startle(args).stderr).unwrap().contains("repeated_ends");
+    let input = path("repeated.fna");
+    assert!(flagged(&["predict", "--model", "longest", "--circular", &input]));
+    assert!(!flagged(&["predict", "--model", "longest", &input]));
+    assert!(flagged(&["prodigal", "--circular", "-i", &input]) && !flagged(&["prodigal", "-i", &input]));
+    std::fs::create_dir(path("genomes")).unwrap();
+    std::fs::copy(&input, path("genomes/r.fna")).unwrap();
+    assert!(flagged(&["predict", "--model", "longest", "--circular", &path("genomes"), "-O", &path("out")]));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Every way of running startle gives the same genes on a circle cut elsewhere,
+/// so none ignores `--circular`.
+#[test]
+fn circular_in_every_mode() {
+    let dir = std::env::temp_dir().join(format!("startle-test-circle-modes-{}", std::process::id()));
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let startle = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_startle")).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+    let seq = random_genome(40, false);
+    let n = seq.len();
+    // In the middle of a gene; and another file, for the threads to share.
+    let cuts = [0, 5 * (900 + 6 + FLANK.len()) + 400];
+    let cut_at = |cut: usize| format!(">g\n{}{}\n", &seq[cut..], &seq[..cut]);
+    for cut in cuts {
+        std::fs::create_dir_all(dir.join(format!("in{cut}"))).unwrap();
+        std::fs::write(path(&format!("in{cut}/g.fna")), cut_at(cut)).unwrap();
+        std::fs::write(path(&format!("in{cut}/other.fna")), cut_at(100)).unwrap();
+    }
+    let (model, bank) = (path("m.model"), path("b.bank"));
+    startle(&["predict", "-q", "-g", "11", &path("in0/g.fna"), "--save-model", &model]);
+    startle(&["bank", "build", "-o", &bank, &model]);
+
+    // The genes of `gff`, of the circle cut at `cut`, where they are uncut.
+    let genes = |gff: &str, cut: usize| {
+        let text = std::fs::read_to_string(gff).unwrap();
+        assert!(text.contains(&format!("g\tstartle\tregion\t1\t{n}\t.\t+\t.\tID=g:1..{n};Is_circular=true\n")), "{gff}: {text}");
+        let mut genes: Vec<_> = text
+            .lines()
+            .filter(|l| l.contains("\tCDS\t"))
+            .map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                let (a, b): (usize, usize) = (f[3].parse().unwrap(), f[4].parse().unwrap());
+                assert!(f[8].contains("partial=00"), "{l}");
+                ((a - 1 + cut) % n, b - a, f[5].to_string(), f[6].to_string(), b > n)
+            })
+            .collect();
+        genes.sort();
+        genes
+    };
+    let single: [(&str, &[&str]); 7] = [
+        ("predict", &["predict"]),
+        ("load-model", &["predict", "--load-model", &model]),
+        ("bank", &["predict", "--bank", &bank]),
+        ("meta", &["predict", "--meta", "--bank", &bank]),
+        ("prodigal", &["prodigal", "-f", "gff"]),
+        ("prodigal-t", &["prodigal", "-f", "gff", "-t", &model]),
+        ("prodigal-meta", &["prodigal", "-f", "gff", "-p", "meta", "--load-bank", &bank]),
+    ];
+    let directory: [(&str, &[&str]); 3] = [
+        ("dir", &["predict"]),
+        ("dir-meta", &["predict", "--meta", "--bank", &bank]),
+        ("dir-meta-threads", &["predict", "--meta", "--bank", &bank, "-j", "2"]),
+    ];
+    let run = |name: &str, args: &[&str], is_dir: bool, cut: usize| {
+        let out = path(&format!("{name}-{cut}"));
+        let input = path(&if is_dir { format!("in{cut}") } else { format!("in{cut}/g.fna") });
+        let to = if is_dir { "-O" } else { "-o" };
+        startle(&[args, &["-q", "--circular", "-i", &input, to, &out]].concat());
+        genes(&if is_dir { format!("{out}/gff/g.gff") } else { out }, cut)
+    };
+    for ((name, args), is_dir) in single.iter().map(|m| (m, false)).chain(directory.iter().map(|m| (m, true))) {
+        let [whole, cut] = cuts.map(|cut| run(name, args, is_dir, cut));
+        assert!(whole.len() >= 35 && whole.iter().all(|g| !g.4), "{name}: {whole:?}");
+        assert_eq!(cut.iter().filter(|g| g.4).count(), 1, "{name}: no gene crosses the origin");
+        let same = whole.iter().zip(&cut).all(|(a, b)| (a.0, a.1, &a.2, &a.3) == (b.0, b.1, &b.2, &b.3));
+        assert!(same && whole.len() == cut.len(), "{name}: {whole:?} {cut:?}");
+        if *name == "load-model" {
+            // The stop of the gene across the origin gives it back.
+            let gene = cut.iter().find(|g| g.4).unwrap();
+            let end = gene.0 + n - cuts[1] + gene.1 + 1;
+            std::fs::write(path("stops.tsv"), format!("g\t+\t{}\n", (end - 1) % n + 1)).unwrap();
+            assert_eq!(run("stops", &["predict", "--load-model", &model, "--stops", &path("stops.tsv")], false, cuts[1]), std::slice::from_ref(gene));
+        }
+        if *name == "prodigal" {
+            // Prodigal's other coordinate formats and `-g 11,4` on the same cut circle.
+            let gene = cut.iter().find(|g| g.4).unwrap();
+            let from = (gene.0 + n - cuts[1]) % n + 1;
+            let end = from + gene.1;
+            let prodigal = |extra: &[&str], cut: usize| {
+                let input = path(&format!("in{cut}/g.fna"));
+                let out = Command::new(env!("CARGO_BIN_EXE_startle"))
+                    .args([&["prodigal", "-q", "--circular", "-i", &input], extra].concat())
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{extra:?}: {out:?}");
+                String::from_utf8(out.stdout).unwrap()
+            };
+            let sco = prodigal(&["-f", "sco"], cuts[1]);
+            assert!(sco.contains(&format!("_{from}_{end}_{}\n", gene.3)), "{sco}");
+            let gbk = prodigal(&[], cuts[1]);
+            assert!(gbk.contains(&format!("join({from}..{n},1..{})", end - n)), "{gbk}");
+            let note = |s: &str| s.lines().find(|l| l.contains("chosen from 11,4")).unwrap().to_string();
+            assert_eq!(note(&prodigal(&["-f", "gff", "-g", "11,4"], cuts[1])), note(&prodigal(&["-f", "gff", "-g", "11,4"], cuts[0])));
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
