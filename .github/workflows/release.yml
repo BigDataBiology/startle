@@ -33,8 +33,36 @@ jobs:
             exit 1
           fi
 
-  build:
+  fetch-bank:
     needs: check-version
+    # GitHub Linux runners use Azure IPs, which Zenodo's WAF blocks with HTTP 403.
+    # Fetch once from a non-Azure runner via Zenodo's API and share as an artifact.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch default model bank from Zenodo
+        shell: bash
+        run: |
+          set -euo pipefail
+          parse() { sed -n "s/^$1 = \"\(.*\)\"$/\1/p" bank.toml; }
+          url=$(parse url)
+          file=$(parse file)
+          sha256=$(parse sha256)
+          mkdir -p "$RUNNER_TEMP/bank"
+          dest="$RUNNER_TEMP/bank/$file"
+          curl -fsSL --retry 3 --retry-delay 5 \
+            -H "User-Agent: startle-release-ci (https://github.com/BigDataBiology/startle)" \
+            "$url" -o "$dest"
+          echo "$sha256  $dest" | shasum -a 256 -c -
+      - uses: actions/upload-artifact@v4
+        with:
+          name: default-bank
+          path: ${{ runner.temp }}/bank
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    needs: [check-version, fetch-bank]
     name: build (${{ matrix.target }})
     strategy:
       fail-fast: false
@@ -54,16 +82,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: Fetch default model bank from Zenodo
+      - uses: actions/download-artifact@v4
+        with:
+          name: default-bank
+          path: ${{ runner.temp }}/bank
+      - name: Verify and configure default model bank
         shell: bash
         run: |
           set -euo pipefail
           parse() { sed -n "s/^$1 = \"\(.*\)\"$/\1/p" bank.toml; }
-          url=$(parse url)
           file=$(parse file)
           sha256=$(parse sha256)
-          dest="$RUNNER_TEMP/$file"
-          curl -fsSL --retry 3 --retry-delay 5 "$url" -o "$dest"
+          dest="$RUNNER_TEMP/bank/$file"
           echo "$sha256  $dest" | shasum -a 256 -c -
           echo "STARTLE_EMBED_BANK=$dest" >> "$GITHUB_ENV"
       - name: Test
@@ -94,6 +124,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: startle-*
           merge-multiple: true
       - name: Draft release
         env:
