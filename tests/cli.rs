@@ -1442,14 +1442,19 @@ fn multithreading_is_bit_for_bit_identical_across_modes() {
     }
     assert_eq!(std::fs::read(&pm1).unwrap(), std::fs::read(&pm4).unwrap(), "prodigal -p meta differs between -j 1 and -j 4");
 
-    // 4. Directory of metagenomes with fewer files (2) than threads (6): nested thread split must stay bit-for-bit identical.
+    // 4. Directory of metagenomes (shared contig worker pool): test both
+    //    n_files > threads (-j 2) and n_files < threads (-j 6), including an
+    //    empty FASTA file, and verify bit-for-bit identical outputs and reports.
     let meta_dir = root.join("meta_dir");
     std::fs::create_dir_all(&meta_dir).unwrap();
     std::fs::write(meta_dir.join("sample_a.fna"), format!("{g1}{g2}")).unwrap();
     std::fs::write(meta_dir.join("sample_b.fna"), format!("{g2}{g3}")).unwrap();
+    std::fs::write(meta_dir.join("sample_c.fna"), &g4).unwrap();
+    std::fs::write(meta_dir.join("sample_empty.fna"), "").unwrap();
     let md1 = root.join("meta_dir_j1");
+    let md2 = root.join("meta_dir_j2");
     let md6 = root.join("meta_dir_j6");
-    for (out_d, j) in [(&md1, "1"), (&md6, "6")] {
+    for (out_d, j) in [(&md1, "1"), (&md2, "2"), (&md6, "6")] {
         let r = Command::new(env!("CARGO_BIN_EXE_startle"))
             .args([
                 "predict",
@@ -1459,6 +1464,8 @@ fn multithreading_is_bit_for_bit_identical_across_modes() {
                 meta_dir.to_str().unwrap(),
                 "-O",
                 out_d.to_str().unwrap(),
+                "--outputs",
+                "gff,faa",
                 "-j",
                 j,
                 "-q",
@@ -1467,15 +1474,22 @@ fn multithreading_is_bit_for_bit_identical_across_modes() {
             .unwrap();
         assert!(r.status.success(), "meta dir j={j} stderr: {}", String::from_utf8_lossy(&r.stderr));
     }
-    for stem in ["sample_a", "sample_b"] {
-        assert_eq!(
-            std::fs::read(md1.join("gff").join(format!("{stem}.gff"))).unwrap(),
-            std::fs::read(md6.join("gff").join(format!("{stem}.gff"))).unwrap(),
-            "meta dir gff/{stem}.gff differs between -j 1 and -j 6"
-        );
+    for stem in ["sample_a", "sample_b", "sample_c", "sample_empty"] {
+        for (sub, ext) in [("gff", "gff"), ("faa", "faa")] {
+            let b1 = std::fs::read(md1.join(sub).join(format!("{stem}.{ext}"))).unwrap();
+            let b2 = std::fs::read(md2.join(sub).join(format!("{stem}.{ext}"))).unwrap();
+            let b6 = std::fs::read(md6.join(sub).join(format!("{stem}.{ext}"))).unwrap();
+            assert_eq!(b1, b2, "meta dir {sub}/{stem}.{ext} differs between -j 1 and -j 2");
+            assert_eq!(b1, b6, "meta dir {sub}/{stem}.{ext} differs between -j 1 and -j 6");
+        }
     }
-    assert_eq!(std::fs::read_to_string(md1.join("report.tsv")).unwrap(), std::fs::read_to_string(md6.join("report.tsv")).unwrap());
-    assert_eq!(std::fs::read_to_string(md1.join("report.md")).unwrap(), std::fs::read_to_string(md6.join("report.md")).unwrap());
+    for rep in ["report.tsv", "report.md"] {
+        let r1 = std::fs::read_to_string(md1.join(rep)).unwrap();
+        let r2 = std::fs::read_to_string(md2.join(rep)).unwrap();
+        let r6 = std::fs::read_to_string(md6.join(rep)).unwrap();
+        assert_eq!(r1, r2, "meta dir {rep} differs between -j 1 and -j 2");
+        assert_eq!(r1, r6, "meta dir {rep} differs between -j 1 and -j 6");
+    }
 
     std::fs::remove_dir_all(&root).unwrap();
 }

@@ -3,6 +3,8 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Condvar};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime};
@@ -998,80 +1000,46 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
         .iter()
         .map(|e| std::fs::metadata(&e.path).map_or(0, |m| m.len() as usize))
         .collect();
-    let (outer_threads, inner_threads) = startle::parallel::distribute_threads(&file_weights, threads);
     let log_mutex = Mutex::new(log_sink);
     let stderr_mutex = Mutex::new(());
     let done_count = AtomicUsize::new(0);
 
-    let per_file_results: Vec<Result<GenomeReport>> = startle::parallel::map_weighted(&file_weights, outer_threads, |idx| {
-        let item = &entries[idx];
-        let t0 = Instant::now();
-        let read_res: Result<Vec<Contig>> = match File::open(&item.path) {
-            Ok(file) => startle::read_fasta_from(file, &item.file_name),
-            Err(e) => Err(anyhow::anyhow!("{}: cannot open file ({})", item.file_name, e.kind())),
+    let record_read_error = |item: &startle::report::InputEntry, e: anyhow::Error, elapsed_s: f64| -> Result<GenomeReport> {
+        let err_msg = format!("{e:#}");
+        let entry = GenomeReport {
+            genome: item.stem.clone(),
+            file: item.file_name.clone(),
+            status: GenomeStatus::Error,
+            contigs: 0,
+            bp: 0,
+            gc: 0.0,
+            tables: vec![],
+            genes: 0,
+            coding_density: 0.0,
+            warnings: vec!["read_error".to_string()],
+            notes: vec![],
+            details: vec![err_msg.clone()],
         };
-        let contigs = match read_res {
-            Ok(c) => c,
-            Err(e) => {
-                let err_msg = format!("{e:#}");
-                let entry = GenomeReport {
-                    genome: item.stem.clone(),
-                    file: item.file_name.clone(),
-                    status: GenomeStatus::Error,
-                    contigs: 0,
-                    bp: 0,
-                    gc: 0.0,
-                    tables: vec![],
-                    genes: 0,
-                    coding_density: 0.0,
-                    warnings: vec!["read_error".to_string()],
-                    notes: vec![],
-                    details: vec![err_msg.clone()],
-                };
-                if !args.quiet {
-                    let _g = stderr_mutex.lock().unwrap();
-                    log!("startle: error: {}: {err_msg}", item.file_name);
-                }
-                let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
-                let mut l = log_mutex.lock().unwrap();
-                write_log_entry(&mut *l, done, total_files, &entry, t0.elapsed().as_secs_f64())?;
-                l.flush()?;
-                return Ok(entry);
-            }
-        };
+        if !args.quiet {
+            let _g = stderr_mutex.lock().unwrap();
+            log!("startle: error: {}: {err_msg}", item.file_name);
+        }
+        let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut l = log_mutex.lock().unwrap();
+        write_log_entry(&mut *l, done, total_files, &entry, elapsed_s)?;
+        l.flush()?;
+        Ok(entry)
+    };
 
+    let finalize_file = |idx: usize,
+                         item: &startle::report::InputEntry,
+                         contigs: &[Contig],
+                         calls: &Calls,
+                         bank_choices: Option<&[predict::BankChoice]>,
+                         elapsed_s: f64|
+     -> Result<GenomeReport> {
         let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
-        let calls = match predict_one(args, &contigs, &seqs, None, prepared_bank.as_ref(), loaded_model.as_ref(), inner_threads[idx]) {
-            Ok(c) => c,
-            Err(e) => {
-                let err_msg = format!("{}: {e:#}", item.file_name);
-                let entry = GenomeReport {
-                    genome: item.stem.clone(),
-                    file: item.file_name.clone(),
-                    status: GenomeStatus::Error,
-                    contigs: contigs.len(),
-                    bp: contigs.iter().map(|c| c.seq.len()).sum(),
-                    gc: gc_fraction(&contigs),
-                    tables: vec![],
-                    genes: 0,
-                    coding_density: 0.0,
-                    warnings: vec!["predict_error".to_string()],
-                    notes: vec![],
-                    details: vec![err_msg.clone()],
-                };
-                if !args.quiet {
-                    let _g = stderr_mutex.lock().unwrap();
-                    log!("startle: error: {err_msg}");
-                }
-                let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
-                let mut l = log_mutex.lock().unwrap();
-                write_log_entry(&mut *l, done, total_files, &entry, t0.elapsed().as_secs_f64())?;
-                l.flush()?;
-                return Ok(entry);
-            }
-        };
-
-        let flags = all_flags(&contigs, &calls);
+        let flags = all_flags(contigs, calls);
         let has_warnings = flags.iter().any(|f| !is_note(f));
         let status = if warnings_are_errors && has_warnings {
             GenomeStatus::Error
@@ -1083,7 +1051,10 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
             let _g = stderr_mutex.lock().unwrap();
             if args.verbose {
                 log!("startle: [{}] ({}/{})", item.file_name, idx + 1, total_files);
-                log_verbose_calls(&contigs, &calls);
+                if let Some(choices) = bank_choices {
+                    log_verbose_bank_choices(contigs, choices);
+                }
+                log_verbose_calls(contigs, calls);
             }
             if !args.quiet {
                 for f in &flags {
@@ -1108,29 +1079,314 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
             }
             if let (Some(dir), Some(het)) = (&contig_stats_dir, &calls.heterogeneity) {
                 let path = dir.join(format!("{}.tsv{comp_suffix}", item.stem));
-                write_contig_stats(&path, &contigs, het)?;
+                write_contig_stats(&path, contigs, het)?;
             }
             if let Some(dir) = &gff_dir {
                 let path = dir.join(format!("{}.gff{comp_suffix}", item.stem));
-                write_predict_gff(Some(&path), &contigs, &calls, &flags)?;
+                write_predict_gff(Some(&path), contigs, calls, &flags)?;
             }
             if let Some(dir) = &faa_dir {
                 let path = dir.join(format!("{}.faa{comp_suffix}", item.stem));
-                write_faa(&path, &contigs, &calls.genes, &calls.contig_tables, !args.no_stop_codon)?;
+                write_faa(&path, contigs, &calls.genes, &calls.contig_tables, !args.no_stop_codon)?;
             }
             if let Some(dir) = &fna_dir {
                 let path = dir.join(format!("{}.fna{comp_suffix}", item.stem));
-                write_fna(&path, &contigs, &calls.genes)?;
+                write_fna(&path, contigs, &calls.genes)?;
             }
         }
 
-        let entry = build_genome_report(item.stem.clone(), item.file_name.clone(), &contigs, &seqs, &calls, &flags, status);
+        let entry = build_genome_report(item.stem.clone(), item.file_name.clone(), contigs, &seqs, calls, &flags, status);
         let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
         let mut l = log_mutex.lock().unwrap();
-        write_log_entry(&mut *l, done, total_files, &entry, t0.elapsed().as_secs_f64())?;
+        write_log_entry(&mut *l, done, total_files, &entry, elapsed_s)?;
         l.flush()?;
         Ok(entry)
-    });
+    };
+
+    // In multi-threaded directory metagenomics mode, run a single shared contig
+    // worker pool across all active files (bounded to at most `threads` files in
+    // memory at once) so workers never sit idle while another file drains its
+    // tail contigs.
+    #[cfg(not(target_arch = "wasm32"))]
+    let per_file_results: Vec<Result<GenomeReport>> = if let Some(prepared) = prepared_bank.as_ref()
+        && threads > 1
+        && total_files > 1
+    {
+        let bank_opts = bank_options_for_run(prepared, args.meta, args.gc_window, args.adapt_prior, args.closed, 1);
+        let mut file_order: Vec<usize> = (0..total_files).collect();
+        file_order.sort_unstable_by(|&a, &b| file_weights[b].cmp(&file_weights[a]).then_with(|| a.cmp(&b)));
+        let max_in_flight = threads.min(total_files);
+
+        struct ActiveMetaFile {
+            file_idx: usize,
+            t0: Instant,
+            contigs: Arc<Vec<Contig>>,
+            contig_order: Vec<usize>,
+            next_pos: usize,
+            remaining: usize,
+            results: Vec<Option<(Vec<predict::Scored>, predict::BankChoice)>>,
+        }
+        struct MetaPoolState {
+            next_file_pos: usize,
+            in_flight: usize,
+            reading: usize,
+            active: Vec<ActiveMetaFile>,
+            reports: Vec<Option<Result<GenomeReport>>>,
+        }
+        enum MetaWork {
+            Contig {
+                file_idx: usize,
+                contigs: Arc<Vec<Contig>>,
+                contig_idx: usize,
+            },
+            OpenFile(usize),
+            Done,
+        }
+
+        let pool_state = Mutex::new(MetaPoolState {
+            next_file_pos: 0,
+            in_flight: 0,
+            reading: 0,
+            active: Vec::with_capacity(max_in_flight),
+            reports: (0..total_files).map(|_| None).collect(),
+        });
+        let pool_cvar = Condvar::new();
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                handles.push(scope.spawn(|| {
+                    let mut scratch = predict::BankScratch::new();
+                    loop {
+                        let work = {
+                            let mut st = pool_state.lock().unwrap();
+                            loop {
+                                if let Some(best_slot) = st
+                                    .active
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, f)| f.next_pos < f.contig_order.len())
+                                    .max_by_key(|(_, f)| {
+                                        let ci = f.contig_order[f.next_pos];
+                                        (f.contigs[ci].seq.len(), std::cmp::Reverse(f.file_idx))
+                                    })
+                                    .map(|(i, _)| i)
+                                {
+                                    let f = &mut st.active[best_slot];
+                                    let ci = f.contig_order[f.next_pos];
+                                    f.next_pos += 1;
+                                    break MetaWork::Contig {
+                                        file_idx: f.file_idx,
+                                        contigs: Arc::clone(&f.contigs),
+                                        contig_idx: ci,
+                                    };
+                                }
+                                if st.next_file_pos < total_files && st.in_flight < max_in_flight {
+                                    let file_idx = file_order[st.next_file_pos];
+                                    st.next_file_pos += 1;
+                                    st.in_flight += 1;
+                                    st.reading += 1;
+                                    break MetaWork::OpenFile(file_idx);
+                                }
+                                if st.next_file_pos >= total_files && st.reading == 0 {
+                                    break MetaWork::Done;
+                                }
+                                st = pool_cvar.wait(st).unwrap();
+                            }
+                        };
+
+                        match work {
+                            MetaWork::Done => break,
+                            MetaWork::OpenFile(file_idx) => {
+                                let item = &entries[file_idx];
+                                let t0 = Instant::now();
+                                let read_res: Result<Vec<Contig>> = match File::open(&item.path) {
+                                    Ok(file) => startle::read_fasta_from(file, &item.file_name),
+                                    Err(e) => Err(anyhow::anyhow!("{}: cannot open file ({})", item.file_name, e.kind())),
+                                };
+                                match read_res {
+                                    Err(e) => {
+                                        let res = record_read_error(item, e, t0.elapsed().as_secs_f64());
+                                        let mut st = pool_state.lock().unwrap();
+                                        st.reading -= 1;
+                                        st.in_flight -= 1;
+                                        st.reports[file_idx] = Some(res);
+                                        pool_cvar.notify_all();
+                                    }
+                                    Ok(contigs) if contigs.is_empty() => {
+                                        let calls = calls_from_bank_results(vec![], &[]);
+                                        let res = finalize_file(file_idx, item, &contigs, &calls, Some(&[]), t0.elapsed().as_secs_f64());
+                                        let mut st = pool_state.lock().unwrap();
+                                        st.reading -= 1;
+                                        st.in_flight -= 1;
+                                        st.reports[file_idx] = Some(res);
+                                        pool_cvar.notify_all();
+                                    }
+                                    Ok(contigs) => {
+                                        let n_contigs = contigs.len();
+                                        let mut contig_order: Vec<usize> = (0..n_contigs).collect();
+                                        contig_order.sort_unstable_by(|&a, &b| {
+                                            contigs[b].seq.len().cmp(&contigs[a].seq.len()).then_with(|| a.cmp(&b))
+                                        });
+                                        let mut st = pool_state.lock().unwrap();
+                                        st.reading -= 1;
+                                        st.active.push(ActiveMetaFile {
+                                            file_idx,
+                                            t0,
+                                            contigs: Arc::new(contigs),
+                                            contig_order,
+                                            next_pos: 0,
+                                            remaining: n_contigs,
+                                            results: (0..n_contigs).map(|_| None).collect(),
+                                        });
+                                        pool_cvar.notify_all();
+                                    }
+                                }
+                            }
+                            MetaWork::Contig { file_idx, contigs, contig_idx } => {
+                                let out = prepared.predict_contig(&contigs[contig_idx].seq, bank_opts, &mut scratch);
+                                drop(contigs);
+                                let finished = {
+                                    let mut st = pool_state.lock().unwrap();
+                                    let pos = st.active.iter().position(|f| f.file_idx == file_idx).expect("active file");
+                                    st.active[pos].results[contig_idx] = Some(out);
+                                    st.active[pos].remaining -= 1;
+                                    if st.active[pos].remaining == 0 {
+                                        Some(st.active.swap_remove(pos))
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(finished) = finished {
+                                    let (pred_genes, choices): (Vec<Vec<predict::Scored>>, Vec<predict::BankChoice>) =
+                                        finished.results.into_iter().map(|o| o.expect("every contig computed")).unzip();
+                                    let calls = calls_from_bank_results(pred_genes, &choices);
+                                    let res = finalize_file(
+                                        file_idx,
+                                        &entries[file_idx],
+                                        &finished.contigs,
+                                        &calls,
+                                        Some(&choices),
+                                        finished.t0.elapsed().as_secs_f64(),
+                                    );
+                                    drop(finished.contigs);
+                                    let mut st = pool_state.lock().unwrap();
+                                    st.in_flight -= 1;
+                                    st.reports[file_idx] = Some(res);
+                                    pool_cvar.notify_all();
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("worker thread panicked");
+            }
+        });
+
+        pool_state
+            .into_inner()
+            .unwrap()
+            .reports
+            .into_iter()
+            .map(|o| o.expect("every file processed"))
+            .collect()
+    } else {
+        let (outer_threads, inner_threads) = startle::parallel::distribute_threads(&file_weights, threads);
+        startle::parallel::map_weighted(&file_weights, outer_threads, |idx| {
+            let item = &entries[idx];
+            let t0 = Instant::now();
+            let read_res: Result<Vec<Contig>> = match File::open(&item.path) {
+                Ok(file) => startle::read_fasta_from(file, &item.file_name),
+                Err(e) => Err(anyhow::anyhow!("{}: cannot open file ({})", item.file_name, e.kind())),
+            };
+            let contigs = match read_res {
+                Ok(c) => c,
+                Err(e) => return record_read_error(item, e, t0.elapsed().as_secs_f64()),
+            };
+
+            let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
+            let calls = match predict_one(args, &contigs, &seqs, None, prepared_bank.as_ref(), loaded_model.as_ref(), inner_threads[idx]) {
+                Ok(c) => c,
+                Err(e) => {
+                    let err_msg = format!("{}: {e:#}", item.file_name);
+                    let entry = GenomeReport {
+                        genome: item.stem.clone(),
+                        file: item.file_name.clone(),
+                        status: GenomeStatus::Error,
+                        contigs: contigs.len(),
+                        bp: contigs.iter().map(|c| c.seq.len()).sum(),
+                        gc: gc_fraction(&contigs),
+                        tables: vec![],
+                        genes: 0,
+                        coding_density: 0.0,
+                        warnings: vec!["predict_error".to_string()],
+                        notes: vec![],
+                        details: vec![err_msg.clone()],
+                    };
+                    if !args.quiet {
+                        let _g = stderr_mutex.lock().unwrap();
+                        log!("startle: error: {err_msg}");
+                    }
+                    let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    let mut l = log_mutex.lock().unwrap();
+                    write_log_entry(&mut *l, done, total_files, &entry, t0.elapsed().as_secs_f64())?;
+                    l.flush()?;
+                    return Ok(entry);
+                }
+            };
+            finalize_file(idx, item, &contigs, &calls, None, t0.elapsed().as_secs_f64())
+        })
+    };
+
+    #[cfg(target_arch = "wasm32")]
+    let per_file_results: Vec<Result<GenomeReport>> = {
+        let (outer_threads, inner_threads) = startle::parallel::distribute_threads(&file_weights, threads);
+        startle::parallel::map_weighted(&file_weights, outer_threads, |idx| {
+            let item = &entries[idx];
+            let t0 = Instant::now();
+            let read_res: Result<Vec<Contig>> = match File::open(&item.path) {
+                Ok(file) => startle::read_fasta_from(file, &item.file_name),
+                Err(e) => Err(anyhow::anyhow!("{}: cannot open file ({})", item.file_name, e.kind())),
+            };
+            let contigs = match read_res {
+                Ok(c) => c,
+                Err(e) => return record_read_error(item, e, t0.elapsed().as_secs_f64()),
+            };
+            let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
+            let calls = match predict_one(args, &contigs, &seqs, None, prepared_bank.as_ref(), loaded_model.as_ref(), inner_threads[idx]) {
+                Ok(c) => c,
+                Err(e) => {
+                    let err_msg = format!("{}: {e:#}", item.file_name);
+                    let entry = GenomeReport {
+                        genome: item.stem.clone(),
+                        file: item.file_name.clone(),
+                        status: GenomeStatus::Error,
+                        contigs: contigs.len(),
+                        bp: contigs.iter().map(|c| c.seq.len()).sum(),
+                        gc: gc_fraction(&contigs),
+                        tables: vec![],
+                        genes: 0,
+                        coding_density: 0.0,
+                        warnings: vec!["predict_error".to_string()],
+                        notes: vec![],
+                        details: vec![err_msg.clone()],
+                    };
+                    if !args.quiet {
+                        let _g = stderr_mutex.lock().unwrap();
+                        log!("startle: error: {err_msg}");
+                    }
+                    let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    let mut l = log_mutex.lock().unwrap();
+                    write_log_entry(&mut *l, done, total_files, &entry, t0.elapsed().as_secs_f64())?;
+                    l.flush()?;
+                    return Ok(entry);
+                }
+            };
+            finalize_file(idx, item, &contigs, &calls, None, t0.elapsed().as_secs_f64())
+        })
+    };
 
     let report_entries: Vec<GenomeReport> = per_file_results.into_iter().collect::<Result<_>>()?;
     let mut log_sink = log_mutex.into_inner().unwrap();
@@ -1633,6 +1889,67 @@ fn load_bank_for_meta(bank_opt: Option<&Path>, threads: usize) -> Result<Trained
     }
 }
 
+fn bank_options_for_run(
+    prepared: &predict::PreparedBank,
+    use_meta_defaults: bool,
+    gc_window: Option<f64>,
+    adapt_prior: Option<f64>,
+    closed: bool,
+    threads: usize,
+) -> predict::BankOptions {
+    let defaults = if use_meta_defaults {
+        predict::BankOptions::meta_default()
+    } else {
+        predict::BankOptions { screen_top: Some(8), adapt_rounds: 3, ..Default::default() }
+    };
+    let (adapt, adapt_prior_genes) = match adapt_prior {
+        Some(p) if p <= 0.0 => (false, None),
+        Some(p) => (true, Some(p)),
+        None => (defaults.adapt, defaults.adapt_prior_genes),
+    };
+    predict::BankOptions {
+        gc_window: gc_window.or(prepared.gc_window()).or(defaults.gc_window),
+        screen_top: defaults.screen_top,
+        adapt,
+        adapt_prior_genes,
+        adapt_rounds: defaults.adapt_rounds,
+        closed,
+        threads,
+    }
+}
+
+fn log_verbose_bank_choices(contigs: &[Contig], choices: &[predict::BankChoice]) {
+    for (c, ch) in contigs.iter().zip(choices) {
+        log!(
+            "startle: contig={} len={} gc={:.3} model={} table={} model_gc={:.3} dgc={:.3} ll={:.2}",
+            c.id,
+            c.seq.len(),
+            ch.contig_gc,
+            ch.model_name,
+            ch.table,
+            ch.model_gc,
+            (ch.contig_gc - ch.model_gc).abs(),
+            ch.log_lik,
+        );
+    }
+}
+
+fn calls_from_bank_results(pred_genes: Vec<Vec<predict::Scored>>, choices: &[predict::BankChoice]) -> Calls {
+    let contig_tables = choices.iter().map(|ch| ch.table).collect();
+    let (genes, scores) = split_scores(pred_genes);
+    Calls {
+        genes,
+        scores: Some(scores),
+        contig_tables,
+        missing: vec![],
+        rounds: vec![],
+        model: None,
+        heterogeneity: None,
+        header_comments: vec![],
+        flags: vec![],
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_bank_mode(
     contigs: &[Contig],
@@ -1645,54 +1962,12 @@ fn run_bank_mode(
     threads: usize,
     verbose: bool,
 ) -> Result<Calls> {
-    let defaults = if use_meta_defaults {
-        predict::BankOptions::meta_default()
-    } else {
-        predict::BankOptions { screen_top: Some(8), adapt_rounds: 3, ..Default::default() }
-    };
-    let (adapt, adapt_prior_genes) = match adapt_prior {
-        Some(p) if p <= 0.0 => (false, None),
-        Some(p) => (true, Some(p)),
-        None => (defaults.adapt, defaults.adapt_prior_genes),
-    };
-    let opts = predict::BankOptions {
-        gc_window: gc_window.or(prepared.gc_window()).or(defaults.gc_window),
-        screen_top: defaults.screen_top,
-        adapt,
-        adapt_prior_genes,
-        adapt_rounds: defaults.adapt_rounds,
-        closed,
-        threads,
-    };
+    let opts = bank_options_for_run(prepared, use_meta_defaults, gc_window, adapt_prior, closed, threads);
     let (pred_genes, choices) = predict::predict_with_prepared_bank(seqs, prepared, opts)?;
     if verbose {
-        for (c, ch) in contigs.iter().zip(&choices) {
-            log!(
-                "startle: contig={} len={} gc={:.3} model={} table={} model_gc={:.3} dgc={:.3} ll={:.2}",
-                c.id,
-                c.seq.len(),
-                ch.contig_gc,
-                ch.model_name,
-                ch.table,
-                ch.model_gc,
-                (ch.contig_gc - ch.model_gc).abs(),
-                ch.log_lik,
-            );
-        }
+        log_verbose_bank_choices(contigs, &choices);
     }
-    let contig_tables = choices.iter().map(|ch| ch.table).collect();
-    let (genes, scores) = split_scores(pred_genes);
-    Ok(Calls {
-        genes,
-        scores: Some(scores),
-        contig_tables,
-        missing: vec![],
-        rounds: vec![],
-        model: None,
-        heterogeneity: None,
-        header_comments: vec![],
-        flags: vec![],
-    })
+    Ok(calls_from_bank_results(pred_genes, &choices))
 }
 
 fn run_genomics_mode(

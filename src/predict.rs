@@ -2024,6 +2024,28 @@ pub struct PreparedBank<'a> {
     adapt_prior_genes: Option<f64>,
 }
 
+/// Reusable per-worker scratch buffers for [`PreparedBank::predict_contig`].
+pub struct BankScratch {
+    bg: Box<[u32; crate::coding::N_HEXAMERS]>,
+    start_scores: StartScores,
+}
+
+impl Default for BankScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BankScratch {
+    /// Allocate a fresh scratch buffer for one worker thread.
+    pub fn new() -> Self {
+        BankScratch {
+            bg: Box::new([0u32; crate::coding::N_HEXAMERS]),
+            start_scores: Vec::new(),
+        }
+    }
+}
+
 impl<'a> PreparedBank<'a> {
     /// Prepare a [`TrainedBank`] for repeated metagenomic prediction.
     pub fn new(bank: &'a TrainedBank, adapt_prior_genes: Option<f64>) -> anyhow::Result<Self> {
@@ -2053,6 +2075,17 @@ impl<'a> PreparedBank<'a> {
     pub fn gc_window(&self) -> Option<f64> {
         self.gc_window
     }
+
+    /// Predict genes on a single contig using reusable thread-local `scratch`.
+    pub fn predict_contig(
+        &self,
+        seq: &[u8],
+        opts: BankOptions,
+        scratch: &mut BankScratch,
+    ) -> (Vec<Scored>, BankChoice) {
+        let do_adapt = opts.adapt || opts.adapt_prior_genes.is_some();
+        predict_bank_contig(seq, self, opts, do_adapt, &mut scratch.bg, &mut scratch.start_scores)
+    }
 }
 
 /// Metagenomic prediction: handle each contig independently using a bank of
@@ -2074,16 +2107,13 @@ pub fn predict_with_prepared_bank(
     prepared: &PreparedBank,
     opts: BankOptions,
 ) -> anyhow::Result<(Vec<Vec<Scored>>, Vec<BankChoice>)> {
-    let do_adapt = opts.adapt || opts.adapt_prior_genes.is_some();
     let threads = opts.threads.max(1);
     let weights: Vec<usize> = contigs.iter().map(|s| s.len()).collect();
     let results: Vec<(Vec<Scored>, BankChoice)> = crate::parallel::map_weighted_with_init(
         &weights,
         threads,
-        || (Box::new([0u32; crate::coding::N_HEXAMERS]), Vec::new()),
-        |(bg_scratch, start_scores), i| {
-            predict_bank_contig(contigs[i], prepared, opts, do_adapt, bg_scratch, start_scores)
-        },
+        BankScratch::new,
+        |scratch, i| prepared.predict_contig(contigs[i], opts, scratch),
     );
     Ok(results.into_iter().unzip())
 }
