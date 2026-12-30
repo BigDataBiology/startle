@@ -1290,9 +1290,13 @@ fn predict_directory_resilience_options_and_single_file_report() {
     assert!(rep_meta.contains("# mode: metagenomic\n"), "{rep_meta}");
     assert!(rep_meta.contains("# options: bank=crc32:6863c013 --gc-window 0.1 --closed\n"), "{rep_meta}");
     assert!(!rep_meta.contains("test_k5.bank.gz"), "report must not leak bank filename: {rep_meta}");
-    assert!(rep_meta.contains("# genomes_ok: 2\n"), "{rep_meta}");
+    assert!(rep_meta.contains("# samples_total: 2\n"), "{rep_meta}");
+    assert!(rep_meta.contains("# samples_ok: 2\n"), "{rep_meta}");
+    assert!(rep_meta.contains("sample\tfile\tstatus\t"), "{rep_meta}");
     let md_meta = std::fs::read_to_string(out_meta.join("report.md")).unwrap();
     assert!(md_meta.contains("- **Non-default options:** `bank=crc32:6863c013 --gc-window 0.1 --closed`\n"), "{md_meta}");
+    assert!(md_meta.contains("| Samples processed | 2 |\n"), "{md_meta}");
+    assert!(md_meta.contains("Per-sample results and full flag details are in `report.tsv`."), "{md_meta}");
     assert!(!md_meta.contains("test_k5.bank.gz"), "markdown report must not leak bank filename: {md_meta}");
 
     // Single-file mode supports --report, --report-md, and --log, and rejects --out-dir.
@@ -1437,6 +1441,41 @@ fn multithreading_is_bit_for_bit_identical_across_modes() {
         assert!(r.status.success(), "stderr: {}", String::from_utf8_lossy(&r.stderr));
     }
     assert_eq!(std::fs::read(&pm1).unwrap(), std::fs::read(&pm4).unwrap(), "prodigal -p meta differs between -j 1 and -j 4");
+
+    // 4. Directory of metagenomes with fewer files (2) than threads (6): nested thread split must stay bit-for-bit identical.
+    let meta_dir = root.join("meta_dir");
+    std::fs::create_dir_all(&meta_dir).unwrap();
+    std::fs::write(meta_dir.join("sample_a.fna"), format!("{g1}{g2}")).unwrap();
+    std::fs::write(meta_dir.join("sample_b.fna"), format!("{g2}{g3}")).unwrap();
+    let md1 = root.join("meta_dir_j1");
+    let md6 = root.join("meta_dir_j6");
+    for (out_d, j) in [(&md1, "1"), (&md6, "6")] {
+        let r = Command::new(env!("CARGO_BIN_EXE_startle"))
+            .args([
+                "predict",
+                "--meta",
+                "--bank",
+                bank_path.to_str().unwrap(),
+                meta_dir.to_str().unwrap(),
+                "-O",
+                out_d.to_str().unwrap(),
+                "-j",
+                j,
+                "-q",
+            ])
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "meta dir j={j} stderr: {}", String::from_utf8_lossy(&r.stderr));
+    }
+    for stem in ["sample_a", "sample_b"] {
+        assert_eq!(
+            std::fs::read(md1.join("gff").join(format!("{stem}.gff"))).unwrap(),
+            std::fs::read(md6.join("gff").join(format!("{stem}.gff"))).unwrap(),
+            "meta dir gff/{stem}.gff differs between -j 1 and -j 6"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(md1.join("report.tsv")).unwrap(), std::fs::read_to_string(md6.join("report.tsv")).unwrap());
+    assert_eq!(std::fs::read_to_string(md1.join("report.md")).unwrap(), std::fs::read_to_string(md6.join("report.md")).unwrap());
 
     std::fs::remove_dir_all(&root).unwrap();
 }

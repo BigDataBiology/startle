@@ -259,6 +259,16 @@ pub struct RunReport {
 }
 
 impl RunReport {
+    /// Singular/plural labels for the items processed (`sample`/`samples` in
+    /// metagenomic mode, `genome`/`genomes` otherwise).
+    fn unit_labels(&self) -> (&'static str, &'static str, &'static str, &'static str) {
+        if self.mode == "metagenomic" {
+            ("sample", "samples", "Sample", "Samples")
+        } else {
+            ("genome", "genomes", "Genome", "Genomes")
+        }
+    }
+
     /// Compute deterministic aggregate summary counts across all entries.
     pub fn summary(&self) -> ReportSummary {
         let mut genomes_ok = 0usize;
@@ -318,6 +328,7 @@ impl RunReport {
     /// paths.
     pub fn write_tsv<W: Write>(&self, out: &mut W) -> io::Result<()> {
         let s = self.summary();
+        let (unit, units, _, _) = self.unit_labels();
         writeln!(out, "# startle-report v1")?;
         writeln!(out, "# version: {}", sanitize_field(&self.version))?;
         writeln!(out, "# mode: {}", sanitize_field(&self.mode))?;
@@ -325,18 +336,18 @@ impl RunReport {
             let opts: Vec<String> = self.options.iter().map(|o| sanitize_field(o)).collect();
             writeln!(out, "# options: {}", opts.join(" "))?;
         }
-        writeln!(out, "# genomes_total: {}", s.genomes_total)?;
-        writeln!(out, "# genomes_ok: {}", s.genomes_ok)?;
-        writeln!(out, "# genomes_failed: {}", s.genomes_failed)?;
-        writeln!(out, "# genomes_with_warnings: {}", s.genomes_with_warnings)?;
-        writeln!(out, "# genomes_with_notes: {}", s.genomes_with_notes)?;
+        writeln!(out, "# {units}_total: {}", s.genomes_total)?;
+        writeln!(out, "# {units}_ok: {}", s.genomes_ok)?;
+        writeln!(out, "# {units}_failed: {}", s.genomes_failed)?;
+        writeln!(out, "# {units}_with_warnings: {}", s.genomes_with_warnings)?;
+        writeln!(out, "# {units}_with_notes: {}", s.genomes_with_notes)?;
         writeln!(out, "# total_contigs: {}", s.total_contigs)?;
         writeln!(out, "# total_bp: {}", s.total_bp)?;
         writeln!(out, "# total_genes: {}", s.total_genes)?;
         writeln!(out, "# tables: {}", format_counts(&s.tables))?;
         writeln!(out, "# warnings: {}", format_counts(&s.warnings))?;
         writeln!(out, "# notes: {}", format_counts(&s.notes))?;
-        writeln!(out, "genome\tfile\tstatus\tcontigs\tbp\tgc\ttable\tgenes\tcoding_density\twarnings\tnotes\tdetails")?;
+        writeln!(out, "{unit}\tfile\tstatus\tcontigs\tbp\tgc\ttable\tgenes\tcoding_density\twarnings\tnotes\tdetails")?;
         for e in &self.entries {
             let warn_col = if e.warnings.is_empty() { "-".to_string() } else { e.warnings.join(",") };
             let note_col = if e.notes.is_empty() { "-".to_string() } else { e.notes.join(",") };
@@ -375,6 +386,7 @@ impl RunReport {
         const MAX_FLAGGED_ROWS: usize = 25;
 
         let s = self.summary();
+        let (unit, units, unit_cap, units_cap) = self.unit_labels();
         writeln!(out, "# startle Report")?;
         writeln!(out)?;
         writeln!(out, "- **Version:** `{}`", sanitize_md_code(&self.version))?;
@@ -388,7 +400,7 @@ impl RunReport {
         writeln!(out)?;
         writeln!(out, "| Metric | Value |")?;
         writeln!(out, "|---|---:|")?;
-        writeln!(out, "| Genomes processed | {} |", fmt_int(s.genomes_total))?;
+        writeln!(out, "| {units_cap} processed | {} |", fmt_int(s.genomes_total))?;
         writeln!(out, "| Succeeded | {} |", fmt_int(s.genomes_ok))?;
         writeln!(out, "| Failed | {} |", fmt_int(s.genomes_failed))?;
         writeln!(out, "| With warnings | {} |", fmt_int(s.genomes_with_warnings))?;
@@ -401,7 +413,7 @@ impl RunReport {
             writeln!(out)?;
             writeln!(out, "## Translation Tables")?;
             writeln!(out)?;
-            writeln!(out, "| Table | Genomes |")?;
+            writeln!(out, "| Table | {units_cap} |")?;
             writeln!(out, "|---|---:|")?;
             for (tbl, count) in &s.tables {
                 writeln!(out, "| `{}` | {} |", sanitize_md_code(tbl), fmt_int(*count))?;
@@ -417,7 +429,7 @@ impl RunReport {
             if !s.warnings.is_empty() {
                 writeln!(out, "### Warning Flags")?;
                 writeln!(out)?;
-                writeln!(out, "| Flag | Genomes | Background |")?;
+                writeln!(out, "| Flag | {units_cap} | Background |")?;
                 writeln!(out, "|---|---:|---|")?;
                 for (flag, count) in &s.warnings {
                     let bg = describe_flag(flag).unwrap_or("-");
@@ -428,7 +440,7 @@ impl RunReport {
             if !s.notes.is_empty() {
                 writeln!(out, "### Notes")?;
                 writeln!(out)?;
-                writeln!(out, "| Note | Genomes | Background |")?;
+                writeln!(out, "| Note | {units_cap} | Background |")?;
                 writeln!(out, "|---|---:|---|")?;
                 for (note, count) in &s.notes {
                     let bg = describe_flag(note).unwrap_or("-");
@@ -442,9 +454,9 @@ impl RunReport {
                 .filter(|e| e.status != GenomeStatus::Ok || !e.warnings.is_empty())
                 .collect();
             if !flagged.is_empty() {
-                writeln!(out, "### Genomes with Errors or Warnings")?;
+                writeln!(out, "### {units_cap} with Errors or Warnings")?;
                 writeln!(out)?;
-                writeln!(out, "| Genome | Status | Warnings | Details |")?;
+                writeln!(out, "| {unit_cap} | Status | Warnings | Details |")?;
                 writeln!(out, "|---|---|---|---|")?;
                 for e in flagged.iter().take(MAX_FLAGGED_ROWS) {
                     let warns = if e.warnings.is_empty() { "-".to_string() } else { e.warnings.join(", ") };
@@ -466,7 +478,7 @@ impl RunReport {
                     writeln!(out)?;
                     writeln!(
                         out,
-                        "*Showing the first {} of {} genomes with errors or warnings.*",
+                        "*Showing the first {} of {} {units} with errors or warnings.*",
                         fmt_int(MAX_FLAGGED_ROWS),
                         fmt_int(flagged.len()),
                     )?;
@@ -476,8 +488,8 @@ impl RunReport {
 
         writeln!(out)?;
         match tsv_file {
-            Some(name) => writeln!(out, "Per-genome results and full flag details are in `{}`.", sanitize_md_code(name))?,
-            None => writeln!(out, "Use `--report <FILE>` to write the full per-genome TSV table.")?,
+            Some(name) => writeln!(out, "Per-{unit} results and full flag details are in `{}`.", sanitize_md_code(name))?,
+            None => writeln!(out, "Use `--report <FILE>` to write the full per-{unit} TSV table.")?,
         }
         Ok(())
     }

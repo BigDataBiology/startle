@@ -81,6 +81,33 @@ pub fn resolve_threads(requested: usize) -> usize {
     }
 }
 
+/// Partition a thread budget of `threads` across `weights.len()` batch items
+/// without oversubscription. Returns `(outer_workers, inner_threads_per_item)`.
+///
+/// When there are at least as many items as threads, runs `threads` items in
+/// parallel with 1 inner thread each. When there are fewer items than threads,
+/// runs all items concurrently and divides `threads` across them, giving any
+/// remainder threads to the largest items.
+pub fn distribute_threads(weights: &[usize], threads: usize) -> (usize, Vec<usize>) {
+    let n = weights.len();
+    let threads = threads.max(1);
+    if n == 0 {
+        return (1, Vec::new());
+    }
+    if n >= threads || threads == 1 {
+        return (threads.min(n), vec![1; n]);
+    }
+    let base = threads / n;
+    let rem = threads % n;
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_unstable_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
+    let mut inner = vec![base; n];
+    for &idx in order.iter().take(rem) {
+        inner[idx] += 1;
+    }
+    (n, inner)
+}
+
 /// Evaluate `f(i)` for `i in 0..n` using up to `threads` workers, returning
 /// results in exact index order `0..n`.
 pub fn map_indexed<T, F>(n: usize, threads: usize, f: F) -> Vec<T>
@@ -220,5 +247,15 @@ mod tests {
         assert_eq!(parse_threads_arg("0"), Ok(0));
         assert_eq!(parse_threads_arg("4"), Ok(4));
         assert!(parse_threads_arg("abc").is_err());
+    }
+
+    #[test]
+    fn distribute_threads_never_oversubscribes_and_favors_largest() {
+        assert_eq!(distribute_threads(&[], 8), (1, vec![]));
+        assert_eq!(distribute_threads(&[100], 8), (1, vec![8]));
+        assert_eq!(distribute_threads(&[10, 50, 20], 16), (3, vec![5, 6, 5]));
+        assert_eq!(distribute_threads(&[10, 50, 20], 8), (3, vec![2, 3, 3]));
+        assert_eq!(distribute_threads(&[10, 50, 20, 5, 1], 4), (4, vec![1, 1, 1, 1, 1]));
+        assert_eq!(distribute_threads(&[10, 50, 20], 1), (1, vec![1, 1, 1]));
     }
 }

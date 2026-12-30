@@ -986,11 +986,11 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
 
     let comp_suffix = args.output_compression.suffix();
     let total_files = entries.len();
-    let (outer_threads, inner_threads) = if total_files <= 1 { (1, threads) } else { (threads, 1) };
     let file_weights: Vec<usize> = entries
         .iter()
         .map(|e| std::fs::metadata(&e.path).map_or(0, |m| m.len() as usize))
         .collect();
+    let (outer_threads, inner_threads) = startle::parallel::distribute_threads(&file_weights, threads);
     let log_mutex = Mutex::new(log_sink);
     let stderr_mutex = Mutex::new(());
     let done_count = AtomicUsize::new(0);
@@ -1033,7 +1033,7 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
         };
 
         let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
-        let calls = match predict_one(args, &contigs, &seqs, None, bank.as_ref(), loaded_model.as_ref(), inner_threads) {
+        let calls = match predict_one(args, &contigs, &seqs, None, bank.as_ref(), loaded_model.as_ref(), inner_threads[idx]) {
             Ok(c) => c,
             Err(e) => {
                 let err_msg = format!("{}: {e:#}", item.file_name);
