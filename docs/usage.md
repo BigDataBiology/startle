@@ -40,6 +40,7 @@ startle predict --meta contigs.fna.gz -o genes.gff -a proteins.faa
 | `--gc-window`, `--bank-gc-window` | Override the GC pre-filter window (defaults to the bank's `gc_window` header, or `0.12` under `--meta`; always retains the closest model per table) |
 | `--adapt-prior` | Override MAP-EM prior strength in effective genes (`0` disables adaptation; omitted under `--meta` uses each bank model's Empirical Bayes prior) |
 | `-c`, `--closed` | Closed ends: disallow partial genes running off contig edges |
+| `--circular` | Treat all input sequences as circular and call genes across the origin (see [Circular sequences](#circular-sequences)) |
 | `--no-contig-adapt` | Disable per-contig heterogeneity detection, host refitting, and Empirical Bayes adaptation on multi-contig inputs |
 | `--contig-stats` | Write per-contig fit and heterogeneity diagnostics (Bayes factors, posterior discordance probability) to a TSV file |
 | `--model` | `default` (full model) or baselines `longest` / `atg` |
@@ -77,7 +78,26 @@ A symlink named `prodigal` pointing to `startle` dispatches to `startle prodigal
 
 - `-v` prints `startle <version>` and outputs identify `startle`: tools that explicitly check for Prodigal's version string (such as Prokka) will refuse to run.
 - `-p meta` uses startle's own model bank: `--load-bank`, else `STARTLE_BANK`, else the one embedded in the release binaries.
+- `--circular` (not an option of Prodigal's) calls genes across the origin, as in `startle predict`.
 - `score` is startle's own log-likelihood ratio (different scale from Prodigal's). Calibrated `conf`, partial scores (`cscore`, `sscore`, ...), RBS motif strings, and `-s` are not emitted.
+
+## Circular sequences
+
+`--circular` treats every input as circular (finished chromosome, plasmid, or phage). Cut position does not affect genes, scores, or the trained model up to rounding. Only runs of 50+ `N` mark a gene partial. We ignore headers like `[topology=circular]`, so run linear contigs separately.
+
+```bash
+startle predict --circular genome.fna.gz -o genes.gff -a proteins.faa
+```
+
+Origin-spanning genes follow NCBI/PGAP conventions. For a gene from 21,137 to 246 on a 22,048 bp plasmid:
+
+- **GFF3.** Each sequence gets a `region` line (`Is_circular=true`). Origin-spanning genes take one line with end past sequence length (`21137  22294`, i.e., 22,048 + 246). They stay complete (`partial=00`) unless cut by an `N` run, and sorting by start puts them last.
+- **GenBank** (`startle prodigal -f gbk`). Writes `join(21137..22048,1..246)`, or `complement(join(21137..22048,1..246))` on the other strand.
+- **FASTA headers and `sco`**: the coordinates of the GFF.
+
+Tools slicing GFF coordinates must wrap to position 1 past the sequence end. Many truncate silently. `-a` and `-d` output full genes, and `--stops` accepts wrapped or in-bounds stops.
+
+Assemblers sometimes repeat a circle's start at its end, breaking origin genes. `repeated_ends` warns of this.
 
 ## Output Formats & Gene Scores
 
@@ -109,6 +129,7 @@ A `# startle:` header comment reports the evidence as `key=value` fields:
 | `empty_contigs` | One or more contigs have a header but zero bases |
 | `duplicate_contig_ids` | Repeated contig IDs |
 | `invalid_bases` | Characters outside DNA/IUPAC codes (e.g. protein or RNA input) |
+| `repeated_ends` | With `--circular`, a sequence starts and ends with the same 20 or more bases |
 | `no_genes` | No genes were called |
 | `weak_coding_model` | Leave-one-gene-out coding LLR `<= 0`: input is too short to self-train (typically `< 30–50 kb`, up to `100 kb`) or not a microbial genome |
 | `not_one_genome` | Over half the bases do not match the single fitted genome model (likely a metagenome; use `--meta`) |

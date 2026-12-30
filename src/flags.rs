@@ -30,6 +30,7 @@ pub fn describe(name: &str) -> Option<&'static str> {
         "not_one_genome" => "Over half of the bases do not match the single self-trained genome model (likely a metagenome or heavily mixed assembly; consider --meta).",
         "mixed_code" => "Automatic translation-table selection (-g 11,4) found evidence that different contigs use different genetic codes; genes were called with the majority-base table.",
         "heterogeneous_contigs" => "Some contigs diverge from the bulk genome model (commonly plasmids or MAG contamination); the bulk model is refitted without them and divergent contigs are adapted via Empirical Bayes unless --no-contig-adapt is set.",
+        "repeated_ends" => "With --circular, one or more sequences repeat their starting bases at the end, as assemblers often leave them. Remove one copy or genes across the origin will be wrong.",
         "read_error" => "Input file could not be opened, decompressed, or parsed as FASTA; skipped without stopping the batch.",
         "predict_error" => "Gene prediction failed on this input; skipped without stopping the batch.",
         _ => return None,
@@ -62,11 +63,10 @@ pub fn input_flags(contigs: &[Contig]) -> Vec<Flag> {
     let mut n_invalid = 0;
     let mut example = None;
     for c in contigs {
-        let mut invalid = c.seq.iter().filter(|b| !is_dna_code(**b)).peekable();
-        if let (None, Some(&&b)) = (example, invalid.peek()) {
-            example = Some((b, &c.id));
+        if let Some(pos) = c.seq.iter().position(|&b| !is_dna_code(b)) {
+            example.get_or_insert((c.seq[pos], &c.id));
+            n_invalid += c.seq[pos..].iter().filter(|&&b| !is_dna_code(b)).count();
         }
-        n_invalid += invalid.count();
     }
     if let Some((b, id)) = example {
         flag(
@@ -80,9 +80,111 @@ pub fn input_flags(contigs: &[Contig]) -> Vec<Flag> {
     flags
 }
 
+/// Minimum end-repeat length reported by [`circle_flags`]. Shorter than
+/// assembler k-mers, rare by chance (1 in 4^20).
+const MIN_REPEATED_ENDS: usize = 20;
+
+/// Flags for sequences given as circular.
+#[must_use]
+pub fn circle_flags(contigs: &[Contig]) -> Vec<Flag> {
+    let repeats: Vec<(&str, usize)> =
+        contigs.iter().filter_map(|c| repeated_ends(&c.seq).map(|len| (c.id.as_str(), len))).collect();
+    let Some((id, len)) = repeats.first() else { return Vec::new() };
+    vec![(
+        "repeated_ends".to_string(),
+        format!(
+            "{} of {} circular sequences repeat their starting bases at the end, e.g. {id} ({len} bp). Remove one copy or \
+             genes across the origin will be wrong",
+            repeats.len(),
+            contigs.len()
+        ),
+    )]
+}
+
+/// The length of the longest repeat, of up to half of `seq`, that it both starts
+/// and ends with, if it has at least [`MIN_REPEATED_ENDS`] known bases.
+fn repeated_ends(seq: &[u8]) -> Option<usize> {
+    let n = seq.len();
+    let half = n / 2;
+    // Any repeat of length L <= half starts with the shortest prefix of
+    // MIN_REPEATED_ENDS known bases. Search the second half without allocating,
+    // falling back to KMP on repetitive input.
+    let mut known = 0usize;
+    let mut min_len = 0usize;
+    for (i, &b) in seq[..half].iter().enumerate() {
+        if matches!(b, b'A' | b'C' | b'G' | b'T') {
+            known += 1;
+            if known == MIN_REPEATED_ENDS {
+                min_len = i + 1;
+                break;
+            }
+        }
+    }
+    if min_len == 0 {
+        return None;
+    }
+    let needle = &seq[..min_len];
+    let head = needle.first_chunk::<8>()?;
+    let start = n - half;
+    let last_pos = n - min_len;
+    let mut misses = 0usize;
+    let mut pos = start;
+    while pos <= last_pos {
+        if seq[pos..].first_chunk::<8>() == Some(head) && &seq[pos..pos + min_len] == needle {
+            let len = n - pos;
+            if seq[pos + min_len..] == seq[min_len..len] {
+                return Some(len);
+            }
+            misses += 1;
+            if misses >= 4 {
+                return repeated_ends_kmp(seq);
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// Linear-time Knuth-Morris-Pratt fallback for [`repeated_ends`] on highly
+/// repetitive inputs where prefix matches fail full-suffix verification.
+fn repeated_ends_kmp(seq: &[u8]) -> Option<usize> {
+    // We skip sequences over 4 Gb because no circle is that long and the table is large.
+    let index = |len: usize| u32::try_from(len).ok();
+    index(seq.len())?;
+    // `border[i]` is the length of the longest proper prefix of `seq[..=i]`
+    // that is also its suffix.
+    let mut border = vec![0u32; seq.len()];
+    let mut len = 0;
+    for i in 1..seq.len() {
+        while len > 0 && seq[i] != seq[len] {
+            len = border[len - 1] as usize;
+        }
+        len += usize::from(seq[i] == seq[len]);
+        border[i] = index(len)?;
+    }
+    while 2 * len > seq.len() {
+        len = border[len - 1] as usize;
+    }
+    let known = seq[..len].iter().filter(|b| b"ACGT".contains(b)).count();
+    (known >= MIN_REPEATED_ENDS).then_some(len)
+}
+
+/// Lookup table for upper-case IUPAC DNA codes (ambiguous or not).
+const IS_DNA_CODE: [bool; 256] = {
+    let mut t = [false; 256];
+    let codes = b"ACGTNRYSWKMBDHV";
+    let mut i = 0;
+    while i < codes.len() {
+        t[codes[i] as usize] = true;
+        i += 1;
+    }
+    t
+};
+
 /// Whether an upper-case character is an IUPAC code for DNA (ambiguous or not).
-fn is_dna_code(b: u8) -> bool {
-    b"ACGTNRYSWKMBDHV".contains(&b)
+#[inline]
+const fn is_dna_code(b: u8) -> bool {
+    IS_DNA_CODE[b as usize]
 }
 
 #[cfg(test)]
@@ -104,6 +206,30 @@ mod tests {
         assert_eq!(names(&[("a", "ACGT"), ("b", "C"), ("a", "GG")]), ["duplicate_contig_ids"]);
         assert_eq!(names(&[("a", "ACGU")]), ["invalid_bases"]);
         assert_eq!(names(&[("a", "MKLV"), ("a", ""), ("b", "AC-T")]), ["empty_contigs", "duplicate_contig_ids", "invalid_bases"]);
+    }
+
+    #[test]
+    fn repeated_ends_of_circles() {
+        let repeat = "ACGTTGCAAGGCTTAACCGTATCG";
+        let middle = "GATTACAGATTACACCCGGGTTTAAACATTAG";
+        let flags = |seq: String| circle_flags(&[Contig { id: "p".into(), seq: seq.into_bytes() }]);
+        assert!(flags(format!("{repeat}{middle}")).is_empty());
+        assert!(flags(format!("{repeat}{middle}{}", &repeat[..19])).is_empty());
+        let found = flags(format!("{repeat}{middle}{repeat}"));
+        assert_eq!(found[0].0, "repeated_ends");
+        assert!(found[0].1.contains("1 of 1") && found[0].1.contains("p (24 bp)"), "{}", found[0].1);
+        // Also with an unknown base in it; half of a repeat of the whole.
+        let odd = format!("ACGTNRTT{repeat}");
+        assert!(flags(format!("{odd}{middle}{odd}"))[0].1.contains("p (32 bp)"));
+        assert!(flags("A".repeat(101))[0].1.contains("p (50 bp)"));
+        // Not gaps, nor sequences too short to tell.
+        assert!(flags("N".repeat(100)).is_empty());
+        assert!(flags("ACGT".into()).is_empty() && flags(String::new()).is_empty());
+        // Repetitive inputs that trigger the KMP fallback (4+ prefix misses).
+        let kmp_match = format!("{}C{}G{}", "A".repeat(25), "A".repeat(60), "A".repeat(25));
+        assert!(flags(kmp_match)[0].1.contains("p (25 bp)"));
+        let kmp_miss = format!("{}C{}G{}", "A".repeat(25), "A".repeat(60), "A".repeat(19));
+        assert!(flags(kmp_miss).is_empty());
     }
 
     #[test]

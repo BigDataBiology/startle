@@ -31,7 +31,9 @@
 //! no limit, the only hard rule is that no gene lies within another.
 
 
-use crate::baseline::{Gene, MAX_OVERLAP};
+use std::num::NonZeroUsize;
+
+use crate::baseline::{self, Gene, MAX_OVERLAP};
 use crate::coding::SuffixArena;
 use crate::orfs::Strand;
 use crate::overlap::{Geometrics, OverlapDist};
@@ -85,7 +87,7 @@ pub fn distance(left: &Gene, right: &Gene) -> isize {
 
 /// Overlap-length band lower edges used to cache exact upper bounds on
 /// `Adjacency` for pruning in `decode_impl`.
-const OV_BAND_MIN: [usize; 3] = [1, 17, 65];
+const OV_BAND_MIN: [usize; 4] = [1, 17, 65, 257];
 
 /// Precomputed exact upper bounds on `Adjacency` weights, indexed directly by
 /// candidate strand `g_s` (`0 = Forward, 1 = Reverse`) and predecessor strand
@@ -95,12 +97,12 @@ struct AdjacencyBounds {
     max_near_s: [[f64; 2]; 2],
     max_near_both: [f64; 2],
     /// For each band `b` (`o >= OV_BAND_MIN[b]`), `[g_s][hs]` upper bound on `overlap.weight(o)`.
-    max_ov_s: [[[f64; 2]; 2]; 3],
-    max_ov_both: [[f64; 2]; 3],
+    max_ov_s: [[[f64; 2]; 2]; 4],
+    max_ov_both: [[f64; 2]; 4],
 }
 
 impl AdjacencyBounds {
-    fn compute(near: &[Vec<f64>; 3], overlap: &Option<[OverlapWeights; 3]>) -> Self {
+    fn compute(near: &[Vec<f64>; 3], overlap: Option<&[OverlapWeights; 3]>) -> Self {
         let arr_ix = [
             [Arrangement::Tandem.index(), Arrangement::Divergent.index()],
             [Arrangement::Convergent.index(), Arrangement::Tandem.index()],
@@ -111,23 +113,27 @@ impl AdjacencyBounds {
             [raw_near[arr_ix[1][0]], raw_near[arr_ix[1][1]]],
         ];
         let max_near_both = [max_near_s[0][0].max(max_near_s[0][1]), max_near_s[1][0].max(max_near_s[1][1])];
-        let raw_ov: [[f64; 3]; 3] = match overlap {
-            Some(ov) => std::array::from_fn(|b| std::array::from_fn(|a| ov[a].max_weight_from(OV_BAND_MIN[b]))),
-            None => [[f64::INFINITY; 3]; 3],
-        };
-        let max_ov_s: [[[f64; 2]; 2]; 3] = std::array::from_fn(|b| {
+        let raw_ov: [[f64; 3]; 4] = overlap.map_or([[f64::NEG_INFINITY; 3]; 4], |ov| {
+            std::array::from_fn(|b| std::array::from_fn(|a| ov[a].max_weight_from(OV_BAND_MIN[b])))
+        });
+        let max_ov_s: [[[f64; 2]; 2]; 4] = std::array::from_fn(|b| {
             [
                 [raw_ov[b][arr_ix[0][0]], raw_ov[b][arr_ix[0][1]]],
                 [raw_ov[b][arr_ix[1][0]], raw_ov[b][arr_ix[1][1]]],
             ]
         });
-        let max_ov_both: [[f64; 2]; 3] = std::array::from_fn(|b| {
+        let max_ov_both: [[f64; 2]; 4] = std::array::from_fn(|b| {
             [
                 max_ov_s[b][0][0].max(max_ov_s[b][0][1]),
                 max_ov_s[b][1][0].max(max_ov_s[b][1][1]),
             ]
         });
-        AdjacencyBounds { max_near_s, max_near_both, max_ov_s, max_ov_both }
+        Self { max_near_s, max_near_both, max_ov_s, max_ov_both }
+    }
+
+    /// An upper bound on every weight, given the `far` ones.
+    fn max(&self, far: &[f64; 3]) -> f64 {
+        self.max_near_both.iter().chain(&self.max_ov_both[0]).chain(far).copied().fold(f64::NEG_INFINITY, f64::max)
     }
 }
 
@@ -212,7 +218,7 @@ impl Adjacency {
     /// gives the same total score as the α-only decoder.
     pub fn zero() -> Self {
         let near = std::array::from_fn(|_| vec![0.0; N_NEAR]);
-        let bounds = AdjacencyBounds::compute(&near, &None);
+        let bounds = AdjacencyBounds::compute(&near, None);
         Adjacency { near, far: [0.0; 3], limit: Some(MAX_OVERLAP), overlap: None, bounds }
     }
 
@@ -222,7 +228,7 @@ impl Adjacency {
     pub fn from_fn(mut f: impl FnMut(Arrangement, Option<isize>) -> f64) -> Self {
         let near = Arrangement::ALL.map(|a| (0..N_NEAR).map(|i| f(a, Some(i as isize - MAX_OVERLAP as isize))).collect());
         let far = Arrangement::ALL.map(|a| f(a, None));
-        let bounds = AdjacencyBounds::compute(&near, &None);
+        let bounds = AdjacencyBounds::compute(&near, None);
         Adjacency { near, far, limit: Some(MAX_OVERLAP), overlap: None, bounds }
     }
 
@@ -239,7 +245,7 @@ impl Adjacency {
             tail_fast: None,
         }));
         let far = Arrangement::ALL.map(|a| f(a, None));
-        let bounds = AdjacencyBounds::compute(&near, &overlap);
+        let bounds = AdjacencyBounds::compute(&near, overlap.as_ref());
         Adjacency { near, far, limit: None, overlap, bounds }
     }
 
@@ -419,63 +425,16 @@ fn decode_impl(cands: Vec<Scored>, shared: Option<&SharedBases>, beta: &Adjacenc
             assert!(c.gene.len() > l, "gene shorter than the overlap limit");
         }
     }
-    let n = cands.len();
-    // Sort compact keys using stable driftsort: `cands` arrives in 6 monotonic
-    // reading-frame runs (3 ascending forward, 3 descending reverse), which
-    // driftsort detects and merges in O(n) instead of O(n log n) quicksort.
-    let mut ends = Vec::with_capacity(n);
-    let mut lefts = Vec::with_capacity(n);
-    let mut strands = Vec::with_capacity(n);
-    let mut scores = Vec::with_capacity(n);
-    let mut orig_idx = Vec::with_capacity(n);
-    let mut packed_ok = false;
-    if n < (1usize << 31) {
-        let mut keyed: Vec<(u64, u32)> = Vec::with_capacity(n);
-        let mut overflow = false;
-        for (i, c) in cands.iter().enumerate() {
-            if c.gene.right > u32::MAX as usize {
-                overflow = true;
-                break;
-            }
-            let hi = ((c.gene.right as u64) << 32) | (c.gene.left as u64);
-            let lo = (u32::from(c.gene.strand == Strand::Reverse) << 31) | (i as u32);
-            keyed.push((hi, lo));
-        }
-        if !overflow {
-            keyed.sort_unstable();
-            for &(hi, lo) in &keyed {
-                let i = (lo & 0x7fff_ffff) as usize;
-                ends.push((hi >> 32) as usize);
-                lefts.push((hi & 0xffff_ffff) as usize);
-                strands.push((lo >> 31) as u8);
-                scores.push(cands[i].score);
-                orig_idx.push(i);
-            }
-            packed_ok = true;
-        }
-    }
-    if !packed_ok {
-        let mut keyed: Vec<(usize, usize, u8, usize)> = cands
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (c.gene.right, c.gene.left, u8::from(c.gene.strand == Strand::Reverse), i))
-            .collect();
-        keyed.sort_unstable();
-        for &(r, l, s, i) in &keyed {
-            ends.push(r);
-            lefts.push(l);
-            strands.push(s);
-            scores.push(cands[i].score);
-            orig_idx.push(i);
-        }
-    }
-
-    let (f, back) = if let (Some(sh), Some(ov)) = (shared, &beta.overlap) {
-        let ev: Vec<Evidence> = orig_idx.iter().map(|&i| sh.evidence[i]).collect();
-        decode_dp_counting_once(&ends, &lefts, &strands, &scores, &ev, sh, beta, ov)
-    } else {
-        decode_dp_simple(&ends, &lefts, &strands, &scores, beta, limit)
+    let sorted = sort_cands(&cands, 0..cands.len(), |_, g| g.left);
+    let scores: Vec<f64> = sorted.order.iter().map(|&i| cands[i].score).collect();
+    let shared_ov = shared.zip(beta.overlap.as_ref());
+    let ev: Vec<Evidence> = match shared_ov {
+        Some((sh, _)) => sorted.order.iter().map(|&i| sh.evidence[i]).collect(),
+        None => Vec::new(),
     };
+    let mut state = DpState::with_capacity(sorted.ends.len());
+    state.step(&sorted.ends, &sorted.lefts, &sorted.strands, &scores, &ev, shared_ov, beta, None, None);
+    let (f, back) = (state.f, state.back);
 
     // The best call ends in the candidate with the largest F, if positive.
     let mut last = NO_PRED;
@@ -488,11 +447,470 @@ fn decode_impl(cands: Vec<Scored>, shared: Option<&SharedBases>, beta: &Adjacenc
     }
     let mut out = Vec::new();
     while last != NO_PRED {
-        out.push(cands[orig_idx[last]].clone());
+        out.push(cands[sorted.order[last]].clone());
         last = back[last];
     }
     out.sort_by_key(|c| (c.gene.left, c.gene.right, c.gene.strand == Strand::Reverse));
     (out, top)
+}
+
+/// Like [`decode`], or [`decode_counting_once`] when `shared` is `Some`, on an
+/// `n`-bp circle. The last gene connects to the first (`k` genes, `k` pairs, and
+/// a single gene pairs with itself). Scores are cut-independent. Candidates may
+/// lie on any lap if at most `n` bp. Returns the original candidates sorted by
+/// position.
+///
+/// Exact up to rounding. Run the linear decoder over two laps, starting chains
+/// only at the first copy of `a`. Then `F(a, lap 2) - F(a, lap 1)` is the best
+/// closed call through `a`. For any other candidate `k` reached on lap 1,
+/// `F(k, lap 2) - F(k, lap 1)` upper-bounds every closed call through `k`,
+/// since walking the call reaches the second copy. Only candidates above `best`
+/// (or unreached on lap 1) remain. Most chromosomes finish on the first anchor.
+/// Plasmids may need more passes.
+pub(crate) fn decode_circle(cands: &[Scored], shared: Option<&SharedBases>, beta: &Adjacency, n: usize) -> (Vec<Scored>, f64) {
+    if let Some(l) = beta.limit() {
+        assert!(cands.iter().all(|c| c.gene.len() > l), "gene shorter than the overlap limit");
+    }
+    // Max a gene can add besides its score (unbounded if shared bases can add).
+    let max_beta = if shared.is_none_or(|s| s.nonneg && s.saved_ig_per_bp >= 0.0) { beta.bounds.max(&beta.far) } else { f64::INFINITY };
+    // Upper bound on any call from `alive`, at most one gene per ORF (stop).
+    let same_orf = |&a: &usize, &b: &usize| {
+        let (a, b) = (&cands[a].gene, &cands[b].gene);
+        a.strand == b.strand && if a.strand == Strand::Forward { a.right == b.right } else { a.left == b.left }
+    };
+    let bound = |alive: &[usize]| -> f64 {
+        alive.chunk_by(same_orf).map(|orf| orf.iter().map(|&k| cands[k].score + max_beta).fold(0.0, f64::max)).sum()
+    };
+    let mut alive: Vec<usize> = (0..cands.len()).collect();
+    let mut best = 0.0;
+    let mut call: Vec<usize> = Vec::new();
+    let mut origin = None;
+    while bound(&alive) > best {
+        let top = alive.iter().map(|&k| cands[k].score).fold(f64::NEG_INFINITY, f64::max);
+        let mut tied = alive.iter().copied().filter(|&k| cands[k].score == top);
+        let mut anchor = tied.next().expect("a bound above 0");
+        // Of several, the first from a place that does not depend on the cut.
+        for k in tied {
+            let origin = *origin.get_or_insert_with(|| baseline::origin(cands.iter().map(|c| &c.gene), n));
+            let place = |k: usize| ((cands[k].gene.left % n + n - origin) % n, cands[k].gene.len());
+            if place(k) < place(anchor) {
+                anchor = k;
+            }
+        }
+        let shared_ov = shared.zip(beta.overlap.as_ref());
+        let mut laps = CircleLaps::new(cands, &alive, anchor, n, shared_ov);
+        let start = laps.start();
+        let mut state = DpState::with_capacity(laps.init_cap());
+        let mut via_a2 = Vec::with_capacity(laps.init_cap());
+        state.skip_unreachable(start);
+        via_a2.resize(start, false);
+        laps.step(&mut state, &mut via_a2, shared_ov, beta);
+
+        let min_p2_for_exit = laps.min_p2_for_exit(&state);
+        let mut chunk = 64usize;
+        while !laps.done() {
+            if laps.is_coalesced(&state, &via_a2, min_p2_for_exit, n) {
+                break;
+            }
+            laps.push_lap2_chunk(n, shared_ov.is_some(), chunk);
+            chunk = (chunk * 2).min(512);
+            laps.step(&mut state, &mut via_a2, shared_ov, beta);
+        }
+
+        let end = laps.end_anchor.expect("anchor processed on lap 2");
+        // Relative to F (two laps, up to ~1e6). Too small only adds a pass.
+        let rounding = 1e-12 * state.f.iter().copied().fold(1.0, f64::max);
+        let gain = laps.gains(&state, cands.len());
+        if gain[anchor] > best {
+            best = gain[anchor];
+            call.clear();
+            let mut cur = end;
+            while cur != start {
+                cur = state.back[cur];
+                call.push(laps.order[cur]);
+            }
+        }
+        alive.retain(|&k| k != anchor && gain[k] > best + rounding);
+    }
+    let mut out: Vec<Scored> = call.into_iter().map(|k| cands[k].clone()).collect();
+    out.sort_by_key(|c| (c.gene.left, c.gene.right, c.gene.strand == Strand::Reverse));
+    (out, best)
+}
+
+/// Staged two-lap layout for [`decode_circle`]. Builds lap 1 (plus any lap-2
+/// items sorting before it ends), then appends lap 2 in chunks until early exit
+/// or completion.
+struct CircleLaps {
+    m: usize,
+    anchor_pos: usize,
+    suffix_min_left: Vec<usize>,
+    ends: Vec<usize>,
+    lefts: Vec<usize>,
+    strands: Vec<u8>,
+    scores: Vec<f64>,
+    order: Vec<usize>,
+    ev: Vec<Evidence>,
+    lap1_pos: Vec<usize>,
+    lap2_pos: Vec<usize>,
+    /// `Some(j1 + 1)` when merged index `i` is the Lap-2 copy of `lap1[j1]`.
+    lap2_of: Vec<Option<NonZeroUsize>>,
+    end_anchor: Option<usize>,
+}
+
+impl CircleLaps {
+    fn new(
+        cands: &[Scored],
+        alive: &[usize],
+        anchor: usize,
+        n: usize,
+        shared_ov: Option<(&SharedBases, &[OverlapWeights; 3])>,
+    ) -> Self {
+        let mut lap1 = one_lap(cands, alive, anchor, n);
+        let m = lap1.order.len();
+        let anchor_pos = lap1.order.iter().position(|&k| k == anchor).expect("anchor in alive");
+        let mut suffix_min_left = vec![usize::MAX; m];
+        let mut cur_min = usize::MAX;
+        for j in (0..m).rev() {
+            cur_min = cur_min.min(lap1.lefts[j]);
+            suffix_min_left[j] = cur_min;
+        }
+        let init_cap = m + m.min(256);
+        let split_p1 = lap1.ends.partition_point(|&e| e < lap1.ends[0] + n);
+        let mut lap2_pos = Vec::with_capacity(m.min(256));
+        let mut end_anchor = None;
+        let (ends, lefts, strands, order, lap1_pos, lap2_of) = if split_p1 == m {
+            // Fast path (~99% of calls). Lap 1 ends strictly before Lap 2 starts,
+            // so reuse `lap1`'s vectors directly without copying.
+            let mut ends = std::mem::take(&mut lap1.ends);
+            let mut lefts = std::mem::take(&mut lap1.lefts);
+            let mut strands = std::mem::take(&mut lap1.strands);
+            let mut order = std::mem::take(&mut lap1.order);
+            ends.reserve(m.min(256));
+            lefts.reserve(m.min(256));
+            strands.reserve(m.min(256));
+            order.reserve(m.min(256));
+            let lap1_pos = (0..m).collect();
+            let mut lap2_of = Vec::with_capacity(init_cap);
+            lap2_of.resize(m, None);
+            (ends, lefts, strands, order, lap1_pos, lap2_of)
+        } else {
+            let mut ends = Vec::with_capacity(init_cap);
+            let mut lefts = Vec::with_capacity(init_cap);
+            let mut strands = Vec::with_capacity(init_cap);
+            let mut order = Vec::with_capacity(init_cap);
+            let mut lap1_pos = Vec::with_capacity(m);
+            let mut lap2_of = Vec::with_capacity(init_cap);
+            ends.extend_from_slice(&lap1.ends[..split_p1]);
+            lefts.extend_from_slice(&lap1.lefts[..split_p1]);
+            strands.extend_from_slice(&lap1.strands[..split_p1]);
+            order.extend_from_slice(&lap1.order[..split_p1]);
+            lap1_pos.extend(0..split_p1);
+            lap2_of.resize(split_p1, None);
+            let mut p1 = split_p1;
+            while p1 < m {
+                let p2 = lap2_pos.len();
+                let take_lap1 = p2 >= m
+                    || (lap1.ends[p1], lap1.lefts[p1], lap1.strands[p1], lap1.order[p1])
+                        <= (lap1.ends[p2] + n, lap1.lefts[p2] + n, lap1.strands[p2], lap1.order[p2]);
+                let idx = ends.len();
+                if take_lap1 {
+                    lap1_pos.push(idx);
+                    lap2_of.push(None);
+                    ends.push(lap1.ends[p1]);
+                    lefts.push(lap1.lefts[p1]);
+                    strands.push(lap1.strands[p1]);
+                    order.push(lap1.order[p1]);
+                    p1 += 1;
+                } else {
+                    lap2_pos.push(idx);
+                    lap2_of.push(NonZeroUsize::new(p2 + 1));
+                    if p2 == anchor_pos {
+                        end_anchor = Some(idx);
+                    }
+                    ends.push(lap1.ends[p2] + n);
+                    lefts.push(lap1.lefts[p2] + n);
+                    strands.push(lap1.strands[p2]);
+                    order.push(lap1.order[p2]);
+                }
+            }
+            (ends, lefts, strands, order, lap1_pos, lap2_of)
+        };
+        let mut scores = Vec::with_capacity(init_cap);
+        scores.extend(order.iter().map(|&k| cands[k].score));
+        let mut ev = Vec::with_capacity(if shared_ov.is_some() { init_cap } else { 0 });
+        if let Some((sh, _)) = shared_ov {
+            ev.extend(order.iter().map(|&k| sh.evidence[k]));
+        }
+        Self { m, anchor_pos, suffix_min_left, ends, lefts, strands, scores, order, ev, lap1_pos, lap2_pos, lap2_of, end_anchor }
+    }
+
+    fn init_cap(&self) -> usize {
+        self.m + self.m.min(256)
+    }
+
+    fn start(&self) -> usize {
+        self.lap1_pos[self.anchor_pos]
+    }
+
+    fn done(&self) -> bool {
+        self.lap2_pos.len() >= self.m
+    }
+
+    fn step(
+        &self,
+        state: &mut DpState,
+        via_a2: &mut Vec<bool>,
+        shared_ov: Option<(&SharedBases, &[OverlapWeights; 3])>,
+        beta: &Adjacency,
+    ) {
+        state.step(
+            &self.ends,
+            &self.lefts,
+            &self.strands,
+            &self.scores,
+            &self.ev,
+            shared_ov,
+            beta,
+            Some(self.start()),
+            Some((via_a2, self.end_anchor)),
+        );
+    }
+
+    /// Smallest lap-2 cursor `p2` that allows early exit, past `anchor_pos`
+    /// and every candidate unreachable on lap 1.
+    fn min_p2_for_exit(&self, state: &DpState) -> usize {
+        let mut min_p2 = self.anchor_pos + 1;
+        for j in (min_p2..self.m).rev() {
+            if state.f[self.lap1_pos[j]] == f64::NEG_INFINITY {
+                min_p2 = j + 1;
+                break;
+            }
+        }
+        min_p2
+    }
+
+    /// True when every active predecessor of remaining lap-2 candidates is a
+    /// lap-2 copy bounded by `F_1 + gain[anchor]`, so induction bounds all
+    /// remaining candidates.
+    fn is_coalesced(&self, state: &DpState, via_a2: &[bool], min_p2_for_exit: usize, n: usize) -> bool {
+        let p2 = self.lap2_pos.len();
+        let Some(ea) = self.end_anchor else { return false };
+        if p2 < min_p2_for_exit || state.f[ea] == f64::NEG_INFINITY {
+            return false;
+        }
+        let gain_a = state.f[ea] - state.f[self.start()];
+        let is_bounded = |idx: usize| -> bool {
+            let fv = state.f[idx];
+            if fv == f64::NEG_INFINITY || via_a2[idx] {
+                return true;
+            }
+            self.lap2_of[idx].is_some_and(|j1| fv <= state.f[self.lap1_pos[j1.get() - 1]] + gain_a)
+        };
+        let cur = self.ends.len();
+        let l_min = self.suffix_min_left[p2] + n;
+        let far_cut = count_at_most(&self.ends, cur, l_min.saturating_sub(NEAR));
+        (0..2).all(|s| state.run_val[s][far_cut] == f64::NEG_INFINITY || is_bounded(state.run_idx[s][far_cut]))
+            && (far_cut..cur).all(is_bounded)
+    }
+
+    fn push_lap2_chunk(&mut self, n: usize, has_ev: bool, chunk: usize) {
+        let p2 = self.lap2_pos.len();
+        let batch_end = (p2 + chunk).min(self.m);
+        for j in p2..batch_end {
+            let idx = self.ends.len();
+            let src = self.lap1_pos[j];
+            self.lap2_pos.push(idx);
+            self.lap2_of.push(NonZeroUsize::new(j + 1));
+            if j == self.anchor_pos {
+                self.end_anchor = Some(idx);
+            }
+            self.ends.push(self.ends[src] + n);
+            self.lefts.push(self.lefts[src] + n);
+            self.strands.push(self.strands[src]);
+            self.scores.push(self.scores[src]);
+            self.order.push(self.order[src]);
+            if has_ev {
+                self.ev.push(self.ev[src]);
+            }
+        }
+    }
+
+    /// Per-candidate `F(lap 2) - F(lap 1)`. Unreachable lap-1 entries get `+∞`.
+    /// Pruned tail entries get `-∞`.
+    fn gains(&self, state: &DpState, total_cands: usize) -> Vec<f64> {
+        let mut gain = vec![f64::NEG_INFINITY; total_cands];
+        for (j, &p2_idx) in self.lap2_pos.iter().enumerate() {
+            let src = self.lap1_pos[j];
+            let k = self.order[src];
+            let before = state.f[src];
+            gain[k] = if before > f64::NEG_INFINITY { state.f[p2_idx] - before } else { f64::INFINITY };
+        }
+        gain
+    }
+}
+
+struct SortedCands {
+    ends: Vec<usize>,
+    lefts: Vec<usize>,
+    strands: Vec<u8>,
+    order: Vec<usize>,
+}
+
+/// Sort `indices` of `cands` by `(right, left, reverse strand, index)`, with
+/// `left` mapped by `map_left`. Uses packed `(u64, u32)` keys with stable
+/// driftsort (which merges monotonic reading-frame runs in O(m)) when values
+/// fit in `u32`, falling back to `usize` tuples otherwise.
+fn sort_cands(
+    cands: &[Scored],
+    indices: impl ExactSizeIterator<Item = usize> + Clone,
+    map_left: impl Fn(usize, &Gene) -> usize,
+) -> SortedCands {
+    let m = indices.len();
+    let mut ends = Vec::with_capacity(m);
+    let mut lefts = Vec::with_capacity(m);
+    let mut strands = Vec::with_capacity(m);
+    let mut order = Vec::with_capacity(m);
+    let mut packed_ok = false;
+    if cands.len() < (1usize << 31) {
+        let mut keyed: Vec<(u64, u32)> = Vec::with_capacity(m);
+        let mut overflow = false;
+        for k in indices.clone() {
+            let g = &cands[k].gene;
+            let left = map_left(k, g);
+            let right = left + g.len();
+            if right > u32::MAX as usize {
+                overflow = true;
+                break;
+            }
+            let hi = ((right as u64) << 32) | (left as u64);
+            let lo = (u32::from(g.strand == Strand::Reverse) << 31) | (k as u32);
+            keyed.push((hi, lo));
+        }
+        if !overflow {
+            keyed.sort();
+            for &(hi, lo) in &keyed {
+                ends.push((hi >> 32) as usize);
+                lefts.push((hi & 0xffff_ffff) as usize);
+                strands.push((lo >> 31) as u8);
+                order.push((lo & 0x7fff_ffff) as usize);
+            }
+            packed_ok = true;
+        }
+    }
+    if !packed_ok {
+        let mut keyed: Vec<(usize, usize, u8, usize)> = indices
+            .map(|k| {
+                let g = &cands[k].gene;
+                let left = map_left(k, g);
+                (left + g.len(), left, u8::from(g.strand == Strand::Reverse), k)
+            })
+            .collect();
+        keyed.sort();
+        for (r, l, s, k) in keyed {
+            ends.push(r);
+            lefts.push(l);
+            strands.push(s);
+            order.push(k);
+        }
+    }
+    SortedCands { ends, lefts, strands, order }
+}
+
+/// The candidates `alive` on one lap of an `n`-bp circle from `anchor`'s left
+/// end, sorted by `(right, left, reverse strand, index)`. Lap 2 is the same
+/// order shifted by `+n`.
+fn one_lap(cands: &[Scored], alive: &[usize], anchor: usize, n: usize) -> SortedCands {
+    let origin = cands[anchor].gene.left % n;
+    sort_cands(cands, alive.iter().copied(), |k, g| match (g.left % n + n - origin) % n {
+        0 if k != anchor => n, // after the anchor, not with it
+        left => left,
+    })
+}
+
+struct DpState {
+    f: Vec<f64>,
+    back: Vec<usize>,
+    run_val: [Vec<f64>; 2],
+    run_idx: [Vec<usize>; 2],
+    before: usize,
+    prev_g_left: usize,
+    prev_split: usize,
+    prev_far: usize,
+}
+
+impl DpState {
+    fn with_capacity(cap: usize) -> Self {
+        fn pair<T: Copy>(cap: usize, v: T) -> [Vec<T>; 2] {
+            std::array::from_fn(|_| {
+                let mut buf = Vec::with_capacity(cap + 1);
+                buf.push(v);
+                buf
+            })
+        }
+        Self {
+            f: Vec::with_capacity(cap),
+            back: Vec::with_capacity(cap),
+            run_val: pair(cap, f64::NEG_INFINITY),
+            run_idx: pair(cap, 0),
+            before: 0,
+            prev_g_left: usize::MAX,
+            prev_split: 0,
+            prev_far: 0,
+        }
+    }
+
+    /// Fill `0..count` as unreachable (`F = -∞`), for candidates before an anchor.
+    fn skip_unreachable(&mut self, count: usize) {
+        self.f.resize(count, f64::NEG_INFINITY);
+        self.back.resize(count, NO_PRED);
+        for rv in &mut self.run_val {
+            rv.resize(count + 1, f64::NEG_INFINITY);
+        }
+        for ri in &mut self.run_idx {
+            ri.resize(count + 1, 0);
+        }
+    }
+
+    /// Extend DP buffers to `n` entries, returning the first unprocessed index
+    /// (or `None` if already at or past `n`).
+    fn resize_for_step(&mut self, n: usize, via_a2: Option<&mut Vec<bool>>) -> Option<usize> {
+        let start = self.f.len();
+        if start >= n {
+            return None;
+        }
+        self.f.resize(n, 0.0);
+        self.back.resize(n, NO_PRED);
+        for rv in &mut self.run_val {
+            rv.resize(n + 1, f64::NEG_INFINITY);
+        }
+        for ri in &mut self.run_idx {
+            ri.resize(n + 1, 0);
+        }
+        if let Some(via) = via_a2 {
+            via.resize(n, false);
+        }
+        Some(start)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        ends: &[usize],
+        lefts: &[usize],
+        strands: &[u8],
+        scores: &[f64],
+        ev: &[Evidence],
+        shared_ov: Option<(&SharedBases, &[OverlapWeights; 3])>,
+        beta: &Adjacency,
+        anchor: Option<usize>,
+        via_a2: Option<(&mut Vec<bool>, Option<usize>)>,
+    ) {
+        if let Some((sh, ov)) = shared_ov {
+            self.step_counting_once(ends, lefts, strands, scores, ev, sh, beta, ov, anchor, via_a2);
+        } else {
+            self.step_simple(ends, lefts, strands, scores, beta, beta.limit(), anchor, via_a2);
+        }
+    }
 }
 
 #[inline(never)]
@@ -516,176 +934,194 @@ fn eval_overlap_cand(
     v - sh.shared_coding(hs == 0, ev_j, g_rev, ev_i, o)
 }
 
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn decode_dp_counting_once(
-    ends: &[usize],
-    lefts: &[usize],
-    strands: &[u8],
-    scores: &[f64],
-    ev: &[Evidence],
-    sh: &SharedBases,
-    beta: &Adjacency,
-    ov: &[OverlapWeights; 3],
-) -> (Vec<f64>, Vec<usize>) {
-    let n = ends.len();
-    let mut f = vec![0.0f64; n];
-    let mut back = vec![NO_PRED; n];
-    let mut run_val: [Vec<f64>; 2] = [vec![f64::NEG_INFINITY; n + 1], vec![f64::NEG_INFINITY; n + 1]];
-    let mut run_idx: [Vec<usize>; 2] = [vec![0usize; n + 1], vec![0usize; n + 1]];
-    let far_w = [
-        [beta.far(Arrangement::Tandem), beta.far(Arrangement::Divergent)],
-        [beta.far(Arrangement::Convergent), beta.far(Arrangement::Tandem)],
-    ];
-    let arr_ix_tab = [
-        [Arrangement::Tandem.index(), Arrangement::Divergent.index()],
-        [Arrangement::Convergent.index(), Arrangement::Tandem.index()],
-    ];
-    let nonneg = sh.nonneg;
-    let saved_ig = sh.saved_ig_per_bp;
-    let can_prune_ov = nonneg && saved_ig >= 0.0;
-    let bounds = &beta.bounds;
-    let min_sg = [saved_ig, saved_ig * 17.0, saved_ig * 65.0];
-
-    let mut before = 0;
-    let mut prev_g_left = usize::MAX;
-    let mut prev_split = 0;
-    let mut prev_far = 0;
-    for i in 0..n {
-        let g_right = ends[i];
-        let g_left = lefts[i];
-        let g_s = strands[i] as usize;
-        let g_rev = g_s == 1;
-        while ends[before] < g_right {
-            before += 1;
-        }
-        let legal = before;
-        let split = if g_left >= prev_g_left {
-            count_at_most_forward(ends, prev_split, legal, g_left)
-        } else {
-            count_at_most(ends, legal, g_left)
+impl DpState {
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn step_counting_once(
+        &mut self,
+        ends: &[usize],
+        lefts: &[usize],
+        strands: &[u8],
+        scores: &[f64],
+        ev: &[Evidence],
+        sh: &SharedBases,
+        beta: &Adjacency,
+        ov: &[OverlapWeights; 3],
+        anchor: Option<usize>,
+        mut via_a2: Option<(&mut Vec<bool>, Option<usize>)>,
+    ) {
+        let n = ends.len();
+        let Some(start) = self.resize_for_step(n, via_a2.as_mut().map(|(v, _)| &mut **v)) else {
+            return;
         };
-        let far = if g_left >= NEAR {
-            let lim = g_left - NEAR;
-            if g_left >= prev_g_left {
-                count_at_most_forward(ends, prev_far, split, lim)
+        let f = &mut self.f;
+        let back = &mut self.back;
+        let run_val = &mut self.run_val;
+        let run_idx = &mut self.run_idx;
+        let far_w = [
+            [beta.far(Arrangement::Tandem), beta.far(Arrangement::Divergent)],
+            [beta.far(Arrangement::Convergent), beta.far(Arrangement::Tandem)],
+        ];
+        let arr_ix_tab = [
+            [Arrangement::Tandem.index(), Arrangement::Divergent.index()],
+            [Arrangement::Convergent.index(), Arrangement::Tandem.index()],
+        ];
+        let nonneg = sh.nonneg;
+        let saved_ig = sh.saved_ig_per_bp;
+        let can_prune_ov = nonneg && saved_ig >= 0.0;
+        let bounds = &beta.bounds;
+        let min_sg = [saved_ig, saved_ig * 17.0, saved_ig * 65.0, saved_ig * 257.0];
+
+        let mut before = self.before;
+        let mut prev_g_left = self.prev_g_left;
+        let mut prev_split = self.prev_split;
+        let mut prev_far = self.prev_far;
+        for i in start..n {
+            let g_right = ends[i];
+            let g_left = lefts[i];
+            let g_s = strands[i] as usize;
+            let g_rev = g_s == 1;
+            while ends[before] < g_right {
+                before += 1;
+            }
+            let legal = before;
+            let split = if g_left >= prev_g_left {
+                count_at_most_forward(ends, prev_split, legal, g_left)
             } else {
-                count_at_most(ends, split, lim)
-            }
-        } else {
-            0
-        };
-        prev_g_left = g_left;
-        prev_split = split;
-        prev_far = far;
+                count_at_most(ends, legal, g_left)
+            };
+            let far = if g_left >= NEAR {
+                let lim = g_left - NEAR;
+                if g_left >= prev_g_left {
+                    count_at_most_forward(ends, prev_far, split, lim)
+                } else {
+                    count_at_most(ends, split, lim)
+                }
+            } else {
+                0
+            };
+            prev_g_left = g_left;
+            prev_split = split;
+            prev_far = far;
 
-        let mut best = 0.0;
-        let mut arg = NO_PRED;
-        for s in 0..2 {
-            let rv = run_val[s][far];
-            if rv > f64::NEG_INFINITY {
-                let v = rv + far_w[g_s][s];
-                if v > best {
-                    best = v;
-                    arg = run_idx[s][far];
+            let mut best = if anchor.is_none_or(|a| a == i) { 0.0 } else { f64::NEG_INFINITY };
+            let mut arg = NO_PRED;
+            for s in 0..2 {
+                let rv = run_val[s][far];
+                if rv > f64::NEG_INFINITY {
+                    let v = rv + far_w[g_s][s];
+                    if v > best {
+                        best = v;
+                        arg = run_idx[s][far];
+                    }
                 }
             }
-        }
-        let arr_ix = arr_ix_tab[g_s];
-        if far < split
-            && (run_val[0][split] + bounds.max_near_s[g_s][0] > best
-                || run_val[1][split] + bounds.max_near_s[g_s][1] > best)
-        {
-            let near_s = [&beta.near[arr_ix[0]][..], &beta.near[arr_ix[1]][..]];
-            let max_near = bounds.max_near_both[g_s];
-            let mut thresh = prune_thresh(best, max_near, 0.0);
-            let f_sl = &f[far..split];
-            let ends_sl = &ends[far..split];
-            let strands_sl = &strands[far..split];
-            for k in 0..f_sl.len() {
-                let fj = f_sl[k];
-                if fj <= thresh {
-                    continue;
-                }
-                let d = g_left - ends_sl[k];
-                let v = fj + near_s[strands_sl[k] as usize][d];
-                if v > best {
-                    best = v;
-                    arg = far + k;
-                    thresh = prune_thresh(best, max_near, 0.0);
+            let arr_ix = arr_ix_tab[g_s];
+            if far < split
+                && (run_val[0][split] + bounds.max_near_s[g_s][0] > best
+                    || run_val[1][split] + bounds.max_near_s[g_s][1] > best)
+            {
+                let near_s = [&beta.near[arr_ix[0]][..], &beta.near[arr_ix[1]][..]];
+                let max_near = bounds.max_near_both[g_s];
+                let mut thresh = prune_thresh(best, max_near, 0.0);
+                let f_sl = &f[far..split];
+                let ends_sl = &ends[far..split];
+                let strands_sl = &strands[far..split];
+                for k in 0..f_sl.len() {
+                    let fj = f_sl[k];
+                    if fj <= thresh {
+                        continue;
+                    }
+                    let d = g_left - ends_sl[k];
+                    let v = fj + near_s[strands_sl[k] as usize][d];
+                    if v > best {
+                        best = v;
+                        arg = far + k;
+                        thresh = prune_thresh(best, max_near, 0.0);
+                    }
                 }
             }
-        }
-        if split < legal {
-            let ev_i = &ev[i];
-            let ov_s = [&ov[arr_ix[0]], &ov[arr_ix[1]]];
-            if can_prune_ov {
-                let max_end = ends[legal - 1];
-                let mut b1 = split;
-                let lim1 = g_left + 16;
-                if max_end <= lim1 {
-                    b1 = legal;
-                } else {
-                    while b1 < legal && ends[b1] <= lim1 {
-                        b1 += 1;
+            if split < legal {
+                let ev_i = &ev[i];
+                let ov_s = [&ov[arr_ix[0]], &ov[arr_ix[1]]];
+                if can_prune_ov {
+                    let max_end = ends[legal - 1];
+                    let mut b1 = split;
+                    let lim1 = g_left + 16;
+                    if max_end <= lim1 {
+                        b1 = legal;
+                    } else {
+                        while b1 < legal && ends[b1] <= lim1 {
+                            b1 += 1;
+                        }
                     }
-                }
-                let b2 = if b1 == legal || max_end <= g_left + 64 {
-                    legal
-                } else {
-                    count_at_most_forward(ends, b1, legal, g_left + 64)
-                };
-                // Bands 0 (1..=16) and 1 (17..=64): almost all candidates straddle g_left,
-                // so test `f[j] <= thresh` first.
-                for (lo, hi, b) in [(split, b1, 0usize), (b1, b2, 1usize)] {
-                    if lo == hi {
-                        continue;
-                    }
-                    let msg = min_sg[b];
-                    if (run_val[0][hi] + bounds.max_ov_s[b][g_s][0]) - msg <= best
-                        && (run_val[1][hi] + bounds.max_ov_s[b][g_s][1]) - msg <= best
-                    {
-                        continue;
-                    }
-                    let max_w = bounds.max_ov_both[b][g_s];
-                    let mut thresh = prune_thresh(best, max_w, msg);
-                    let f_sl = &f[lo..hi];
-                    let lefts_sl = &lefts[lo..hi];
-                    let ends_sl = &ends[lo..hi];
-                    let strands_sl = &strands[lo..hi];
-                    let ev_sl = &ev[lo..hi];
-                    for k in 0..f_sl.len() {
-                        let fj = f_sl[k];
-                        if fj <= thresh {
+                    let b2 = if b1 == legal || max_end <= g_left + 64 {
+                        legal
+                    } else {
+                        count_at_most_forward(ends, b1, legal, g_left + 64)
+                    };
+                    let b3 = if b2 == legal || max_end <= g_left + 256 {
+                        legal
+                    } else {
+                        count_at_most_forward(ends, b2, legal, g_left + 256)
+                    };
+                    // Bands 0 (1..=16) and 1 (17..=64). Almost all candidates straddle g_left,
+                    // so test `f[j] <= thresh` first.
+                    for (lo, hi, b) in [(split, b1, 0usize), (b1, b2, 1usize)] {
+                        if lo == hi {
                             continue;
                         }
-                        if lefts_sl[k] >= g_left {
+                        let msg = min_sg[b];
+                        if (run_val[0][hi] + bounds.max_ov_s[b][g_s][0]) - msg <= best
+                            && (run_val[1][hi] + bounds.max_ov_s[b][g_s][1]) - msg <= best
+                        {
                             continue;
                         }
-                        let o = ends_sl[k] - g_left;
-                        let hs = strands_sl[k] as usize;
-                        let v = eval_overlap_cand(fj, o, hs, ov_s, saved_ig, sh, &ev_sl[k], g_rev, ev_i, best);
-                        if v > best {
-                            best = v;
-                            arg = lo + k;
-                            thresh = prune_thresh(best, max_w, msg);
-                        }
-                    }
-                }
-                // Band 2 (o >= 65): most candidates are contained inside `i` (lefts[j] >= g_left)
-                // with high f[j], so test `lefts[j] >= g_left` first before touching `f[j]`.
-                if b2 < legal {
-                    let msg = min_sg[2];
-                    if (run_val[0][legal] + bounds.max_ov_s[2][g_s][0]) - msg > best
-                        || (run_val[1][legal] + bounds.max_ov_s[2][g_s][1]) - msg > best
-                    {
-                        let max_w = bounds.max_ov_both[2][g_s];
+                        let max_w = bounds.max_ov_both[b][g_s];
                         let mut thresh = prune_thresh(best, max_w, msg);
-                        let lefts_sl = &lefts[b2..legal];
-                        let f_sl = &f[b2..legal];
-                        let ends_sl = &ends[b2..legal];
-                        let strands_sl = &strands[b2..legal];
-                        let ev_sl = &ev[b2..legal];
+                        let f_sl = &f[lo..hi];
+                        let lefts_sl = &lefts[lo..hi];
+                        let ends_sl = &ends[lo..hi];
+                        let strands_sl = &strands[lo..hi];
+                        let ev_sl = &ev[lo..hi];
+                        for k in 0..f_sl.len() {
+                            let fj = f_sl[k];
+                            if fj <= thresh {
+                                continue;
+                            }
+                            if lefts_sl[k] >= g_left {
+                                continue;
+                            }
+                            let o = ends_sl[k] - g_left;
+                            let hs = strands_sl[k] as usize;
+                            let v = eval_overlap_cand(fj, o, hs, ov_s, saved_ig, sh, &ev_sl[k], g_rev, ev_i, best);
+                            if v > best {
+                                best = v;
+                                arg = lo + k;
+                                thresh = prune_thresh(best, max_w, msg);
+                            }
+                        }
+                    }
+                    // Bands 2 (65..=256) and 3 (o >= 257). Most candidates sit inside
+                    // `i` (lefts[j] >= g_left) with high f[j], so check `lefts[j] >= g_left`
+                    // before touching `f[j]`.
+                    for (lo, hi, b) in [(b2, b3, 2usize), (b3, legal, 3usize)] {
+                        if lo == hi {
+                            continue;
+                        }
+                        let msg = min_sg[b];
+                        if (run_val[0][hi] + bounds.max_ov_s[b][g_s][0]) - msg <= best
+                            && (run_val[1][hi] + bounds.max_ov_s[b][g_s][1]) - msg <= best
+                        {
+                            continue;
+                        }
+                        let max_w = bounds.max_ov_both[b][g_s];
+                        let mut thresh = prune_thresh(best, max_w, msg);
+                        let lefts_sl = &lefts[lo..hi];
+                        let f_sl = &f[lo..hi];
+                        let ends_sl = &ends[lo..hi];
+                        let strands_sl = &strands[lo..hi];
+                        let ev_sl = &ev[lo..hi];
                         for k in 0..lefts_sl.len() {
                             if lefts_sl[k] >= g_left {
                                 continue;
@@ -699,119 +1135,135 @@ fn decode_dp_counting_once(
                             let v = eval_overlap_cand(fj, o, hs, ov_s, saved_ig, sh, &ev_sl[k], g_rev, ev_i, best);
                             if v > best {
                                 best = v;
-                                arg = b2 + k;
+                                arg = lo + k;
                                 thresh = prune_thresh(best, max_w, msg);
                             }
                         }
                     }
+                } else {
+                    for j in split..legal {
+                        if lefts[j] >= g_left {
+                            continue;
+                        }
+                        let o = ends[j] - g_left;
+                        let hs = strands[j] as usize;
+                        let mut v = f[j] + ov_s[hs].weight(o) - saved_ig * o as f64;
+                        if nonneg && v <= best {
+                            continue;
+                        }
+                        v -= sh.shared_coding(hs == 0, &ev[j], g_rev, ev_i, o);
+                        if v > best {
+                            best = v;
+                            arg = j;
+                        }
+                    }
                 }
-            } else {
-                for j in split..legal {
-                    if lefts[j] >= g_left {
-                        continue;
-                    }
-                    let o = ends[j] - g_left;
-                    let hs = strands[j] as usize;
-                    let mut v = f[j] + ov_s[hs].weight(o) - saved_ig * o as f64;
-                    if nonneg && v <= best {
-                        continue;
-                    }
-                    v -= sh.shared_coding(hs == 0, &ev[j], g_rev, ev_i, o);
+            }
+            let fi = scores[i] + best;
+            f[i] = fi;
+            back[i] = arg;
+            if let Some((via, mark)) = &mut via_a2 {
+                via[i] = (Some(i) == *mark && fi > f64::NEG_INFINITY) || (arg != NO_PRED && via[arg]);
+            }
+            for s in 0..2 {
+                run_val[s][i + 1] = run_val[s][i];
+                run_idx[s][i + 1] = run_idx[s][i];
+            }
+            if fi > run_val[g_s][i] {
+                run_val[g_s][i + 1] = fi;
+                run_idx[g_s][i + 1] = i;
+            }
+        }
+        self.before = before;
+        self.prev_g_left = prev_g_left;
+        self.prev_split = prev_split;
+        self.prev_far = prev_far;
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn step_simple(
+        &mut self,
+        ends: &[usize],
+        lefts: &[usize],
+        strands: &[u8],
+        scores: &[f64],
+        beta: &Adjacency,
+        limit: Option<usize>,
+        anchor: Option<usize>,
+        mut via_a2: Option<(&mut Vec<bool>, Option<usize>)>,
+    ) {
+        let n = ends.len();
+        let Some(start) = self.resize_for_step(n, via_a2.as_mut().map(|(v, _)| &mut **v)) else {
+            return;
+        };
+        let f = &mut self.f;
+        let back = &mut self.back;
+        let run_val = &mut self.run_val;
+        let run_idx = &mut self.run_idx;
+        let far_w = [
+            [beta.far(Arrangement::Tandem), beta.far(Arrangement::Divergent)],
+            [beta.far(Arrangement::Convergent), beta.far(Arrangement::Tandem)],
+        ];
+        let mut before = self.before;
+        for i in start..n {
+            let g_right = ends[i];
+            let g_left = lefts[i];
+            let g_s = strands[i] as usize;
+            let g_rev = g_s == 1;
+            while ends[before] < g_right {
+                before += 1;
+            }
+            let legal = match limit {
+                None => before,
+                Some(l) => count_at_most(ends, before, g_left + l),
+            };
+            let far = if g_left >= NEAR { count_at_most(ends, legal, g_left - NEAR) } else { 0 };
+            let mut best = if anchor.is_none_or(|a| a == i) { 0.0 } else { f64::NEG_INFINITY };
+            let mut arg = NO_PRED;
+            for s in 0..2 {
+                let rv = run_val[s][far];
+                if rv > f64::NEG_INFINITY {
+                    let v = rv + far_w[g_s][s];
                     if v > best {
                         best = v;
-                        arg = j;
+                        arg = run_idx[s][far];
                     }
                 }
             }
-        }
-        let fi = scores[i] + best;
-        f[i] = fi;
-        back[i] = arg;
-        for s in 0..2 {
-            run_val[s][i + 1] = run_val[s][i];
-            run_idx[s][i + 1] = run_idx[s][i];
-        }
-        if fi > run_val[g_s][i] {
-            run_val[g_s][i + 1] = fi;
-            run_idx[g_s][i + 1] = i;
-        }
-    }
-    (f, back)
-}
-
-#[inline(never)]
-fn decode_dp_simple(
-    ends: &[usize],
-    lefts: &[usize],
-    strands: &[u8],
-    scores: &[f64],
-    beta: &Adjacency,
-    limit: Option<usize>,
-) -> (Vec<f64>, Vec<usize>) {
-    let n = ends.len();
-    let mut f = vec![0.0f64; n];
-    let mut back = vec![NO_PRED; n];
-    let mut run_val: [Vec<f64>; 2] = [vec![f64::NEG_INFINITY; n + 1], vec![f64::NEG_INFINITY; n + 1]];
-    let mut run_idx: [Vec<usize>; 2] = [vec![0usize; n + 1], vec![0usize; n + 1]];
-    let far_w = [
-        [beta.far(Arrangement::Tandem), beta.far(Arrangement::Divergent)],
-        [beta.far(Arrangement::Convergent), beta.far(Arrangement::Tandem)],
-    ];
-    let mut before = 0;
-    for i in 0..n {
-        let g_right = ends[i];
-        let g_left = lefts[i];
-        let g_s = strands[i] as usize;
-        let g_rev = g_s == 1;
-        while ends[before] < g_right {
-            before += 1;
-        }
-        let legal = match limit {
-            None => before,
-            Some(l) => count_at_most(ends, before, g_left + l),
-        };
-        let far = if g_left >= NEAR { count_at_most(ends, legal, g_left - NEAR) } else { 0 };
-        let mut best = 0.0;
-        let mut arg = NO_PRED;
-        for s in 0..2 {
-            let rv = run_val[s][far];
-            if rv > f64::NEG_INFINITY {
-                let v = rv + far_w[g_s][s];
+            let arrangement = if g_rev {
+                [Arrangement::Convergent, Arrangement::Tandem]
+            } else {
+                [Arrangement::Tandem, Arrangement::Divergent]
+            };
+            for j in far..legal {
+                if lefts[j] >= g_left {
+                    continue;
+                }
+                let d = g_left as isize - ends[j] as isize;
+                let v = f[j] + beta.at(arrangement[strands[j] as usize], d);
                 if v > best {
                     best = v;
-                    arg = run_idx[s][far];
+                    arg = j;
                 }
             }
-        }
-        let arrangement = if g_rev {
-            [Arrangement::Convergent, Arrangement::Tandem]
-        } else {
-            [Arrangement::Tandem, Arrangement::Divergent]
-        };
-        for j in far..legal {
-            if lefts[j] >= g_left {
-                continue;
+            let fi = scores[i] + best;
+            f[i] = fi;
+            back[i] = arg;
+            if let Some((via, mark)) = &mut via_a2 {
+                via[i] = (Some(i) == *mark && fi > f64::NEG_INFINITY) || (arg != NO_PRED && via[arg]);
             }
-            let d = g_left as isize - ends[j] as isize;
-            let v = f[j] + beta.at(arrangement[strands[j] as usize], d);
-            if v > best {
-                best = v;
-                arg = j;
+            for s in 0..2 {
+                run_val[s][i + 1] = run_val[s][i];
+                run_idx[s][i + 1] = run_idx[s][i];
+            }
+            if fi > run_val[g_s][i] {
+                run_val[g_s][i + 1] = fi;
+                run_idx[g_s][i + 1] = i;
             }
         }
-        let fi = scores[i] + best;
-        f[i] = fi;
-        back[i] = arg;
-        for s in 0..2 {
-            run_val[s][i + 1] = run_val[s][i];
-            run_idx[s][i + 1] = run_idx[s][i];
-        }
-        if fi > run_val[g_s][i] {
-            run_val[g_s][i + 1] = fi;
-            run_idx[g_s][i + 1] = i;
-        }
+        self.before = before;
     }
-    (f, back)
 }
 
 /// First index in `lo..=hi` where `ends[idx] > x` (given `ends[..lo]` are `<= x`),
@@ -965,30 +1417,48 @@ impl AdjacencyCounts {
             self.strands[usize::from(gene(i).strand == Strand::Reverse)] += 1;
         }
         for i in 0..len.saturating_sub(1) {
-            let (g0, g1) = (gene(i), gene(i + 1));
-            let d = distance(g0, g1);
-            let a = Arrangement::of(g0.strand, g1.strand);
-            if g0.left < g1.left && g0.right < g1.right {
-                self.all_pairs += 1;
-                if d < 0 {
-                    let o = d.unsigned_abs();
-                    let counts = &mut self.overlaps[a.index()];
-                    if counts.len() < o {
-                        counts.resize(o, 0.0);
-                    }
-                    counts[o - 1] += 1.0;
-                } else {
-                    self.apart += 1;
-                    self.apart_sum += d as f64;
+            self.add_pair(gene(i), gene(i + 1));
+        }
+    }
+
+    fn add_pair(&mut self, g0: &Gene, g1: &Gene) {
+        let d = distance(g0, g1);
+        let a = Arrangement::of(g0.strand, g1.strand);
+        if g0.left < g1.left && g0.right < g1.right {
+            self.all_pairs += 1;
+            if d < 0 {
+                let o = d.unsigned_abs();
+                let counts = &mut self.overlaps[a.index()];
+                if counts.len() < o {
+                    counts.resize(o, 0.0);
                 }
+                counts[o - 1] += 1.0;
+            } else {
+                self.apart += 1;
+                self.apart_sum += d as f64;
             }
-            if d < -(MAX_OVERLAP as isize) {
-                continue;
-            }
-            let b = self.bins.get((d + MAX_OVERLAP as isize) as usize).copied().unwrap_or(N_BINS);
-            self.n[a.index()][b] += 1.0;
-            self.pairs += 1;
-            self.sum_x += (d + MAX_OVERLAP as isize) as f64;
+        }
+        if d < -(MAX_OVERLAP as isize) {
+            return;
+        }
+        let b = self.bins.get((d + MAX_OVERLAP as isize) as usize).copied().unwrap_or(N_BINS);
+        self.n[a.index()][b] += 1.0;
+        self.pairs += 1;
+        self.sum_x += (d + MAX_OVERLAP as isize) as f64;
+    }
+
+    /// Like [`Self::add_contig`] for a circle of `n` bases (any lap, any
+    /// order). Last pairs with first. Single genes form no pair.
+    pub(crate) fn add_scored_circle(&mut self, genes: &[Scored], n: usize) {
+        let mut genes: Vec<Gene> = genes.iter().map(|s| s.gene.clone()).collect();
+        for g in &mut genes {
+            g.move_to_first_lap(n);
+        }
+        genes.sort_by_key(|g| (g.left, g.right));
+        self.add_contig(&genes);
+        if let [first, .., last] = &genes[..] {
+            let next = Gene { left: first.left + n, right: first.right + n, ..first.clone() };
+            self.add_pair(last, &next);
         }
     }
 
@@ -1222,7 +1692,7 @@ impl AdjacencyCounts {
             }
             OverlapWeights { table, tail: Some((dist, offset)), tail_fast }
         }));
-        let bounds = AdjacencyBounds::compute(&near, &overlap);
+        let bounds = AdjacencyBounds::compute(&near, overlap.as_ref());
         Adjacency { near, far, limit: None, overlap, bounds }
     }
 
@@ -1638,5 +2108,126 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The best call on a circle of `n` bases, trying every set of candidates.
+    fn brute_force_circle(cands: &[Scored], n: usize, pair: &dyn Fn(usize, usize, usize) -> Option<f64>) -> f64 {
+        let mut best = 0.0f64;
+        for mask in 1u32..1 << cands.len() {
+            let mut set: Vec<usize> = (0..cands.len()).filter(|i| mask >> i & 1 == 1).collect();
+            set.sort_by_key(|&i| (cands[i].gene.left, cands[i].gene.right));
+            let pairs = (0..set.len()).map(|i| if i + 1 < set.len() { pair(set[i], set[i + 1], 0) } else { pair(set[i], set[0], n) });
+            if let Some(beta) = pairs.sum::<Option<f64>>() {
+                best = best.max(set.iter().map(|&i| cands[i].score).sum::<f64>() + beta);
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn circle_matches_brute_force() {
+        let mut rng = Rng(77);
+        let (mut crossing, mut not_best_candidate) = (0, 0);
+        for case in 0..6000 {
+            let n = 150 + rng.next(1500) as usize;
+            let beta = match case % 3 {
+                0 => random_beta(&mut rng),
+                1 => Adjacency::zero(),
+                _ => Adjacency::from_fn_any_overlap(200, |_, d| match d {
+                    Some(d) if d < 0 => rng.next(5) as f64 - 2.0 + d as f64 * rng.next(100) as f64 / 1000.0,
+                    _ => rng.next(1000) as f64 / 100.0 - 5.0,
+                }),
+            };
+            // Lengths of whole codons, for the suffix scores.
+            let cands: Vec<Scored> = (0..1 + rng.next(10))
+                .map(|_| {
+                    let len = 63 + 3 * rng.next((n as u64 - 63) / 3 + 1) as usize;
+                    let left = rng.next(n as u64) as usize;
+                    scored(random_strand(&mut rng), left, left + len, rng.next(1000) as f64 / 50.0)
+                })
+                .collect();
+            let mut scores = SuffixArena::new();
+            let evidence: Vec<Evidence> = cands
+                .iter()
+                .map(|c| {
+                    let mut suffix = vec![0.0];
+                    for _ in 0..c.gene.len() / 3 - 1 {
+                        suffix.push(suffix.last().unwrap() + rng.next(100) as f64 / 100.0 - 0.3);
+                    }
+                    suffix.reverse();
+                    let orf = scores.push(&crate::coding::OrfSuffixScores::plain(suffix));
+                    Evidence { orf, first: 0, stop: true, mix_all: 0.0 }
+                })
+                .collect();
+            let shared = SharedBases { scores: &scores, evidence, nonneg: case % 2 == 0, saved_ig_per_bp: 0.01 };
+            let shared = (case % 3 == 2).then_some(&shared);
+            let pair = |i: usize, j: usize, lap: usize| {
+                let (g, mut h) = (&cands[i].gene, cands[j].gene.clone());
+                h.left += lap;
+                h.right += lap;
+                let d = distance(g, &h);
+                if g.left >= h.left || g.right >= h.right || beta.limit().is_some_and(|l| d < -(l as isize)) {
+                    return None;
+                }
+                let twice = shared.filter(|_| d < 0).map_or(0.0, |s| {
+                    let o = d.unsigned_abs();
+                    let (l, r) = (g.strand == Strand::Forward, h.strand == Strand::Reverse);
+                    s.shared_coding(l, &s.evidence[i], r, &s.evidence[j], o) + s.saved_ig_per_bp * o as f64
+                });
+                Some(beta.weight(g, &h) - twice)
+            };
+            let want = brute_force_circle(&cands, n, &pair);
+            let (genes, got) = decode_circle(&cands, shared, &beta, n);
+            assert!((got - want).abs() < 1e-6, "case {case}: {got} {want}");
+            // The call has the score given.
+            let index: Vec<usize> = genes.iter().map(|g| cands.iter().position(|c| c == g).unwrap()).collect();
+            let next = |i: usize| if i + 1 < index.len() { (index[i + 1], 0) } else { (index[0], n) };
+            let total: f64 = (0..index.len()).map(|i| cands[index[i]].score + pair(index[i], next(i).0, next(i).1).unwrap()).sum();
+            assert!((total - want).abs() < 1e-6, "case {case}: {total} {want}");
+            crossing += usize::from(genes.iter().any(|g| g.gene.right > n));
+            let top = cands.iter().map(|c| c.score).fold(0.0, f64::max);
+            not_best_candidate += usize::from(!genes.is_empty() && genes.iter().all(|g| g.score < top));
+        }
+        assert!(crossing > 1000 && not_best_candidate > 100, "{crossing} {not_best_candidate}");
+    }
+
+    #[test]
+    fn circle_decoder_precision_and_tie_breaking() {
+        // Genes end to end add 5, others take 5 off: 2 genes give 30, the other
+        // 3, none of them the best one, beat it by 6e-7 (must not be pruned).
+        let beta = Adjacency::from_fn_any_overlap(1, |_, d| if d == Some(0) { 5.0 } else { -5.0 });
+        let f = |left, right, score| scored(Strand::Forward, left, right, score);
+        let third = 5.0 + 2e-7;
+        let cands = vec![f(0, 200, 10.0), f(200, 1000, 10.0), f(200, 500, third), f(500, 800, third), f(800, 1200, third)];
+        let (genes, score) = decode_circle(&cands, None, &beta, 1000);
+        assert_eq!(genes.len(), 3);
+        assert!(score > 30.0);
+
+        // Two equal-scoring genes overlapping at both ends: same winner at every cut.
+        let found = [0, 1, 200, 399, 500, 700, 999].map(|turn| {
+            let at = |left: usize| scored(Strand::Forward, (left + turn) % 1000, (left + turn) % 1000 + 600, 10.0);
+            let mut cands = vec![at(0), at(400)];
+            cands.sort_by_key(|c| c.gene.left);
+            let (genes, _) = decode_circle(&cands, None, &Adjacency::zero(), 1000);
+            genes.iter().map(|g| (g.gene.left + 1000 - turn) % 1000).collect::<Vec<_>>()
+        });
+        assert!(found.iter().all(|f| f.len() == 1 && *f == found[0]), "{found:?}");
+    }
+
+    #[test]
+    fn pairs_of_a_circle() {
+        let genes = |lefts: [usize; 3]| lefts.map(|l| scored(Strand::Forward, l, l + 300, 1.0));
+        // Gaps of 100, 100 and 100 on a circle of 1200.
+        let mut circle = AdjacencyCounts::new();
+        circle.add_scored_circle(&genes([0, 400, 800]), 1200);
+        assert_eq!((circle.pairs(), circle.apart_pairs(), circle.mean_apart()), (3, 3, 100.0));
+        // The same, on other laps and in another order.
+        let mut laps = AdjacencyCounts::new();
+        laps.add_scored_circle(&genes([800, 1200, 400]), 1200);
+        assert_eq!(laps.raw(), circle.raw());
+        // One gene is no pair.
+        let mut one = AdjacencyCounts::new();
+        one.add_scored_circle(&genes([0, 400, 800])[..1], 1200);
+        assert_eq!((one.pairs(), one.raw().3), (0, [1, 0]));
     }
 }

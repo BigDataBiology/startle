@@ -141,8 +141,6 @@ Prodigal-compatible command line, exists.
 - **Python bindings** (PyO3/maturin): consider mirroring pyrodigal's `GeneFinder`.
 - **WASM build**: constrains the code now (pure Rust, I/O-free library).
 - A flag for low coding density or calls that look like shadow frames.
-- Circular replicons: genes spanning the origin are not built (Prodigal does not
-  build them either). Add `--circular`?
 - rRNA/tRNA regions producing false ORFs: measure first; masking is optional.
 
 Out of scope: selenocysteine and pyrrolysine readthrough, programmed frameshifts

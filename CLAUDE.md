@@ -17,6 +17,8 @@ Documents (keep each fact in one of them):
   Read the Docs, with `docs/design-notes.md` (how the model works and why).
 - `docs/roadmap.md`: what is left to do. `docs/model-history.md`: what was done and
   tried, with results; look there before trying an idea. Neither is published.
+- `docs/circular-sequence-support.md` explains how `--circular` works, why its decoder is
+  exact, and how we tested it.
 - `GOALS.md`: the aims. `ChangeLog.md`: changes that users see; add an entry with
   every such change.
 
@@ -62,7 +64,9 @@ GFF3 with `CDS` features in 1-based inclusive contig coordinates **including
 the stop codon**, and a Prodigal-style `partial=XY` attribute (X/Y: the gene
 runs off the left/right contig edge; gaps count as edges), plus `ID`
 (`<contig>_<n>`) and `start_type` (`ATG`/`GTG`/`TTG`, or `Edge` for 5'-partial
-genes). Column 6 is the gene's score (`predict::Scored`, the α of the last
+genes). With `--circular` (PGAP style), origin-spanning genes have
+`end > length` (`join(a..n,1..b)` in GenBank), and each sequence gets a
+`region` line with `Is_circular=true`. Column 6 is the gene's score (`predict::Scored`, the α of the last
 round's model in nats, two decimals; `.` for the baselines); `startle
 prodigal` also writes it as `score=`, as Prodigal does, but no `conf`: the
 score is not calibrated (2–3 nats: 67% match the reference, not 92%). It ranks
@@ -88,11 +92,12 @@ Model variants are selected by CLI flags in one binary, not separate programs.
     (compressed by extension), `-j`/`--threads`/`--jobs` (`1` default, `auto`/`0`
     HPC-aware via `src/parallel.rs`, parallel across genomes in directory mode and
     across contigs in `--meta` / multi-contig genomics), `--meta`/`--bank`/`STARTLE_BANK`,
-    `--save-model`/`--load-model`, `--stops`, `-c`/`--closed`, and hidden
+    `--save-model`/`--load-model`, `--stops`, `-c`/`--closed`, `--circular` (applies
+    to all sequences without reading headers), and hidden
     historical `--model coding-...` ablations.
   - `startle prodigal`: Prodigal's options and output formats (`-i`, `-o`, `-a`,
     `-d`, `-f gbk|gff|sco` [default `gbk`], `-p single|meta`, `-g 11` default,
-    `-c`, `-m`, `-n`, `-q`, `-t`, `-v`, `-j`, `--load-bank`), using
+    `-c`, `-m`, `-n`, `-q`, `-t`, `-v`, `-j`, `--load-bank`, `--circular`), using
     `Features::full()`. `-v` and the output must always say startle, never
     pass for Prodigal, also through a `prodigal` symlink: tools that check for
     Prodigal should fail.
@@ -174,7 +179,11 @@ Model variants are selected by CLI flags in one binary, not separate programs.
     starting at `begin`.
   - Runs of ≥ `MIN_GAP` (50) ambiguous bases act as contig edges; shorter runs
     are read through.
-  - Contigs are linear: origin-spanning genes are not built.
+  - `unroll` appends leading bases for origin-spanning ORFs
+    (`Topology::Circular`, `--circular`), and `keep_one_copy` keeps one copy
+    each. In `predict.rs`, `Prepared`, its ORFs, and genes use unrolled
+    coordinates. `Prepared::circle` holds the circle length, and `on_contigs`
+    wraps genes back. Base and pair counters must count the circle once.
 - `src/baseline.rs`: the two baselines. One start per ORF by a fixed rule
   (`longest`: most upstream start; `atg`: most upstream ATG, else most
   upstream start; 5'-open ORFs give a partial gene from the edge), genes
@@ -287,7 +296,8 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   overlaps, spacing and strand persistence. The decoder is exact (a
   first-order chain over the shrunk-interval order of `predict::decode`;
   far predecessors through a running maximum per strand) and with β = 0
-  gives `predict::decode`'s total. `AdjacencyCounts::model` learns β from a
+  gives `predict::decode`'s total. `decode_circle` closes the chain from last
+  gene to first. It is exact and cut-independent. `AdjacencyCounts::model` learns β from a
   call's consecutive pairs: per arrangement and distance bin (one per base
   for overlaps up to 15 bp, 5 bp bins for longer overlaps, 10 bp bins for
   gaps, one far bin), `ln((n + 1) / (E + 1))` with E the count expected

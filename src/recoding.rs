@@ -48,7 +48,8 @@
 use crate::baseline::Gene;
 use crate::code::{Encoded, GeneticCode, codon_index};
 use crate::coding::{CodingModel, HexamerCounts, log_sum_exp2};
-use crate::orfs::Strand;
+use crate::orfs::{self, Strand, Topology};
+use crate::output::gene_dna;
 
 /// Points of the grid over the mixing share `π` (midpoints of equal cells);
 /// a numerical resolution, not a model parameter.
@@ -84,54 +85,99 @@ pub fn total(per_contig: &[Ends]) -> Ends {
     per_contig.iter().fold(Ends::default(), |a, e| Ends { n: a.n + e.n, continues: a.continues + e.continues })
 }
 
+/// Encoded contig strands. Circles append their first 5 bases so every
+/// position has a codon and hexamer.
+struct Strands {
+    enc: [Encoded; 2],
+    circle: Option<usize>,
+}
+
+impl Strands {
+    fn new(seq: &[u8], topology: Topology) -> Self {
+        let circle = topology.circle(seq);
+        let encode = |s: &[u8]| match circle {
+            Some(n) => Encoded::new(&orfs::unroll(s, n + 5)),
+            None => Encoded::new(s),
+        };
+        let forward = encode(seq);
+        let reverse = match circle {
+            Some(_) => encode(&orfs::reverse_complement(seq)),
+            None => forward.reverse_complement(),
+        };
+        Self { enc: [forward, reverse], circle }
+    }
+
+    /// The gene's span on its strand, 0-based half-open, including the stop
+    /// codon. Runs past the end of a circle if it crosses the origin.
+    fn span(&self, g: &Gene) -> (usize, usize) {
+        let n = self.circle.unwrap_or(self.enc[0].len());
+        match g.strand {
+            Strand::Forward => (g.left, g.right),
+            Strand::Reverse if g.right > n => (2 * n - g.right, 2 * n - g.left),
+            Strand::Reverse => (n - g.right, n - g.left),
+        }
+    }
+
+    /// The codon at `i`, on any lap of a circle.
+    fn codon(&self, strand: Strand, i: usize) -> Option<usize> {
+        self.enc[usize::from(strand == Strand::Reverse)].codon(self.circle.map_or(i, |n| i % n))
+    }
+
+    /// Latest end of a stretch from `from` (contig end, or one full lap on a circle).
+    fn end(&self, from: usize) -> usize {
+        self.circle.map_or(self.enc[0].len(), |n| from + n)
+    }
+}
+
 /// Score `genes`, a table-11 call (per contig, on `seqs`).
-pub fn readthrough(seqs: &[&[u8]], genes: &[Vec<Gene>]) -> Readthrough {
+pub fn readthrough(seqs: &[&[u8]], genes: &[Vec<Gene>], topology: Topology) -> Readthrough {
     let t11 = GeneticCode::new(11).expect("table 11");
     let t4 = GeneticCode::new(4).expect("table 4");
     let tgg = codon_index(b"TGG", 0).expect("a codon");
-    let enc: Vec<[Encoded; 2]> = seqs
-        .iter()
-        .map(|s| {
-            let f = Encoded::new(s);
-            let r = f.reverse_complement();
-            [f, r]
-        })
-        .collect();
+    let contigs: Vec<Strands> = seqs.iter().map(|s| Strands::new(s, topology)).collect();
     // The coding model: the call's complete genes against all six frames.
     let mut counts = HexamerCounts::new();
-    for e in &enc {
-        counts.add_background_both_strands(&e[0]);
+    for c in &contigs {
+        match c.circle {
+            Some(n) => counts.add_background_circle(&c.enc[0], n),
+            None => counts.add_background_both_strands(&c.enc[0]),
+        }
     }
-    for ((e, gs), s) in enc.iter().zip(genes).zip(seqs) {
+    for ((c, gs), s) in contigs.iter().zip(genes).zip(seqs) {
         for g in gs.iter().filter(|g| !g.partial_5p && !g.partial_3p) {
-            let (strand_enc, a, b) = on_strand(e, g, s.len());
-            counts.add_coding_encoded(strand_enc, a, b - 3);
+            if g.right > s.len() {
+                counts.add_coding(&gene_dna(s, g), 0, g.len() - 3);
+            } else {
+                let (a, b) = c.span(g);
+                counts.add_coding_encoded(&c.enc[usize::from(g.strand == Strand::Reverse)], a, b - 3);
+            }
         }
     }
     let model = counts.model();
     let stretch = Stretch { model: &model, t11: &t11, t4: &t4 };
     let none = vec![Ends::default(); seqs.len()];
     let mut out = Readthrough { stop: none.clone(), sense: none.clone(), reassigned: none };
-    for (ci, ((e, gs), s)) in enc.iter().zip(genes).zip(seqs).enumerate() {
+    for (ci, (c, gs)) in contigs.iter().zip(genes).enumerate() {
         for g in gs {
-            let (seq, a, b) = on_strand(e, g, s.len());
+            let (a, b) = c.span(g);
+            let codon = |i| c.codon(g.strand, i);
             let body_end = if g.partial_3p { b - (b - a) % 3 } else { b - 3 };
             for i in (a..body_end).step_by(3) {
-                if seq.codon(i) == Some(tgg)
-                    && let Some(c) = stretch.continues(seq, i + 3, body_end)
+                if codon(i) == Some(tgg)
+                    && let Some(yes) = stretch.continues(codon, i + 3, body_end)
                 {
-                    out.sense[ci].add(c);
+                    out.sense[ci].add(yes);
                 }
             }
             if g.partial_3p {
                 continue;
             }
-            let Some(stop) = seq.codon(b - 3) else { continue };
+            let Some(stop) = codon(b - 3) else { continue };
             if !t11.is_stop(stop) {
                 continue;
             }
-            if let Some(c) = stretch.continues(seq, b, seq.len()) {
-                if t4.is_stop(stop) { out.stop[ci].add(c) } else { out.reassigned[ci].add(c) }
+            if let Some(yes) = stretch.continues(codon, b, c.end(b)) {
+                if t4.is_stop(stop) { out.stop[ci].add(yes) } else { out.reassigned[ci].add(yes) }
             }
         }
     }
@@ -146,16 +192,16 @@ struct Stretch<'a> {
 }
 
 impl Stretch<'_> {
-    /// Whether coding continues from `from` (strand coordinates): the coding
+    /// Whether coding continues from `from` (on the strand of `codon`): the coding
     /// LLR of the codons up to the next stop of both tables, or up to `to`,
     /// is positive. Codons that are stops in table 11 only are skipped,
     /// breaking the chain. None if `to`, an edge or a gap comes before any
     /// codon is scored: no evidence.
-    fn continues(&self, seq: &Encoded, from: usize, to: usize) -> Option<bool> {
+    fn continues(&self, codon: impl Fn(usize) -> Option<usize>, from: usize, to: usize) -> Option<bool> {
         let (mut llr, mut prev, mut scored) = (0.0, None::<usize>, 0);
         let mut i = from;
-        while i + 3 <= to.min(seq.len()) {
-            match seq.codon(i) {
+        while i + 3 <= to {
+            match codon(i) {
                 None => break, // a gap: as an edge
                 Some(c) if self.t4.is_stop(c) => return Some(llr > 0.0),
                 Some(c) if self.t11.is_stop(c) => prev = None,
@@ -168,15 +214,6 @@ impl Stretch<'_> {
             i += 3;
         }
         (scored > 0).then_some(llr > 0.0)
-    }
-}
-
-/// The gene's strand (encoded) and its span on it, 0-based half-open,
-/// including the stop codon.
-fn on_strand<'a>(e: &'a [Encoded; 2], g: &Gene, n: usize) -> (&'a Encoded, usize, usize) {
-    match g.strand {
-        Strand::Forward => (&e[0], g.left, g.right),
-        Strand::Reverse => (&e[1], n - g.right, n - g.left),
     }
 }
 
@@ -250,8 +287,8 @@ impl Choice {
 
 /// Choose between tables 11 and 4 from `genes`, a table-11 call (per contig,
 /// on `seqs`).
-pub fn choose_11_or_4(seqs: &[&[u8]], genes: &[Vec<Gene>]) -> Choice {
-    let readthrough = readthrough(seqs, genes);
+pub fn choose_11_or_4(seqs: &[&[u8]], genes: &[Vec<Gene>], topology: Topology) -> Choice {
+    let readthrough = readthrough(seqs, genes, topology);
     let lens: Vec<usize> = seqs.iter().map(|s| s.len()).collect();
     let evidence = compare(&readthrough, &lens);
     let (table, mixed) = decide(&evidence);
@@ -588,7 +625,7 @@ mod tests {
             genes.push(gene_at(&mut seq, &body, "TGA", &format!("{}TAA", "TTATTT".repeat(20))));
         }
         seq.extend_from_slice(b"TAATTAATTAA");
-        let r = readthrough(&[&seq], std::slice::from_ref(&genes));
+        let r = readthrough(&[&seq], std::slice::from_ref(&genes), Topology::Linear);
         assert_eq!(r.reassigned, vec![ends(80, 40)]);
         assert_eq!(r.stop, vec![ends(40, 0)]);
         assert_eq!(r.sense, vec![ends(120 * 30, 120 * 30)]);
@@ -596,15 +633,47 @@ mod tests {
         let rc = reverse_complement(&seq);
         let n = seq.len();
         let flip = |g: &Gene| Gene { strand: Strand::Reverse, left: n - g.right, right: n - g.left, ..g.clone() };
-        let r_rc = readthrough(&[&rc], &[genes.iter().rev().map(flip).collect()]);
+        let r_rc = readthrough(&[&rc], &[genes.iter().rev().map(flip).collect()], Topology::Linear);
         assert_eq!(r_rc, r);
         // Two contigs: each its own TGA count.
-        let r2 = readthrough(&[&seq, &rc], &[genes.clone(), genes.iter().map(flip).collect()]);
+        let r2 = readthrough(&[&seq, &rc], &[genes.clone(), genes.iter().map(flip).collect()], Topology::Linear);
         assert_eq!(r2.reassigned, vec![ends(80, 40); 2]);
         assert_eq!(r2.sense, vec![ends(120 * 30, 120 * 30); 2]);
         // A stop at the contig edge gives no evidence.
         let mut edge = Vec::new();
         let g = gene_at(&mut edge, &body, "TGA", "");
-        assert_eq!(readthrough(&[&edge], &[vec![g]]).reassigned, vec![ends(0, 0)]);
+        assert_eq!(readthrough(&[&edge], &[vec![g]], Topology::Linear).reassigned, vec![ends(0, 0)]);
+    }
+
+    #[test]
+    fn a_circle_is_read_across_its_end() {
+        let body = "GCCAAATGGGAT".repeat(30);
+        let mut seq = b"TTAATTAATTAA".to_vec();
+        let mut genes = Vec::new();
+        for _ in 0..12 {
+            genes.push(gene_at(&mut seq, &body, "TGA", &format!("{body}TAA")));
+            genes.push(gene_at(&mut seq, &body, "TAA", &"TTATTT".repeat(20)));
+        }
+        let n = seq.len();
+        let place = |turn: usize, flip: bool| {
+            let turned = [&seq[turn..], &seq[..turn]].concat();
+            let genes: Vec<Gene> = genes
+                .iter()
+                .map(|g| {
+                    let left = (g.left + n - turn) % n;
+                    let left = if flip { (2 * n - left - g.len()) % n } else { left };
+                    let strand = if flip { Strand::Reverse } else { Strand::Forward };
+                    Gene { strand, left, right: left + g.len(), ..g.clone() }
+                })
+                .collect();
+            readthrough(&[&if flip { reverse_complement(&turned) } else { turned }], &[genes], Topology::Circular)
+        };
+        let whole = place(0, false);
+        assert_eq!((whole.reassigned[0], whole.stop[0].n), (ends(12, 12), 12));
+        // Cut in a gene, at its stop, and in the stretch after it.
+        for turn in [genes[0].left + 100, genes[0].right - 2, genes[0].right + 50, n - 1] {
+            assert_eq!(place(turn, false), whole, "turned by {turn}");
+            assert_eq!(place(turn, true), whole, "turned by {turn}, other strand");
+        }
     }
 }

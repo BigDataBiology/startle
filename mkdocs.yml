@@ -30,6 +30,7 @@ exclude_docs: |
   requirements.txt
   roadmap.md
   model-history.md
+  circular-sequence-support.md
 
 markdown_extensions:
   - admonition

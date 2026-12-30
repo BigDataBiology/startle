@@ -41,8 +41,8 @@ use anyhow::{Context, Result, bail};
 pub use baseline::Gene;
 pub use code::{GeneticCode, SUPPORTED_TABLES};
 pub use model::{TrainedBank, TrainedModel};
-pub use orfs::{StopSite, Strand};
-pub use output::{CoordFormat, write_gbk, write_gff_genes, write_gff_header, write_nucleotides, write_prodigal_gff, write_proteins, write_sco};
+pub use orfs::{StopSite, Strand, Topology};
+pub use output::{CoordFormat, write_gbk, write_gff_genes, write_gff_header, write_gff_region, write_nucleotides, write_prodigal_gff, write_proteins, write_sco};
 
 /// One input sequence (contig, chromosome or plasmid).
 pub struct Contig {
@@ -56,16 +56,29 @@ pub struct Contig {
 /// either strand) over all bases. A base in several genes counts once
 /// (CheckM sums gene lengths instead, which is nearly the same on Prodigal's
 /// calls, with their short overlaps). `genes` and `seqs` are per contig; 0
-/// if there is no sequence.
+/// if there is no sequence. A gene ending past the end of its contig crosses
+/// the origin of a circle.
 pub fn coding_density(seqs: &[&[u8]], genes: &[Vec<Gene>]) -> f64 {
     let total: usize = seqs.iter().map(|s| s.len()).sum();
-    let coding: usize = genes.iter().map(|g| covered_bases(g)).sum();
+    let coding: usize = seqs.iter().zip(genes).map(|(s, g)| covered_bases(g, s.len())).sum();
     if total == 0 { 0.0 } else { coding as f64 / total as f64 }
 }
 
-/// Bases of one contig covered by at least one of `genes` (in any order).
-fn covered_bases(genes: &[Gene]) -> usize {
-    let mut spans: Vec<(usize, usize)> = genes.iter().map(|g| (g.left, g.right)).collect();
+/// Bases of one contig of length `n` covered by at least one of `genes` (in any
+/// order), which on a circle may cross its end or lie past it.
+pub(crate) fn covered_bases(genes: &[Gene], n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(genes.len() + 1);
+    for g in genes {
+        let left = g.left % n;
+        let right = left + g.len();
+        spans.push((left, right.min(n)));
+        if right > n {
+            spans.push((0, right - n));
+        }
+    }
     spans.sort_unstable();
     let mut covered = 0;
     let mut end = 0; // end of the bases counted so far
@@ -337,6 +350,8 @@ mod tests {
         // Adjacent genes: nothing shared.
         assert_eq!(coding_density(&seqs, &[vec![g(f, 0, 50), g(r, 50, 100)], vec![]]), 100.0 / 400.0);
         assert_eq!(coding_density(&[], &[]), 0.0);
+        // Across the origin of contig a, over a gene there: [80, 100), [0, 40).
+        assert_eq!(coding_density(&seqs, &[vec![g(f, 10, 40), g(r, 80, 130)], vec![]]), 60.0 / 400.0);
     }
 
     #[test]

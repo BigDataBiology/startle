@@ -85,22 +85,20 @@ impl Geometrics {
     /// [`Geometrics`] estimate (e.g. a prior model's shape during MAP
     /// adaptation, converging in a few iterations instead of hundreds).
     pub(crate) fn fit_with_init(hist: &[f64], limit: Option<usize>, init: Option<Geometrics>) -> Self {
-        let nz: Vec<(f64, f64)> = hist
+        let nz: Vec<(f64, f64, f64)> = hist
             .iter()
             .enumerate()
-            .filter_map(|(i, &h)| (h > 0.0).then_some(((i + 1) as f64, h)))
+            .filter_map(|(i, &h)| (h > 0.0).then_some((i as f64, (i + 1) as f64, h)))
             .collect();
-        let total: f64 = nz.iter().map(|&(_, h)| h).sum();
+        let total: f64 = nz.iter().map(|&(_, _, h)| h).sum();
         assert!(total > 0.0, "no overlaps to fit");
+        let total_oh: f64 = nz.iter().map(|&(_, o, h)| o * h).sum();
         let s_of = |m: f64| 1.0 - 1.0 / m.max(1.0 + 1e-6);
-        let mut g = match init {
-            Some(g0) => g0,
-            None => {
-                let mean = nz.iter().map(|&(o, h)| o * h).sum::<f64>() / total;
-                // Start from one short and one long component around the mean.
-                Geometrics { pi: [0.5, 0.5], s: [s_of(0.5 * mean), s_of(2.0 * mean)] }
-            }
-        };
+        let mut g = init.unwrap_or_else(|| {
+            let mean = total_oh / total;
+            // Start from one short and one long component around the mean.
+            Self { pi: [0.5, 0.5], s: [s_of(0.5 * mean), s_of(2.0 * mean)] }
+        });
         for _ in 0..1000 {
             let z = [0, 1].map(|k| limit.map_or(1.0, |l| 1.0 - g.s[k].powi(l as i32)));
             // Hoist loop-invariant logs out of the histogram scan.
@@ -109,23 +107,31 @@ impl Geometrics {
             let d_s = ln_s1 - ln_s0;
             let finite = d_c.is_finite() && d_s.is_finite();
             // Responsibilities of each component for the seen lengths.
-            let mut w0 = 0.0;
-            let mut w1 = 0.0;
-            let mut wo0 = 0.0;
-            let mut wo1 = 0.0;
-            if finite {
-                for &(o, h) in &nz {
-                    let r0 = sigmoid_fast(-(d_c + (o - 1.0) * d_s));
-                    let hr0 = h * r0;
-                    let hr1 = h - hr0;
-                    w0 += hr0;
-                    w1 += hr1;
-                    wo0 += hr0 * o;
-                    wo1 += hr1 * o;
+            let (mut w, mut wo) = if finite {
+                let mut w0 = 0.0;
+                let mut wo0 = 0.0;
+                if d_s > 0.0 {
+                    for &(om1, o, h) in &nz {
+                        let x = -(d_c + om1 * d_s);
+                        // sigmoid_fast(x) == 0.0 for x <= -20.0, and x decreases strictly with o.
+                        if x <= -20.0 {
+                            break;
+                        }
+                        let hr0 = h * sigmoid_fast(x);
+                        w0 += hr0;
+                        wo0 += hr0 * o;
+                    }
+                } else {
+                    for &(om1, o, h) in &nz {
+                        let hr0 = h * sigmoid_fast(-(d_c + om1 * d_s));
+                        w0 += hr0;
+                        wo0 += hr0 * o;
+                    }
                 }
-            }
-            let mut w = [w0, w1];
-            let mut wo = [wo0, wo1];
+                ([w0, (total - w0).max(0.0)], [wo0, (total_oh - wo0).max(0.0)])
+            } else {
+                ([0.0, 0.0], [0.0, 0.0])
+            };
             // The unseen lengths (> limit): per seen one, component k has
             // pi_k (1 − z_k) / Σ pi_j z_j of them, of mean limit + 1 / (1 − s_k)
             // (geometric: no memory).
@@ -270,32 +276,34 @@ fn best_concentration(counts: &[f64], total: f64, shape: &Geometrics, seen_mass:
     }
     let ln_seen = seen_mass.ln();
     let (ln_c0, ln_c1, ln_s0, ln_s1) = shape.ln_params();
-    let g: Vec<(f64, f64, f64)> = counts
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| **n > 0.0)
-        .map(|(i, &n)| {
-            let n_loo = (n - 1.0).max(0.0);
-            let ln_n_loo = if n_loo > 0.0 { n_loo.ln() } else { f64::NEG_INFINITY };
+    // Entries with count <= 1.0 have leave-one-out count 0, so
+    // `log_sum_exp2(-∞, ln_c + ln_g) == ln_c + ln_g`. Collapse them into O(1) scalars.
+    let mut multi: Vec<(f64, f64, f64)> = Vec::new();
+    let mut single_n = 0.0;
+    let mut single_ng = 0.0;
+    for (i, &n) in counts.iter().enumerate() {
+        if n > 0.0 {
             let om1 = i as f64;
-            let ln_p = log_sum_exp2(ln_c0 + om1 * ln_s0, ln_c1 + om1 * ln_s1);
-            (n, ln_n_loo, ln_p - ln_seen)
-        })
-        .collect();
+            let ln_g = log_sum_exp2(ln_c0 + om1 * ln_s0, ln_c1 + om1 * ln_s1) - ln_seen;
+            if n > 1.0 {
+                multi.push((n, (n - 1.0).ln(), ln_g));
+            } else {
+                single_n += n;
+                single_ng += n * ln_g;
+            }
+        }
+    }
     let total_m1 = (total - 1.0).max(0.0);
     let mut best = (f64::NEG_INFINITY, (200.0f64 * 0.1).exp());
     for i in -40..=200 {
         let ln_c = i as f64 * 0.1;
         let c = ln_c.exp();
         let ln_den = (total_m1 + c).ln();
-        let v: f64 = g
-            .iter()
-            .map(|&(n, ln_n_loo, ln_g)| {
-                let ln_cg = ln_c + ln_g;
-                let ln_num = log_sum_exp2(ln_n_loo, ln_cg);
-                n * (ln_num - ln_den)
-            })
-            .sum();
+        let mut sum_num = single_n * ln_c + single_ng;
+        for &(n, ln_n_loo, ln_g) in &multi {
+            sum_num += n * log_sum_exp2(ln_n_loo, ln_c + ln_g);
+        }
+        let v = sum_num - total * ln_den;
         if v > best.0 {
             best = (v, c);
         }

@@ -5,6 +5,10 @@ first release is in `docs/model-history.md`.
 
 ## 0.2.0 (unreleased)
 
+- `--circular` (`startle predict`, `startle prodigal`) treats all inputs as
+  circular and calls genes across the origin, independent of cut point. Follows
+  NCBI/PGAP conventions (`end > length` in GFF3, `join` in GenBank). Adds
+  `repeated_ends` when a sequence repeats its start at its end.
 - Multithreading (`-j`/`--threads` / `--jobs`, default `1`; `-j auto` or `-j 0`
   respects CPU affinity, Linux cgroup quotas, and HPC scheduler variables such as
   `SLURM_CPUS_PER_TASK`, `PBS_NP`, `NCPUS`, `NSLOTS`, `LSB_DJOB_NUMPROC`, and
