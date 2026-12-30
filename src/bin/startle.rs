@@ -570,12 +570,16 @@ fn run_predict(args: PredictArgs, warnings_are_errors: bool) -> Result<()> {
     let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
 
     let threads = startle::parallel::resolve_threads(args.threads);
-    let bank = if bank_mode { Some(load_bank_for_meta(args.bank.as_deref())?) } else { None };
+    let bank = if bank_mode { Some(load_bank_for_meta(args.bank.as_deref(), threads)?) } else { None };
+    let prepared_bank = bank
+        .as_ref()
+        .map(|b| predict::PreparedBank::new(b, args.adapt_prior.filter(|&p| p > 0.0)))
+        .transpose()?;
     let loaded_model = match &args.load_model {
         Some(path) => Some(startle::load_model(path)?),
         None => None,
     };
-    let calls = predict_one(&args, &contigs, &seqs, given.as_deref(), bank.as_ref(), loaded_model.as_ref(), threads)?;
+    let calls = predict_one(&args, &contigs, &seqs, given.as_deref(), prepared_bank.as_ref(), loaded_model.as_ref(), threads)?;
 
     if args.verbose {
         log_verbose_calls(&contigs, &calls);
@@ -744,12 +748,12 @@ fn predict_one(
     contigs: &[Contig],
     seqs: &[&[u8]],
     given: Option<&[Vec<StopSite>]>,
-    bank: Option<&TrainedBank>,
+    prepared_bank: Option<&predict::PreparedBank>,
     loaded_model: Option<&TrainedModel>,
     threads: usize,
 ) -> Result<Calls> {
-    if let Some(bank) = bank {
-        run_bank_mode(contigs, seqs, bank, args.meta, args.gc_window, args.adapt_prior, args.closed, threads, args.verbose)
+    if let Some(prepared) = prepared_bank {
+        run_bank_mode(contigs, seqs, prepared, args.meta, args.gc_window, args.adapt_prior, args.closed, threads, args.verbose)
     } else if let Some(loaded) = loaded_model {
         let table = loaded.table;
         let (prediction, missing) = match given {
@@ -920,9 +924,14 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
     }
 
     let entries = discover_fasta_files(input_dir, args.ext.as_deref())?;
+    let threads = startle::parallel::resolve_threads(args.threads);
 
     // Load shared resources once before processing any files.
-    let bank = if bank_mode { Some(load_bank_for_meta(args.bank.as_deref())?) } else { None };
+    let bank = if bank_mode { Some(load_bank_for_meta(args.bank.as_deref(), threads)?) } else { None };
+    let prepared_bank = bank
+        .as_ref()
+        .map(|b| predict::PreparedBank::new(b, args.adapt_prior.filter(|&p| p > 0.0)))
+        .transpose()?;
     let loaded_model = match &args.load_model {
         Some(path) => Some(startle::load_model(path)?),
         None => None,
@@ -938,7 +947,6 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create output directory {}", dir.display()))?;
     }
 
-    let threads = startle::parallel::resolve_threads(args.threads);
     let run_t0 = Instant::now();
     // Plain `.log` files stream live under a Mutex (`File` is `Send`);
     // compressed `--log` files (e.g. `.log.zst`) buffer and finish on the main thread.
@@ -1033,7 +1041,7 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
         };
 
         let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
-        let calls = match predict_one(args, &contigs, &seqs, None, bank.as_ref(), loaded_model.as_ref(), inner_threads[idx]) {
+        let calls = match predict_one(args, &contigs, &seqs, None, prepared_bank.as_ref(), loaded_model.as_ref(), inner_threads[idx]) {
             Ok(c) => c,
             Err(e) => {
                 let err_msg = format!("{}: {e:#}", item.file_name);
@@ -1280,8 +1288,9 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
     let mut to_save: Option<(&Path, TrainedModel)> = None;
     let (calls, run_type) = match args.mode {
         ProdigalMode::Meta => {
-            let bank = load_bank_for_meta(args.bank.as_deref())?;
-            let calls = run_bank_mode(&contigs, &seqs, &bank, true, None, None, args.closed, threads, false)?;
+            let bank = load_bank_for_meta(args.bank.as_deref(), threads)?;
+            let prepared = predict::PreparedBank::new(&bank, None)?;
+            let calls = run_bank_mode(&contigs, &seqs, &prepared, true, None, None, args.closed, threads, false)?;
             (calls, "Metagenomic")
         }
         ProdigalMode::Single => {
@@ -1602,18 +1611,18 @@ const DEFAULT_BANK_DOI: &str = "https://doi.org/10.5281/zenodo.25732372";
 #[cfg(startle_embedded_bank)]
 const EMBEDDED_BANK_BYTES: &[u8] = include_bytes!(env!("STARTLE_EMBED_BANK_PATH"));
 
-fn load_bank_for_meta(bank_opt: Option<&Path>) -> Result<TrainedBank> {
+fn load_bank_for_meta(bank_opt: Option<&Path>, threads: usize) -> Result<TrainedBank> {
     if let Some(p) = bank_opt {
-        return startle::load_bank(p);
+        return startle::load_bank_threads(p, threads);
     }
     if let Some(p) = std::env::var_os("STARTLE_BANK")
         && !p.is_empty()
     {
-        return startle::load_bank(Path::new(&p));
+        return startle::load_bank_threads(Path::new(&p), threads);
     }
     #[cfg(startle_embedded_bank)]
     {
-        TrainedBank::from_bytes(EMBEDDED_BANK_BYTES).context("invalid embedded default model bank")
+        TrainedBank::from_bytes_threads(EMBEDDED_BANK_BYTES, threads).context("invalid embedded default model bank")
     }
     #[cfg(not(startle_embedded_bank))]
     {
@@ -1628,7 +1637,7 @@ fn load_bank_for_meta(bank_opt: Option<&Path>) -> Result<TrainedBank> {
 fn run_bank_mode(
     contigs: &[Contig],
     seqs: &[&[u8]],
-    bank: &TrainedBank,
+    prepared: &predict::PreparedBank,
     use_meta_defaults: bool,
     gc_window: Option<f64>,
     adapt_prior: Option<f64>,
@@ -1647,7 +1656,7 @@ fn run_bank_mode(
         None => (defaults.adapt, defaults.adapt_prior_genes),
     };
     let opts = predict::BankOptions {
-        gc_window: gc_window.or(bank.gc_window).or(defaults.gc_window),
+        gc_window: gc_window.or(prepared.gc_window()).or(defaults.gc_window),
         screen_top: defaults.screen_top,
         adapt,
         adapt_prior_genes,
@@ -1655,7 +1664,7 @@ fn run_bank_mode(
         closed,
         threads,
     };
-    let (pred_genes, choices) = predict::predict_with_bank(seqs, bank, opts)?;
+    let (pred_genes, choices) = predict::predict_with_prepared_bank(seqs, prepared, opts)?;
     if verbose {
         for (c, ch) in contigs.iter().zip(&choices) {
             log!(

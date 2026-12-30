@@ -230,8 +230,14 @@ pub fn save_bank(bank: &TrainedBank, path: &Path) -> Result<()> {
 
 /// Load a model bank (`startle-bank v1`, optionally compressed) from `path`.
 pub fn load_bank(path: &Path) -> Result<TrainedBank> {
+    load_bank_threads(path, 1)
+}
+
+/// Load a model bank (`startle-bank v1`, optionally compressed) from `path`,
+/// using up to `threads` worker threads to parse its member models.
+pub fn load_bank_threads(path: &Path, threads: usize) -> Result<TrainedBank> {
     let bytes = std::fs::read(path).with_context(|| format!("cannot open {}", path.display()))?;
-    TrainedBank::from_bytes(&bytes).with_context(|| format!("invalid model bank {}", path.display()))
+    TrainedBank::from_bytes_threads(&bytes, threads).with_context(|| format!("invalid model bank {}", path.display()))
 }
 
 /// Read a stop list for oracle-stop mode, grouped by sequence ID (in file

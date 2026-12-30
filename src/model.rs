@@ -192,6 +192,161 @@ impl TrainedBank {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         Self::from_reader(crate::compress::reader(bytes)?)
     }
+
+    /// As [`Self::from_bytes`], parsing member models in parallel across up to
+    /// `threads` worker threads while preserving identical validation and CRC32
+    /// verification.
+    pub fn from_bytes_threads(bytes: &[u8], threads: usize) -> Result<Self> {
+        Self::from_reader_threads(crate::compress::reader(bytes)?, threads)
+    }
+
+    /// As [`Self::from_reader`], parsing member models in parallel across up to
+    /// `threads` worker threads.
+    pub fn from_reader_threads<R: BufRead>(mut r: R, threads: usize) -> Result<Self> {
+        if threads <= 1 || cfg!(target_arch = "wasm32") {
+            return Self::from_reader(r);
+        }
+        let mut data = Vec::new();
+        r.read_to_end(&mut data)?;
+        Self::from_plain_bytes_parallel(&data, threads)
+    }
+
+    fn from_plain_bytes_parallel(data: &[u8], threads: usize) -> Result<Self> {
+        let mut pos = 0usize;
+        let mut crc = Crc32::new();
+
+        // Advance by one line (splitting on `\n`), hashing it into `crc` with
+        // the exact same normalization rules as `CrcBufRead`.
+        let next_raw = |pos: &mut usize, crc: &mut Crc32| -> Result<Option<&str>> {
+            if *pos >= data.len() {
+                return Ok(None);
+            }
+            let start = *pos;
+            let nl = data[start..].iter().position(|&b| b == b'\n');
+            let (raw, next_pos) = match nl {
+                Some(rel) => (&data[start..start + rel], start + rel + 1),
+                None => (&data[start..], data.len()),
+            };
+            *pos = next_pos;
+            hash_line(crc, raw);
+            let s = std::str::from_utf8(raw).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            Ok(Some(s))
+        };
+
+        let hdr = loop {
+            let Some(raw) = next_raw(&mut pos, &mut crc)? else {
+                bail!("empty model bank");
+            };
+            let s = raw.trim();
+            if !s.is_empty() && !s.starts_with('#') {
+                break s.to_string();
+            }
+        };
+        let rest = hdr
+            .strip_prefix(&format!("{BANK_HEADER} "))
+            .ok_or_else(|| anyhow::anyhow!("unsupported bank header {hdr:?}"))?;
+        let n: usize = rest.trim().parse().context("invalid bank model count")?;
+
+        let mut comment_lines = Vec::new();
+        let mut gc_window: Option<f64> = None;
+        let mut first_member: Option<String> = None;
+        let mut trailing_checksum: Option<u32> = None;
+        loop {
+            let Some(raw) = next_raw(&mut pos, &mut crc)? else {
+                if n == 0 {
+                    break;
+                }
+                bail!("unexpected EOF before bank member 0");
+            };
+            let s = raw.trim();
+            if s.is_empty() || s.starts_with('#') {
+                continue;
+            }
+            if let Some(c) = parse_comment_line(s) {
+                comment_lines.push(c.to_string());
+                continue;
+            }
+            if let Some(rest) = s.strip_prefix("gc_window ") {
+                if gc_window.is_some() {
+                    bail!("duplicate gc_window header in model bank");
+                }
+                let v: f64 = rest.trim().parse().context("invalid gc_window value")?;
+                validate_gc_window(v)?;
+                gc_window = Some(v);
+                continue;
+            }
+            if n == 0
+                && let Some(cs) = s.strip_prefix("checksum ")
+            {
+                trailing_checksum = Some(parse_crc32(cs)?);
+                break;
+            }
+            first_member = Some(s.to_string());
+            break;
+        }
+        let comment = (!comment_lines.is_empty()).then(|| comment_lines.join("\n"));
+
+        // Slice each `member <name>` ... `end` block in a single linear pass
+        // (not `with_capacity(n)`: `n` is untrusted input).
+        let mut member_slices: Vec<(String, &[u8])> = Vec::new();
+        for i in 0..n {
+            let mline = if i == 0 {
+                first_member.take().ok_or_else(|| anyhow::anyhow!("unexpected EOF before bank member 0"))?
+            } else {
+                loop {
+                    let Some(raw) = next_raw(&mut pos, &mut crc)? else {
+                        bail!("unexpected EOF before bank member {i}");
+                    };
+                    let s = raw.trim();
+                    if !s.is_empty() && !s.starts_with('#') {
+                        break s.to_string();
+                    }
+                }
+            };
+            let name = strip_key(&mline, "member")?.to_string();
+            let block_start = pos;
+            let mut found_end = false;
+            while let Some(raw) = next_raw(&mut pos, &mut crc)? {
+                if raw.trim() == "end" {
+                    found_end = true;
+                    break;
+                }
+            }
+            if !found_end {
+                bail!("unexpected end of model file");
+            }
+            member_slices.push((name, &data[block_start..pos]));
+        }
+
+        if trailing_checksum.is_none() {
+            while let Some(raw) = next_raw(&mut pos, &mut crc)? {
+                let s = raw.trim();
+                if s.is_empty() || s.starts_with('#') {
+                    continue;
+                }
+                if let Some(cs) = s.strip_prefix("checksum ") {
+                    trailing_checksum = Some(parse_crc32(cs)?);
+                    break;
+                }
+                bail!("unexpected trailing line in model bank: {s:?}");
+            }
+        }
+        if let Some(expected) = trailing_checksum {
+            let actual = crc.finish();
+            if expected != actual {
+                bail!("bank checksum mismatch: expected crc32:{expected:08x}, computed crc32:{actual:08x}");
+            }
+        }
+
+        let parsed: Vec<Result<(String, TrainedModel)>> =
+            crate::parallel::map_indexed(member_slices.len(), threads, |i| {
+                let (ref name, slice) = member_slices[i];
+                let model = TrainedModel::from_reader(std::io::Cursor::new(slice))?;
+                Ok((name.clone(), model))
+            });
+        let models: Vec<(String, TrainedModel)> = parsed.into_iter().collect::<Result<_>>()?;
+        Ok(TrainedBank { comment, gc_window, models })
+    }
 }
 
 /// Data-driven conjugate prior strengths (effective sample sizes) estimated
@@ -1366,6 +1521,37 @@ mod tests {
         assert_ne!(bad_bank, btxt);
         let err = TrainedBank::from_bytes(bad_bank.as_bytes()).unwrap_err();
         assert!(err.to_string().contains("bank checksum mismatch"), "{err}");
+
+        // Parallel bank parsing matches serial parsing bit-for-bit across thread counts
+        // and enforces the same checksum and error checks.
+        let multi_bank = TrainedBank {
+            comment: bank.comment.clone(),
+            gc_window: bank.gc_window,
+            models: (0..6).map(|i| (format!("c{i}"), bank.models[0].1.clone())).collect(),
+        };
+        let mut mbuf = Vec::new();
+        multi_bank.to_writer(&mut mbuf).unwrap();
+        let serial = TrainedBank::from_bytes(&mbuf).unwrap();
+        for t in [1, 2, 4, 8] {
+            let par = TrainedBank::from_bytes_threads(&mbuf, t).unwrap();
+            assert_eq!(par.comment, serial.comment);
+            assert_eq!(par.gc_window, serial.gc_window);
+            assert_eq!(par.models.len(), serial.models.len());
+            assert_eq!(par.crc32(), serial.crc32());
+            let mut s_out = Vec::new();
+            let mut p_out = Vec::new();
+            serial.to_writer(&mut s_out).unwrap();
+            par.to_writer(&mut p_out).unwrap();
+            assert_eq!(p_out, s_out);
+        }
+        assert!(TrainedBank::from_bytes_threads(bad_bank.as_bytes(), 4).unwrap_err().to_string().contains("bank checksum mismatch"));
+        assert!(TrainedBank::from_bytes_threads(b"startle-bank v1 99999999\n", 4).is_err());
+        let empty_bank = TrainedBank { comment: Some("empty".into()), gc_window: None, models: vec![] };
+        let mut ebuf = Vec::new();
+        empty_bank.to_writer(&mut ebuf).unwrap();
+        let epar = TrainedBank::from_bytes_threads(&ebuf, 4).unwrap();
+        assert_eq!(epar.comment.as_deref(), Some("empty"));
+        assert!(epar.models.is_empty());
     }
 
     #[test]

@@ -86,8 +86,9 @@ pub fn resolve_threads(requested: usize) -> usize {
 ///
 /// When there are at least as many items as threads, runs `threads` items in
 /// parallel with 1 inner thread each. When there are fewer items than threads,
-/// runs all items concurrently and divides `threads` across them, giving any
-/// remainder threads to the largest items.
+/// runs all items concurrently and allocates the remaining `threads - n`
+/// workers greedily to the item with the largest current load
+/// `weights[i] / inner[i]` (minimising parallel makespan).
 pub fn distribute_threads(weights: &[usize], threads: usize) -> (usize, Vec<usize>) {
     let n = weights.len();
     let threads = threads.max(1);
@@ -97,13 +98,29 @@ pub fn distribute_threads(weights: &[usize], threads: usize) -> (usize, Vec<usiz
     if n >= threads || threads == 1 {
         return (threads.min(n), vec![1; n]);
     }
-    let base = threads / n;
-    let rem = threads % n;
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_unstable_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
-    let mut inner = vec![base; n];
-    for &idx in order.iter().take(rem) {
-        inner[idx] += 1;
+    if weights.iter().all(|&w| w == 0) {
+        let base = threads / n;
+        let rem = threads % n;
+        let mut inner = vec![base; n];
+        for slot in inner.iter_mut().take(rem) {
+            *slot += 1;
+        }
+        return (n, inner);
+    }
+    let mut inner = vec![1usize; n];
+    for _ in 0..(threads - n) {
+        // Pick the item maximizing `weights[i] / inner[i]` using exact u128
+        // cross-multiplication, breaking ties by larger weight then smaller index.
+        let best = (0..n)
+            .max_by(|&a, &b| {
+                let lhs = (weights[a] as u128) * (inner[b] as u128);
+                let rhs = (weights[b] as u128) * (inner[a] as u128);
+                lhs.cmp(&rhs)
+                    .then_with(|| weights[a].cmp(&weights[b]))
+                    .then_with(|| b.cmp(&a))
+            })
+            .expect("non-empty weights");
+        inner[best] += 1;
     }
     (n, inner)
 }
@@ -156,16 +173,29 @@ where
     T: Send,
     F: Fn(usize) -> T + Sync,
 {
+    map_weighted_with_init(weights, threads, || (), |_, i| f(i))
+}
+
+/// As [`map_weighted`], but each worker thread calls `init()` once to create
+/// reusable scratch state passed as `&mut S` to `f(&mut state, i)`.
+pub fn map_weighted_with_init<S, T, Init, F>(weights: &[usize], threads: usize, init: Init, f: F) -> Vec<T>
+where
+    T: Send,
+    Init: Fn() -> S + Sync,
+    F: Fn(&mut S, usize) -> T + Sync,
+{
     let n = weights.len();
     #[cfg(target_arch = "wasm32")]
     {
         let _ = threads;
-        (0..n).map(f).collect()
+        let mut state = init();
+        (0..n).map(|i| f(&mut state, i)).collect()
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         if n <= 1 || threads <= 1 {
-            return (0..n).map(f).collect();
+            let mut state = init();
+            return (0..n).map(|i| f(&mut state, i)).collect();
         }
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_unstable_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
@@ -176,6 +206,7 @@ where
             let mut handles = Vec::with_capacity(workers);
             for _ in 0..workers {
                 handles.push(scope.spawn(|| {
+                    let mut state = init();
                     let mut local = Vec::new();
                     loop {
                         let pos = next.fetch_add(1, Ordering::Relaxed);
@@ -183,7 +214,7 @@ where
                             break;
                         }
                         let idx = order[pos];
-                        local.push((idx, f(idx)));
+                        local.push((idx, f(&mut state, idx)));
                     }
                     local
                 }));
@@ -250,11 +281,18 @@ mod tests {
     }
 
     #[test]
-    fn distribute_threads_never_oversubscribes_and_favors_largest() {
+    fn distribute_threads_never_oversubscribes_and_balances_load() {
         assert_eq!(distribute_threads(&[], 8), (1, vec![]));
         assert_eq!(distribute_threads(&[100], 8), (1, vec![8]));
-        assert_eq!(distribute_threads(&[10, 50, 20], 16), (3, vec![5, 6, 5]));
-        assert_eq!(distribute_threads(&[10, 50, 20], 8), (3, vec![2, 3, 3]));
+        // Exact proportional makespan balance: [10, 50, 20] on 16 -> [2, 10, 4] (load 5.0 each).
+        assert_eq!(distribute_threads(&[10, 50, 20], 16), (3, vec![2, 10, 4]));
+        // [8, 6, 4] on 12 -> [5, 4, 3]; on 16 -> [7, 5, 4].
+        assert_eq!(distribute_threads(&[8, 6, 4], 12), (3, vec![5, 4, 3]));
+        assert_eq!(distribute_threads(&[8, 6, 4], 16), (3, vec![7, 5, 4]));
+        // Skewed [100, 1] on 8 -> [7, 1].
+        assert_eq!(distribute_threads(&[100, 1], 8), (2, vec![7, 1]));
+        // All-zero weights fall back to even split.
+        assert_eq!(distribute_threads(&[0, 0, 0], 8), (3, vec![3, 3, 2]));
         assert_eq!(distribute_threads(&[10, 50, 20, 5, 1], 4), (4, vec![1, 1, 1, 1, 1]));
         assert_eq!(distribute_threads(&[10, 50, 20], 1), (1, vec![1, 1, 1]));
     }

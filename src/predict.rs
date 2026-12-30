@@ -2006,6 +2006,55 @@ fn adapt_contig_core(
     genes
 }
 
+/// Upper bound for precomputed length-prior lookup tables inside a
+/// [`PreparedBank`] (4,000 codons = 12 kb covers >99.99% of prokaryotic genes;
+/// longer ORFs fall back to the exact same `LengthModel::compute_weight` path
+/// with bit-for-bit identical scores).
+const BANK_LENGTH_TABLE_CODONS: usize = 4000;
+
+/// Reusable prepared state for a [`TrainedBank`].
+///
+/// Shares lazily-built background chains, scoring models, and Empirical Bayes
+/// adaptation priors across worker threads and across multiple metagenomic
+/// inputs (e.g. directory `--meta` mode).
+pub struct PreparedBank<'a> {
+    entries: Vec<BankEntry<'a>>,
+    tables: Vec<u8>,
+    gc_window: Option<f64>,
+    adapt_prior_genes: Option<f64>,
+}
+
+impl<'a> PreparedBank<'a> {
+    /// Prepare a [`TrainedBank`] for repeated metagenomic prediction.
+    pub fn new(bank: &'a TrainedBank, adapt_prior_genes: Option<f64>) -> anyhow::Result<Self> {
+        if bank.models.is_empty() {
+            anyhow::bail!("model bank is empty");
+        }
+        let entries: Vec<BankEntry> = bank
+            .models
+            .iter()
+            .map(|(name, m)| BankEntry::new(name, m))
+            .collect::<anyhow::Result<_>>()?;
+        let tables: Vec<u8> = {
+            let mut ts: Vec<u8> = entries.iter().map(|e| e.trained.table).collect();
+            ts.sort_unstable();
+            ts.dedup();
+            ts
+        };
+        Ok(PreparedBank {
+            entries,
+            tables,
+            gc_window: bank.gc_window,
+            adapt_prior_genes,
+        })
+    }
+
+    /// Default GC pre-filter window stored in the underlying bank header.
+    pub fn gc_window(&self) -> Option<f64> {
+        self.gc_window
+    }
+}
+
 /// Metagenomic prediction: handle each contig independently using a bank of
 /// pre-trained models ([`TrainedBank`]), picking for each contig the model
 /// maximizing the joint semi-Markov log-likelihood
@@ -2015,44 +2064,51 @@ pub fn predict_with_bank(
     bank: &TrainedBank,
     opts: BankOptions,
 ) -> anyhow::Result<(Vec<Vec<Scored>>, Vec<BankChoice>)> {
-    if bank.models.is_empty() {
-        anyhow::bail!("model bank is empty");
-    }
-    let do_adapt = opts.adapt || opts.adapt_prior_genes.is_some();
-    let max_codons = contigs.iter().map(|s| s.len() / 3).max().unwrap_or(0).max(2000);
-    let entries: Vec<BankEntry> = bank
-        .models
-        .iter()
-        .map(|(name, m)| BankEntry::new(name, m))
-        .collect::<anyhow::Result<_>>()?;
-    let tables: Vec<u8> = {
-        let mut ts: Vec<u8> = entries.iter().map(|e| e.trained.table).collect();
-        ts.sort_unstable();
-        ts.dedup();
-        ts
-    };
+    let prepared = PreparedBank::new(bank, opts.adapt_prior_genes)?;
+    predict_with_prepared_bank(contigs, &prepared, opts)
+}
 
+/// As [`predict_with_bank`], reusing a shared [`PreparedBank`] across files.
+pub fn predict_with_prepared_bank(
+    contigs: &[&[u8]],
+    prepared: &PreparedBank,
+    opts: BankOptions,
+) -> anyhow::Result<(Vec<Vec<Scored>>, Vec<BankChoice>)> {
+    let do_adapt = opts.adapt || opts.adapt_prior_genes.is_some();
     let threads = opts.threads.max(1);
     let weights: Vec<usize> = contigs.iter().map(|s| s.len()).collect();
-    let results: Vec<(Vec<Scored>, BankChoice)> = crate::parallel::map_weighted(&weights, threads, |i| {
-        predict_bank_contig(contigs[i], &entries, &tables, max_codons, opts, do_adapt)
-    });
+    let results: Vec<(Vec<Scored>, BankChoice)> = crate::parallel::map_weighted_with_init(
+        &weights,
+        threads,
+        || (Box::new([0u32; crate::coding::N_HEXAMERS]), Vec::new()),
+        |(bg_scratch, start_scores), i| {
+            predict_bank_contig(contigs[i], prepared, opts, do_adapt, bg_scratch, start_scores)
+        },
+    );
     Ok(results.into_iter().unzip())
+}
+
+fn option_f64_bits_eq(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.to_bits() == y.to_bits(),
+        _ => false,
+    }
 }
 
 fn predict_bank_contig(
     seq: &[u8],
-    entries: &[BankEntry],
-    tables: &[u8],
-    max_codons: usize,
+    prepared: &PreparedBank,
     opts: BankOptions,
     do_adapt: bool,
+    bg_scratch: &mut [u32; crate::coding::N_HEXAMERS],
+    start_scores: &mut StartScores,
 ) -> (Vec<Scored>, BankChoice) {
-    let mut start_scores = Vec::new();
-    let mut bg_scratch = [0u32; crate::coding::N_HEXAMERS];
+    let entries = &prepared.entries;
+    let tables = &prepared.tables;
     let enc_fwd = Encoded::new(seq);
     let enc_rev = enc_fwd.reverse_complement();
-    let bg_counts = crate::coding::BgContigCounts::from_encoded(&enc_fwd, &enc_rev, &mut bg_scratch);
+    let bg_counts = crate::coding::BgContigCounts::from_encoded(&enc_fwd, &enc_rev, bg_scratch);
     let (mut gc_n, mut acgt_n) = (0usize, 0usize);
     for &b in &enc_fwd.bases {
         if b != crate::code::NO_BASE {
@@ -2184,7 +2240,7 @@ fn predict_bank_contig(
                 bg_counts.log_lik(c_lp, t_lp)
             }
         };
-        let bm = e.ensure_model(max_codons);
+        let bm = e.ensure_model(BANK_LENGTH_TABLE_CODONS);
         let (_, p, local_counts) = by_table.iter_mut().find(|(t, _, _)| *t == table).expect("prepared table");
         if stopfree {
             p.sf_rates.clear();
@@ -2200,14 +2256,14 @@ fn predict_bank_contig(
             p.sf_rates.clear();
         }
         start_scores.clear();
-        let (genes, dp_score) = predict_contig_with_score(p, &bm.model, &mut start_scores);
+        let (genes, dp_score) = predict_contig_with_score(p, &bm.model, start_scores);
         let ll = e.ln_pi_ig + seq.len() as f64 * e.ln_1m_q + bg_ll + dp_score;
         if ll > best_ll {
             best_ll = ll;
             best_idx = idx;
             best_genes = genes;
             if do_adapt {
-                std::mem::swap(&mut best_start_scores, &mut start_scores);
+                std::mem::swap(&mut best_start_scores, start_scores);
             }
         }
     }
@@ -2222,7 +2278,18 @@ fn predict_bank_contig(
             .find(|(t, _, _)| *t == winner.trained.table)
             .expect("prepared table");
         let rounds = if opts.adapt_rounds == 0 { 3 } else { opts.adapt_rounds };
-        best_genes = adapt_contig(p, local_counts, winner, opts.adapt_prior_genes, best_genes, best_start_scores, rounds);
+        best_genes = if option_f64_bits_eq(opts.adapt_prior_genes, prepared.adapt_prior_genes) {
+            adapt_contig(p, local_counts, winner, opts.adapt_prior_genes, best_genes, best_start_scores, rounds)
+        } else {
+            let shape_init = winner
+                .built
+                .get()
+                .and_then(|b| b.model.adjacency.as_ref())
+                .and_then(Adjacency::overlap_dists)
+                .map(|d| d[0].shape.clone());
+            let ap = AdaptPrior::new(winner.trained, opts.adapt_prior_genes, shape_init);
+            adapt_contig_core(p, local_counts, &ap, &winner.code, &winner.stops, best_genes, best_start_scores, rounds)
+        };
     }
 
     (
