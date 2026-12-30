@@ -13,16 +13,26 @@
 # Single genome or MAG (defaults: full model, -g 11,4, multi-contig adaptation)
 startle predict genome.fna.gz -o genes.gff -a proteins.faa -d genes.fna
 
+# Directory of genomes/MAGs (writes per-genome outputs + report.tsv + report.md + startle-<UTC>.log)
+startle predict mags/ -O results/ --outputs gff,faa
+
 # Metagenomic contigs
 startle predict --meta contigs.fna.gz -o genes.gff -a proteins.faa
 ```
 
 | Option | Meaning |
 |---|---|
-| `-i`, `--input` / `[INPUT]` | FASTA, optionally compressed with gzip, bzip2, xz, or zstd (detected by content; `-` or omitted reads from stdin) |
-| `-o`, `--gff` | Output GFF3 (`-` for stdout; compressed if named `.gz`, `.bz2`, `.xz`, or `.zst`; defaults to stdout if no other output flag is given) |
-| `-a`, `--faa`, `--proteins` | Output protein translations FASTA with Prodigal-compatible headers (compressed by extension) |
-| `-d`, `--fna`, `--genes` | Output nucleotide CDS FASTA with Prodigal-compatible headers (compressed by extension) |
+| `-i`, `--input`, `--input-dir` / `[INPUT]` | Input FASTA file or directory of FASTA files, optionally compressed with gzip, bzip2, xz, or zstd (detected by content; `-` or omitted reads from stdin) |
+| `-O`, `--out-dir`, `--output-dir` | Output directory when processing a directory of inputs (holds per-genome outputs, reproducible `report.tsv` and `report.md`, and timestamped runtime `startle-<UTC>.log`) |
+| `-x`, `--ext`, `--extension` | In directory mode: file extension to match (e.g. `fna`, `.fa.gz`; default matches `.fa`, `.fna`, `.fasta`, `.fas` with optional compression) |
+| `--outputs` | In directory mode: comma-separated per-genome outputs inside `--out-dir` (`gff`, `faa`, `fna`; defaults to `gff` unless `-o`/`-a`/`-d`/`--contig-stats`/`--save-model` is set) |
+| `--output-compression` | In directory mode: compression for per-genome outputs (`none`, `gz`, `bz2`, `xz`, `zst`) |
+| `--report` | Write a bit-for-bit reproducible TSV summary report (`# key: value` headers + per-genome table: genomes processed, flags, notes; defaults to `<out-dir>/report.tsv` in directory mode) |
+| `--report-md` | Write a bit-for-bit reproducible human-readable Markdown summary report (defaults to `<out-dir>/report.md` in directory mode) |
+| `--log` | Write a non-reproducible runtime log (UTC timestamps, CLI invocation, paths, elapsed times, throughput; defaults to `<out-dir>/startle-<UTC>.log` in directory mode) |
+| `-o`, `--gff` | Output GFF3 (`-` for stdout; compressed if named `.gz`, `.bz2`, `.xz`, or `.zst`; defaults to stdout in single-file mode; in directory mode, overrides the per-genome GFF directory) |
+| `-a`, `--faa`, `--proteins` | Output protein translations FASTA with Prodigal-compatible headers (compressed by extension; per-genome directory in directory mode) |
+| `-d`, `--fna`, `--genes` | Output nucleotide CDS FASTA with Prodigal-compatible headers (compressed by extension; per-genome directory in directory mode) |
 | `--no-stop-codon` | Omit trailing `*` stop characters in protein FASTA (`-a`/`--faa`) |
 | `-g`, `--table` | Translation table: `11`, `4`, `25`, or `11,4` (defaults to `11,4` in genomics mode, `11` for baselines/`--stops`) |
 | `--meta` | Metagenomic mode: per-contig bank selection and Empirical Bayes MAP-EM adaptation, with the bank from `--bank`, else `STARTLE_BANK`, else the one embedded in the release binaries |
@@ -41,6 +51,22 @@ startle predict --meta contigs.fna.gz -o genes.gff -a proteins.faa
 | `--require-version` | Fail unless the binary matches the given version or git commit (see [Reproducibility](#reproducibility)) |
 | `--warnings-are-errors` | Fail before writing output if any warning flag is raised (all flags except `heterogeneous_contigs`) |
 | `-v`, `--verbose` / `-q`, `--quiet` | Print training/heterogeneity/bank diagnostics to stderr, or suppress warnings |
+
+## Directory Mode, Reports, and Logs
+
+Passing a directory to `startle predict` (via positional `INPUT`, `-i`/`--input`, or `--input-dir`) processes every FASTA file in the directory in deterministic lexicographical filename order, loading any `--bank` or `--load-model` once:
+
+```bash
+startle predict mags/ -O results/ --outputs gff,faa --output-compression gz
+```
+
+This creates:
+
+- Per-genome outputs under `results/gff/`, `results/faa/`, `results/fna/` (or directories given to `-o`, `-a`, `-d`, `--contig-stats`, `--save-model`). One unreadable or corrupt input file does not stop the rest of the run; `startle` logs the error, marks the file as failed in the report, processes all remaining files, and exits non-zero at the end.
+- **`report.tsv`** (or `--report`) and **`report.md`** (or `--report-md`), both compressed if named `.gz`/`.bz2`/`.xz`/`.zst`: **strictly reproducible** across machines, directory paths, and run dates. `report.tsv` starts with `# startle-report v1` and `# key: value` summary lines (`version`, `mode`, any non-default output-affecting `options` without filenames/paths, `genomes_total`, `genomes_ok`, `genomes_failed`, `genomes_with_warnings`, `genomes_with_notes`, `total_contigs`, `total_bp`, `total_genes`, `tables`, `warnings`, `notes`) followed by one TSV row per genome; `report.md` renders the human-readable summary, non-default options, translation-table counts, warning flags and notes with background descriptions, and genomes with errors/warnings, pointing to `report.tsv` for the full per-genome table (no timestamps, timings, or directory paths).
+- **`startle-<YYYYMMDDTHHMMSSZ>.log`** (or `--log`): **non-reproducible** runtime log with a UTC timestamp in its default filename (so reruns do not overwrite earlier logs), recording UTC timestamps, CLI invocation, input/output paths, per-genome elapsed times and throughput (`Mb/s`), and total wall time.
+
+`--report`, `--report-md`, and `--log` can also be passed in single-file mode.
 
 ## `startle prodigal`
 

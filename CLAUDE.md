@@ -80,10 +80,14 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   - `startle predict`: modern interface defaulting to `Model::Default`
     (`-gen-stopfree`), `-g 11,4` in genomics self-training mode, and
     multi-contig heterogeneity detection/adaptation (`--no-contig-adapt`,
-    `--contig-stats`). Supports `-i`/`[INPUT]` (or stdin), `-o`/`--gff`,
-    `-a`/`--faa`/`--proteins`, `-d`/`--fna`/`--genes` (compressed by extension),
-    `--meta`/`--bank`/`STARTLE_BANK`, `--save-model`/`--load-model`, `--stops`,
-    `-c`/`--closed`, and hidden historical `--model coding-...` ablations.
+    `--contig-stats`). Supports `-i`/`--input-dir`/`[INPUT]` (file, directory,
+    or stdin), `-O`/`--out-dir` (`-x`/`--ext`, `--outputs`, `--output-compression`),
+    `--report` / `--report-md` (reproducible TSV and Markdown summary reports via `src/report.rs`),
+    `--log` (non-reproducible runtime log with UTC timestamps and timings),
+    `-o`/`--gff`, `-a`/`--faa`/`--proteins`, `-d`/`--fna`/`--genes`
+    (compressed by extension), `--meta`/`--bank`/`STARTLE_BANK`,
+    `--save-model`/`--load-model`, `--stops`, `-c`/`--closed`, and hidden
+    historical `--model coding-...` ablations.
   - `startle prodigal`: Prodigal's options and output formats (`-i`, `-o`, `-a`,
     `-d`, `-f gbk|gff|sco` [default `gbk`], `-p single|meta`, `-g 11` default,
     `-c`, `-m`, `-n`, `-q`, `-t`, `-v`, `-j`, `--load-bank`), using

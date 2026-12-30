@@ -23,6 +23,7 @@ pub mod output;
 pub mod overlap;
 pub mod predict;
 pub mod recoding;
+pub mod report;
 pub mod starts;
 pub mod version;
 

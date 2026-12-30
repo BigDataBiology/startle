@@ -915,7 +915,11 @@ fn completion_scripts() {
 
     let luish = script("luish");
     for line in [
-        r#""-a, --faa, --proteins <FILE>  Output protein"#,
+        r#""-a, --faa, --proteins <FILE|DIR>  Output protein"#,
+        r#""-O": "dirs","#,
+        r#""--report": "files","#,
+        r#""--report-md": "files","#,
+        r#""--log": "files","#,
         r#""--contig-stats": "files","#,
         r#""--max-rounds": "none","#,
         r#""-f": ["gbk", "gff", "sco"],"#,
@@ -1060,4 +1064,269 @@ fn bundled_k5_test_bank_loads_and_predicts() {
     assert!(text.contains("\tCDS\t"), "expected CDS predictions using test_k5 bank");
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn predict_directory_outputs_reproducible_report_and_log() {
+    use std::io::Write;
+
+    let root = std::env::temp_dir().join(format!("startle-test-dir-repro-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let in_a = root.join("inputs_alpha");
+    let in_b = root.join("nested/inputs_beta");
+    let out_a = root.join("out_alpha");
+    let out_b = root.join("out_beta");
+    std::fs::create_dir_all(&in_a).unwrap();
+    std::fs::create_dir_all(&in_b).unwrap();
+
+    let g1 = format!(">g1_c1\n{}\n", random_genome(25, false));
+    let g2 = format!(">g2_c1\n{}\n", random_genome(25, true));
+    let g3 = ">tiny\nACGTACGT\n".to_string();
+
+    for dir in [&in_a, &in_b] {
+        std::fs::write(dir.join("alpha.fna"), &g1).unwrap();
+        let mut gz = startle::create_output(Some(&dir.join("beta.fna.gz"))).unwrap();
+        gz.write_all(g2.as_bytes()).unwrap();
+        gz.finish().unwrap();
+        std::fs::write(dir.join("gamma.fa"), &g3).unwrap();
+        // Ignored files (non-FASTA, dotfile, subdirectory).
+        std::fs::write(dir.join("README.txt"), "not a fasta").unwrap();
+        std::fs::write(dir.join(".hidden.fna"), &g1).unwrap();
+        std::fs::create_dir_all(dir.join("subdir.fna")).unwrap();
+    }
+
+    let r1 = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args([
+            "predict",
+            in_a.to_str().unwrap(),
+            "-O",
+            out_a.to_str().unwrap(),
+            "--outputs",
+            "gff,faa,fna",
+            "-q",
+        ])
+        .output()
+        .unwrap();
+    assert!(r1.status.success(), "stderr: {}", String::from_utf8_lossy(&r1.stderr));
+
+    let r2 = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args([
+            "predict",
+            "--input-dir",
+            in_b.to_str().unwrap(),
+            "--output-dir",
+            out_b.to_str().unwrap(),
+            "--outputs",
+            "gff,faa,fna",
+            "-q",
+        ])
+        .output()
+        .unwrap();
+    assert!(r2.status.success(), "stderr: {}", String::from_utf8_lossy(&r2.stderr));
+
+    // Per-genome outputs exist and are bit-for-bit identical across both runs.
+    for stem in ["alpha", "beta", "gamma"] {
+        for (sub, ext) in [("gff", "gff"), ("faa", "faa"), ("fna", "fna")] {
+            let a = std::fs::read(out_a.join(sub).join(format!("{stem}.{ext}"))).unwrap();
+            let b = std::fs::read(out_b.join(sub).join(format!("{stem}.{ext}"))).unwrap();
+            assert_eq!(a, b, "{sub}/{stem}.{ext} must be reproducible");
+        }
+    }
+
+    // Reproducible TSV and Markdown reports must both be byte-for-byte identical despite different paths and run times.
+    let rep_a = std::fs::read_to_string(out_a.join("report.tsv")).unwrap();
+    let rep_b = std::fs::read_to_string(out_b.join("report.tsv")).unwrap();
+    assert_eq!(rep_a, rep_b, "report.tsv must be strictly reproducible");
+    assert!(rep_a.contains("# startle-report v1\n"), "{rep_a}");
+    assert!(rep_a.contains("# genomes_total: 3\n"), "{rep_a}");
+    assert!(rep_a.contains("# genomes_ok: 3\n"), "{rep_a}");
+    assert!(rep_a.contains("# genomes_failed: 0\n"), "{rep_a}");
+    assert!(rep_a.contains("# genomes_with_warnings: 1\n"), "{rep_a}");
+    assert!(rep_a.contains("# warnings: no_genes=1\n"), "{rep_a}");
+    assert!(!rep_a.contains("# options:"), "default run should omit # options: {rep_a}");
+    assert!(!rep_a.contains("inputs_alpha"), "report must not leak directory paths: {rep_a}");
+    assert!(!rep_a.contains("elapsed"), "report must not contain timings: {rep_a}");
+
+    let md_a = std::fs::read_to_string(out_a.join("report.md")).unwrap();
+    let md_b = std::fs::read_to_string(out_b.join("report.md")).unwrap();
+    assert_eq!(md_a, md_b, "report.md must be strictly reproducible");
+    assert!(md_a.contains("# startle Report\n"), "{md_a}");
+    assert!(!md_a.contains("Non-default options"), "default run should omit non-default options: {md_a}");
+    assert!(md_a.contains("| Genomes processed | 3 |\n"), "{md_a}");
+    assert!(md_a.contains("| With warnings | 1 |\n"), "{md_a}");
+    assert!(md_a.contains("| `no_genes` | 1 | "), "{md_a}");
+    assert!(!md_a.contains("## Genomes\n"), "{md_a}");
+    assert!(md_a.contains("Per-genome results and full flag details are in `report.tsv`."), "{md_a}");
+    assert!(!md_a.contains("inputs_alpha"), "markdown report must not leak directory paths: {md_a}");
+    assert!(!md_a.contains("elapsed"), "markdown report must not contain timings: {md_a}");
+
+    // Runtime logs have a timestamped default filename and contain non-reproducible metadata.
+    let find_log = |dir: &std::path::Path| -> std::path::PathBuf {
+        let mut logs: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("startle-") && n.ends_with("Z.log") && n.len() == "startle-YYYYMMDDTHHMMSSZ.log".len())
+            })
+            .collect();
+        assert_eq!(logs.len(), 1, "expected 1 timestamped log in {}", dir.display());
+        logs.pop().unwrap()
+    };
+    let log_a = std::fs::read_to_string(find_log(&out_a)).unwrap();
+    let log_b = std::fs::read_to_string(find_log(&out_b)).unwrap();
+    assert_ne!(log_a, log_b, "runtime log records non-reproducible run metadata");
+    assert!(log_a.contains("started_utc: "), "{log_a}");
+    assert!(log_a.contains("finished_utc: "), "{log_a}");
+    assert!(log_a.contains("total_elapsed: "), "{log_a}");
+    assert!(log_a.contains("elapsed="), "{log_a}");
+    assert!(log_a.contains("inputs_alpha"), "{log_a}");
+
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn predict_directory_resilience_options_and_single_file_report() {
+    let root = std::env::temp_dir().join(format!("startle-test-dir-opts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let in_dir = root.join("in");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    let good = format!(">c1\n{}\n", random_genome(25, false));
+    std::fs::write(in_dir.join("good.fna"), &good).unwrap();
+    // Corrupt gzip stream: must not stop good.fna from being processed.
+    std::fs::write(in_dir.join("corrupt.fna.gz"), [0x1f, 0x8b, 0x08, 0x00, 0xff, 0xff]).unwrap();
+
+    let out_err = root.join("out_err");
+    let res = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args([
+            "predict",
+            in_dir.to_str().unwrap(),
+            "-O",
+            out_err.to_str().unwrap(),
+            "--output-compression",
+            "gz",
+            "-q",
+        ])
+        .output()
+        .unwrap();
+    assert!(!res.status.success(), "expected non-zero exit when an input fails");
+    assert!(out_err.join("gff/good.gff.gz").exists(), "valid genome must still be written");
+    assert!(!out_err.join("gff/corrupt.gff.gz").exists(), "failed genome must not write GFF");
+    let rep = std::fs::read_to_string(out_err.join("report.tsv")).unwrap();
+    assert!(rep.contains("# genomes_total: 2\n"), "{rep}");
+    assert!(rep.contains("# genomes_ok: 1\n"), "{rep}");
+    assert!(rep.contains("# genomes_failed: 1\n"), "{rep}");
+    assert!(rep.contains("# warnings: read_error=1\n"), "{rep}");
+    assert!(rep.contains("corrupt\tcorrupt.fna.gz\terror\t"), "{rep}");
+    assert!(!rep.contains(root.to_str().unwrap()), "error details in report must not leak full paths: {rep}");
+    let md_err = std::fs::read_to_string(out_err.join("report.md")).unwrap();
+    assert!(md_err.contains("| Failed | 1 |\n"), "{md_err}");
+    assert!(md_err.contains("| `read_error` | 1 | "), "{md_err}");
+    assert!(!md_err.contains(root.to_str().unwrap()), "error details in markdown report must not leak full paths: {md_err}");
+    let has_log = std::fs::read_dir(&out_err)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("startle-") && n.ends_with("Z.log")));
+    assert!(has_log, "expected timestamped log in {}", out_err.display());
+
+    // Verify compressed per-genome output decompresses cleanly.
+    let gff_gz = std::fs::File::open(out_err.join("gff/good.gff.gz")).unwrap();
+    let mut gff_text = String::new();
+    std::io::Read::read_to_string(&mut startle::compress::reader(gff_gz).unwrap(), &mut gff_text).unwrap();
+    assert!(gff_text.contains("\tCDS\t"), "{gff_text}");
+
+    // Custom --ext and --warnings-are-errors in directory mode.
+    let ext_in = root.join("ext_in");
+    std::fs::create_dir_all(&ext_in).unwrap();
+    std::fs::write(ext_in.join("clean.seq"), &good).unwrap();
+    std::fs::write(ext_in.join("empty.seq"), ">e\nACGT\n").unwrap();
+    let out_warn = root.join("out_warn");
+    let r_warn = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args([
+            "predict",
+            "--warnings-are-errors",
+            ext_in.to_str().unwrap(),
+            "-O",
+            out_warn.to_str().unwrap(),
+            "-x",
+            "seq",
+            "-q",
+        ])
+        .output()
+        .unwrap();
+    assert!(!r_warn.status.success());
+    assert!(out_warn.join("gff/clean.gff").exists());
+    assert!(!out_warn.join("gff/empty.gff").exists());
+    let rep_warn = std::fs::read_to_string(out_warn.join("report.tsv")).unwrap();
+    assert!(rep_warn.contains("# options: --warnings-are-errors\n"), "{rep_warn}");
+    assert!(rep_warn.contains("# genomes_ok: 1\n"), "{rep_warn}");
+    assert!(rep_warn.contains("# genomes_failed: 1\n"), "{rep_warn}");
+
+    // Directory mode with --meta --bank and non-default --gc-window / --closed records path-free options.
+    let bank_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/test_k5.bank.gz");
+    let out_meta = root.join("out_meta");
+    let r_meta = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args([
+            "predict",
+            "--meta",
+            "--bank",
+            bank_path.to_str().unwrap(),
+            "--gc-window",
+            "0.1",
+            "--closed",
+            ext_in.to_str().unwrap(),
+            "-O",
+            out_meta.to_str().unwrap(),
+            "-x",
+            "seq",
+            "-q",
+        ])
+        .output()
+        .unwrap();
+    assert!(r_meta.status.success(), "stderr: {}", String::from_utf8_lossy(&r_meta.stderr));
+    let rep_meta = std::fs::read_to_string(out_meta.join("report.tsv")).unwrap();
+    assert!(rep_meta.contains("# mode: metagenomic\n"), "{rep_meta}");
+    assert!(rep_meta.contains("# options: bank=crc32:6863c013 --gc-window 0.1 --closed\n"), "{rep_meta}");
+    assert!(!rep_meta.contains("test_k5.bank.gz"), "report must not leak bank filename: {rep_meta}");
+    assert!(rep_meta.contains("# genomes_ok: 2\n"), "{rep_meta}");
+    let md_meta = std::fs::read_to_string(out_meta.join("report.md")).unwrap();
+    assert!(md_meta.contains("- **Non-default options:** `bank=crc32:6863c013 --gc-window 0.1 --closed`\n"), "{md_meta}");
+    assert!(!md_meta.contains("test_k5.bank.gz"), "markdown report must not leak bank filename: {md_meta}");
+
+    // Single-file mode supports --report, --report-md, and --log, and rejects --out-dir.
+    let single_rep = root.join("single.report.tsv");
+    let single_md = root.join("single.report.md");
+    let single_log = root.join("single.log");
+    let single_gff = root.join("single.gff");
+    let r_single = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args([
+            "predict",
+            "-i",
+            in_dir.join("good.fna").to_str().unwrap(),
+            "-o",
+            single_gff.to_str().unwrap(),
+            "--report",
+            single_rep.to_str().unwrap(),
+            "--report-md",
+            single_md.to_str().unwrap(),
+            "--log",
+            single_log.to_str().unwrap(),
+            "-q",
+        ])
+        .output()
+        .unwrap();
+    assert!(r_single.status.success(), "stderr: {}", String::from_utf8_lossy(&r_single.stderr));
+    assert!(std::fs::read_to_string(&single_rep).unwrap().contains("# genomes_total: 1\n"));
+    assert!(std::fs::read_to_string(&single_md).unwrap().contains("| Genomes processed | 1 |\n"));
+    assert!(std::fs::read_to_string(&single_log).unwrap().contains("total_elapsed: "));
+
+    let r_bad = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .args(["predict", "-i", in_dir.join("good.fna").to_str().unwrap(), "-O", out_meta.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!r_bad.status.success());
+
+    std::fs::remove_dir_all(&root).unwrap();
 }

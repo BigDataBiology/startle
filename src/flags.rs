@@ -18,6 +18,24 @@ pub fn is_note(flag: &Flag) -> bool {
     NOTES.contains(&flag.0.as_str())
 }
 
+/// Short background description of a flag or note name (for reports and docs).
+pub fn describe(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "no_sequence" => "Input contains no nucleotide bases (empty file or headers without sequence).",
+        "empty_contigs" => "One or more contigs have a header but zero bases (file may be incomplete or truncated).",
+        "duplicate_contig_ids" => "Multiple contigs share the same identifier, so output records cannot be distinguished by contig ID alone.",
+        "invalid_bases" => "Characters outside IUPAC DNA codes (ACGTNRYSWKMBDHV) were found (e.g. protein or RNA sequence).",
+        "no_genes" => "Sequence was present, but no protein-coding genes were called.",
+        "weak_coding_model" => "Leave-one-gene-out coding log-likelihood ratio <= 0: too little sequence to self-train (typically < 30-50 kb) or not a microbial genome; calls are unreliable (consider --meta for short contigs).",
+        "not_one_genome" => "Over half of the bases do not match the single self-trained genome model (likely a metagenome or heavily mixed assembly; consider --meta).",
+        "mixed_code" => "Automatic translation-table selection (-g 11,4) found evidence that different contigs use different genetic codes; genes were called with the majority-base table.",
+        "heterogeneous_contigs" => "Some contigs diverge from the bulk genome model (commonly plasmids or MAG contamination); the bulk model is refitted without them and divergent contigs are adapted via Empirical Bayes unless --no-contig-adapt is set.",
+        "read_error" => "Input file could not be opened, decompressed, or parsed as FASTA; skipped without stopping the batch.",
+        "predict_error" => "Gene prediction failed on this input; skipped without stopping the batch.",
+        _ => return None,
+    })
+}
+
 /// Flags for the sequences of one input.
 pub fn input_flags(contigs: &[Contig]) -> Vec<Flag> {
     let mut flags = Vec::new();

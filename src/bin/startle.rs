@@ -1,14 +1,19 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use startle::baseline::{self, Gene, StartRule};
 use startle::flags::{Flag, input_flags, is_note};
 use startle::output::CoordFormat;
+use startle::report::{
+    GenomeReport, GenomeStatus, RunReport, discover_fasta_files, format_utc_filename_timestamp,
+    format_utc_timestamp, gc_fraction, stem_from_filename,
+};
 use startle::version::LONG_VERSION;
 use startle::{Contig, GeneticCode, StopSite, TrainedBank, TrainedModel, predict};
 
@@ -136,7 +141,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Predict genes in microbial genomes, MAGs, or metagenomes.
-    Predict(PredictArgs),
+    Predict(Box<PredictArgs>),
     /// Prodigal-style interface: its options and output formats (auto-selected when invoked as `prodigal`).
     Prodigal(ProdigalArgs),
     /// Build or inspect metagenomic model banks (`startle-bank v1`).
@@ -148,31 +153,95 @@ enum Command {
     },
 }
 
+/// Per-genome outputs to write inside `--out-dir` in directory mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum OutputKind {
+    Gff,
+    Faa,
+    Fna,
+}
+
+/// Compression applied to per-genome outputs in directory mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum OutputCompression {
+    None,
+    Gz,
+    Bz2,
+    Xz,
+    Zst,
+}
+
+impl OutputCompression {
+    fn suffix(self) -> &'static str {
+        match self {
+            OutputCompression::None => "",
+            OutputCompression::Gz => ".gz",
+            OutputCompression::Bz2 => ".bz2",
+            OutputCompression::Xz => ".xz",
+            OutputCompression::Zst => ".zst",
+        }
+    }
+}
+
 #[derive(Args)]
 struct PredictArgs {
-    /// Input FASTA (optionally compressed: gzip, bzip2, xz or zstd; `-` or omitted reads from stdin).
-    #[arg(short, long, value_name = "FILE")]
+    /// Input FASTA file or directory of FASTA files (optionally compressed: gzip, bzip2, xz or zstd; `-` or omitted reads from stdin).
+    #[arg(short, long, visible_alias = "input-dir", value_name = "FILE|DIR", value_hint = clap::ValueHint::AnyPath)]
     input: Option<PathBuf>,
-    /// Positional input FASTA (alternative to `-i`/`--input`).
-    #[arg(value_name = "INPUT", conflicts_with = "input")]
+    /// Positional input FASTA file or directory (alternative to `-i`/`--input`).
+    #[arg(value_name = "INPUT", conflicts_with = "input", value_hint = clap::ValueHint::AnyPath)]
     positional_input: Option<PathBuf>,
 
+    /// Output directory when processing a directory of inputs. Holds per-genome
+    /// outputs (`gff/`, `faa/`, `fna/`), the reproducible `report.tsv` and
+    /// `report.md`, and the timestamped runtime `startle-<UTC>.log`.
+    #[arg(short = 'O', long = "out-dir", visible_alias = "output-dir", value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
+    out_dir: Option<PathBuf>,
+    /// In directory mode: only process files with this extension (e.g. `fna`, `.fa.gz`).
+    /// Without `--ext`, processes `.fa`, `.fna`, `.fasta`, and `.fas` (with optional compression).
+    #[arg(short = 'x', long = "ext", visible_alias = "extension", value_name = "EXT")]
+    ext: Option<String>,
+    /// In directory mode: comma-separated per-genome outputs to write inside `--out-dir`
+    /// (`gff`, `faa`, `fna`; defaults to `gff` unless `-o`/`-a`/`-d`/`--contig-stats`/`--save-model` is set).
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "KIND")]
+    outputs: Vec<OutputKind>,
+    /// In directory mode: compression for per-genome output files (`none`, `gz`, `bz2`, `xz`, `zst`).
+    #[arg(long, value_enum, default_value_t = OutputCompression::None, value_name = "FMT")]
+    output_compression: OutputCompression,
+    /// Write a deterministic TSV summary report (`# key: value` headers + per-genome
+    /// table: genomes processed, flags, and notes; no timestamps or timings). Defaults
+    /// to `<out-dir>/report.tsv` in directory mode.
+    #[arg(long, value_name = "FILE", value_hint = clap::ValueHint::FilePath)]
+    report: Option<PathBuf>,
+    /// Write a deterministic human-readable Markdown summary report (genomes
+    /// processed, flags, and notes; no timestamps or timings). Defaults to
+    /// `<out-dir>/report.md` in directory mode.
+    #[arg(long = "report-md", value_name = "FILE", value_hint = clap::ValueHint::FilePath)]
+    report_md: Option<PathBuf>,
+    /// Write a runtime log (UTC timestamps, command line, paths, elapsed times
+    /// and throughput). Defaults to `<out-dir>/startle-<UTC>.log` in directory mode.
+    #[arg(long, value_name = "FILE", value_hint = clap::ValueHint::FilePath)]
+    log: Option<PathBuf>,
+
     /// Output GFF3 path (`-` for stdout; compressed if named `.gz`, `.bz2`, `.xz` or `.zst`).
-    /// Defaults to stdout if no other output flag is given.
-    #[arg(short = 'o', long = "gff", value_name = "FILE")]
+    /// Defaults to stdout in single-file mode if no other output flag is given;
+    /// in directory mode, overrides the per-genome GFF output directory.
+    #[arg(short = 'o', long = "gff", value_name = "FILE|DIR")]
     gff: Option<PathBuf>,
     /// Output protein translations FASTA (Prodigal-compatible headers; compressed if named `.gz`, `.bz2`, `.xz` or `.zst`).
-    #[arg(short = 'a', long = "faa", visible_alias = "proteins", value_name = "FILE")]
+    /// In directory mode, sets the per-genome FAA output directory.
+    #[arg(short = 'a', long = "faa", visible_alias = "proteins", value_name = "FILE|DIR")]
     faa: Option<PathBuf>,
     /// Output nucleotide CDS FASTA (Prodigal-compatible headers; compressed if named `.gz`, `.bz2`, `.xz` or `.zst`).
-    #[arg(short = 'd', long = "fna", visible_alias = "genes", value_name = "FILE")]
+    /// In directory mode, sets the per-genome FNA output directory.
+    #[arg(short = 'd', long = "fna", visible_alias = "genes", value_name = "FILE|DIR")]
     fna: Option<PathBuf>,
     /// Omit trailing `*` stop characters in protein FASTA (`-a`/`--faa`).
     #[arg(long)]
     no_stop_codon: bool,
     /// In genomics mode on multi-contig inputs: write per-contig fit and
-    /// heterogeneity diagnostics to this TSV file.
-    #[arg(long, value_name = "FILE")]
+    /// heterogeneity diagnostics to this TSV file (or directory in directory mode).
+    #[arg(long, value_name = "FILE|DIR")]
     contig_stats: Option<PathBuf>,
 
     /// Translation table (4, 11 or 25), or `11,4` to choose automatically.
@@ -398,7 +467,7 @@ fn main() -> Result<()> {
         startle::version::require(required)?;
     }
     match cli.command {
-        Command::Predict(args) => run_predict(args, cli.warnings_are_errors),
+        Command::Predict(args) => run_predict(*args, cli.warnings_are_errors),
         Command::Prodigal(args) => run_prodigal(args, cli.warnings_are_errors),
         Command::Bank(args) => run_bank(args),
         Command::Completions { shell } => {
@@ -443,6 +512,27 @@ fn run_predict(args: PredictArgs, warnings_are_errors: bool) -> Result<()> {
         bail!("--contig-stats is only supported in genomics self-training mode");
     }
 
+    let input_path = args.input.as_deref().or(args.positional_input.as_deref());
+    let is_dir = input_path.is_some_and(|p| p != Path::new("-") && p.is_dir());
+    if is_dir {
+        return run_predict_dir(input_path.unwrap(), &args, bank_mode, warnings_are_errors);
+    }
+
+    if args.out_dir.is_some() {
+        bail!("--out-dir can only be used when the input is a directory");
+    }
+    if args.ext.is_some() {
+        bail!("--ext can only be used when the input is a directory");
+    }
+    if !args.outputs.is_empty() {
+        bail!("--outputs can only be used when the input is a directory");
+    }
+    if args.output_compression != OutputCompression::None {
+        bail!("--output-compression can only be used when the input is a directory");
+    }
+
+    let started_utc = format_utc_timestamp(SystemTime::now());
+    let t0 = Instant::now();
     let mut stops = match &args.stops {
         Some(p) => {
             let f = File::open(p).with_context(|| format!("cannot open {}", p.display()))?;
@@ -450,73 +540,20 @@ fn run_predict(args: PredictArgs, warnings_are_errors: bool) -> Result<()> {
         }
         None => None,
     };
-    let input_path = args.input.as_deref().or(args.positional_input.as_deref());
     let contigs = startle::read_fasta_or_stdin(input_path)?;
     let given: Option<Vec<Vec<StopSite>>> =
         stops.as_mut().map(|s| contigs.iter().map(|c| s.remove(&c.id).unwrap_or_default()).collect());
     let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
 
-    let calls = if bank_mode {
-        run_bank_mode(&contigs, &seqs, args.bank.as_deref(), args.meta, args.gc_window, args.adapt_prior, args.closed, args.verbose)?
-    } else if let Some(path) = &args.load_model {
-        let loaded = startle::load_model(path)?;
-        let table = loaded.table;
-        let (prediction, missing) = match given.as_deref() {
-            None => (predict::predict_with_model_closed(&seqs, &loaded, args.closed)?, vec![]),
-            Some(given) => predict::predict_at_stops_with_model(&seqs, given, &loaded)?,
-        };
-        let (genes, scores) = split_scores(prediction.genes);
-        Calls {
-            genes,
-            scores: Some(scores),
-            contig_tables: vec![table; contigs.len()],
-            missing,
-            rounds: vec![],
-            model: None,
-            heterogeneity: None,
-            header_comments: vec![],
-            flags: vec![],
-        }
-    } else {
-        // Default to `-g 11,4` in genomics self-training mode, and `-g 11` for
-        // baselines and oracle-stop mode unless `-g` was explicitly specified.
-        let table = args.table.unwrap_or_else(|| {
-            if args.model.is_baseline() || given.is_some() {
-                Table::Fixed(11)
-            } else {
-                Table::Choose11Or4
-            }
-        });
-        let gopts = predict::GenomicsOptions {
-            check_contigs: !args.no_contig_adapt || args.contig_stats.is_some(),
-            adapt_contigs: !args.no_contig_adapt,
-            closed: args.closed,
-        };
-        run_genomics_mode(args.model, table, &seqs, given.as_deref(), args.max_rounds as usize, gopts, args.verbose)?
+    let bank = if bank_mode { Some(load_bank_for_meta(args.bank.as_deref())?) } else { None };
+    let loaded_model = match &args.load_model {
+        Some(path) => Some(startle::load_model(path)?),
+        None => None,
     };
+    let calls = predict_one(&args, &contigs, &seqs, given.as_deref(), bank.as_ref(), loaded_model.as_ref())?;
 
     if args.verbose {
-        for (i, r) in calls.rounds.iter().enumerate() {
-            log!("startle: {}", describe_round(i + 1, r));
-        }
-        if let Some(het) = &calls.heterogeneity {
-            let n_disc = het.contigs.iter().filter(|c| c.p_discordant > 0.5).count();
-            let n_adapt = het.contigs.iter().filter(|c| c.adapted).count();
-            log!(
-                "startle: heterogeneity: genome_log_bf={:+.1} discordant={n_disc}/{} ({:.1}% of bases, {n_adapt} adapted)",
-                het.genome_log_bf,
-                het.contigs.len(),
-                100.0 * het.discordant_base_share,
-            );
-            for (c, f) in contigs.iter().zip(&het.contigs) {
-                if f.p_discordant > 0.5 {
-                    log!(
-                        "startle: discordant contig={} len={} gc={:.3} genes={} bf_comp={:+.1} bf_coding={:+.1} bf_start={:+.1} log_bf={:+.1} p={:.3} adapted={}",
-                        c.id, f.len, f.gc, f.genes, f.bf_comp, f.bf_coding, f.bf_start, f.log_bf, f.p_discordant, f.adapted
-                    );
-                }
-            }
-        }
+        log_verbose_calls(&contigs, &calls);
     }
 
     let mut flags = all_flags(&contigs, &calls);
@@ -544,20 +581,12 @@ fn run_predict(args: PredictArgs, warnings_are_errors: bool) -> Result<()> {
         || args.faa.is_some()
         || args.fna.is_some()
         || args.contig_stats.is_some()
-        || args.save_model.is_some();
+        || args.save_model.is_some()
+        || args.report.is_some()
+        || args.report_md.is_some()
+        || args.log.is_some();
     if args.gff.is_some() || !any_output {
-        let mut out = startle::create_output(args.gff.as_deref())?;
-        startle::write_gff_header(&mut out, &contigs)?;
-        for note in &calls.header_comments {
-            writeln!(out, "# startle: {note}")?;
-        }
-        for (name, msg) in &flags {
-            writeln!(out, "# startle: flag {name}: {msg}")?;
-        }
-        for (i, c) in contigs.iter().enumerate() {
-            startle::write_gff_genes(&mut out, &c.id, &calls.genes[i], calls.contig_scores(i))?;
-        }
-        out.finish()?;
+        write_predict_gff(args.gff.as_deref(), &contigs, &calls, &flags)?;
     }
 
     if let Some(faa_path) = &args.faa {
@@ -566,6 +595,579 @@ fn run_predict(args: PredictArgs, warnings_are_errors: bool) -> Result<()> {
     if let Some(fna_path) = &args.fna {
         write_fna(fna_path, &contigs, &calls.genes)?;
     }
+
+    if args.report.is_some() || args.report_md.is_some() || args.log.is_some() {
+        let file_name = match input_path {
+            Some(p) if p != Path::new("-") => {
+                p.file_name().and_then(|s| s.to_str()).unwrap_or("unknown").to_string()
+            }
+            _ => "stdin".to_string(),
+        };
+        let genome = if file_name == "stdin" { "stdin".to_string() } else { stem_from_filename(&file_name) };
+        let entry = build_genome_report(genome, file_name, &contigs, &seqs, &calls, &flags, GenomeStatus::Ok);
+        let run_report = RunReport {
+            version: LONG_VERSION.to_string(),
+            mode: predict_mode_label(&args, bank_mode),
+            options: non_default_options(&args, bank_mode, bank.as_ref(), loaded_model.as_ref(), warnings_are_errors),
+            entries: vec![entry],
+        };
+        if let Some(report_path) = &args.report {
+            write_report_tsv_file(report_path, &run_report)?;
+        }
+        if let Some(report_md_path) = &args.report_md {
+            write_report_md_file(report_md_path, &run_report, args.report.as_deref())?;
+        }
+        if let Some(log_path) = &args.log {
+            let elapsed = t0.elapsed().as_secs_f64();
+            let mut log_out = open_output_creating_parents(log_path)?;
+            write_log_header(
+                &mut log_out,
+                &started_utc,
+                input_path,
+                None,
+                args.report.as_deref(),
+                args.report_md.as_deref(),
+                1,
+            )?;
+            write_log_entry(&mut log_out, 1, 1, &run_report.entries[0], elapsed)?;
+            write_log_footer(&mut log_out, &run_report, elapsed)?;
+            log_out.finish()?;
+        }
+    }
+    Ok(())
+}
+
+fn predict_mode_label(args: &PredictArgs, bank_mode: bool) -> String {
+    if bank_mode {
+        "metagenomic".to_string()
+    } else if args.load_model.is_some() {
+        "loaded_model".to_string()
+    } else if args.model.is_baseline() {
+        match args.model {
+            Model::Longest => "baseline:longest".to_string(),
+            Model::Atg => "baseline:atg".to_string(),
+            _ => "baseline".to_string(),
+        }
+    } else {
+        "genomics".to_string()
+    }
+}
+
+/// Non-default options that affect prediction outputs, formatted without any
+/// filenames or directory paths so reports stay bit-for-bit reproducible.
+fn non_default_options(
+    args: &PredictArgs,
+    bank_mode: bool,
+    bank: Option<&TrainedBank>,
+    loaded_model: Option<&TrainedModel>,
+    warnings_are_errors: bool,
+) -> Vec<String> {
+    let mut opts = Vec::new();
+    if bank_mode {
+        if let Some(b) = bank {
+            opts.push(format!("bank=crc32:{:08x}", b.crc32()));
+        }
+        if let Some(gw) = args.gc_window {
+            opts.push(format!("--gc-window {gw}"));
+        }
+        if let Some(ap) = args.adapt_prior {
+            opts.push(format!("--adapt-prior {ap}"));
+        }
+    } else if let Some(m) = loaded_model {
+        opts.push(format!("model=crc32:{:08x}", m.crc32()));
+    } else {
+        if !matches!(args.model, Model::Default)
+            && let Some(pv) = args.model.to_possible_value()
+        {
+            opts.push(format!("--model {}", pv.get_name()));
+        }
+        let default_is_fixed_11 = args.model.is_baseline() || args.stops.is_some();
+        match args.table {
+            Some(Table::Fixed(id)) if !default_is_fixed_11 || id != 11 => {
+                opts.push(format!("-g {id}"));
+            }
+            Some(Table::Choose11Or4) if default_is_fixed_11 => {
+                opts.push("-g 11,4".to_string());
+            }
+            _ => {}
+        }
+        if args.no_contig_adapt {
+            opts.push("--no-contig-adapt".to_string());
+        }
+        if args.max_rounds as usize != predict::DEFAULT_MAX_ROUNDS {
+            opts.push(format!("--max-rounds {}", args.max_rounds));
+        }
+    }
+    if args.stops.is_some() {
+        opts.push("--stops".to_string());
+    }
+    if args.closed {
+        opts.push("--closed".to_string());
+    }
+    if args.no_stop_codon {
+        opts.push("--no-stop-codon".to_string());
+    }
+    if warnings_are_errors {
+        opts.push("--warnings-are-errors".to_string());
+    }
+    opts
+}
+
+fn predict_one(
+    args: &PredictArgs,
+    contigs: &[Contig],
+    seqs: &[&[u8]],
+    given: Option<&[Vec<StopSite>]>,
+    bank: Option<&TrainedBank>,
+    loaded_model: Option<&TrainedModel>,
+) -> Result<Calls> {
+    if let Some(bank) = bank {
+        run_bank_mode(contigs, seqs, bank, args.meta, args.gc_window, args.adapt_prior, args.closed, args.verbose)
+    } else if let Some(loaded) = loaded_model {
+        let table = loaded.table;
+        let (prediction, missing) = match given {
+            None => (predict::predict_with_model_closed(seqs, loaded, args.closed)?, vec![]),
+            Some(given) => predict::predict_at_stops_with_model(seqs, given, loaded)?,
+        };
+        let (genes, scores) = split_scores(prediction.genes);
+        Ok(Calls {
+            genes,
+            scores: Some(scores),
+            contig_tables: vec![table; contigs.len()],
+            missing,
+            rounds: vec![],
+            model: None,
+            heterogeneity: None,
+            header_comments: vec![],
+            flags: vec![],
+        })
+    } else {
+        // Default to `-g 11,4` in genomics self-training mode, and `-g 11` for
+        // baselines and oracle-stop mode unless `-g` was explicitly specified.
+        let table = args.table.unwrap_or_else(|| {
+            if args.model.is_baseline() || given.is_some() {
+                Table::Fixed(11)
+            } else {
+                Table::Choose11Or4
+            }
+        });
+        let gopts = predict::GenomicsOptions {
+            check_contigs: !args.no_contig_adapt || args.contig_stats.is_some(),
+            adapt_contigs: !args.no_contig_adapt,
+            closed: args.closed,
+        };
+        run_genomics_mode(args.model, table, seqs, given, args.max_rounds as usize, gopts, args.verbose)
+    }
+}
+
+fn log_verbose_calls(contigs: &[Contig], calls: &Calls) {
+    for (i, r) in calls.rounds.iter().enumerate() {
+        log!("startle: {}", describe_round(i + 1, r));
+    }
+    if let Some(het) = &calls.heterogeneity {
+        let n_disc = het.contigs.iter().filter(|c| c.p_discordant > 0.5).count();
+        let n_adapt = het.contigs.iter().filter(|c| c.adapted).count();
+        log!(
+            "startle: heterogeneity: genome_log_bf={:+.1} discordant={n_disc}/{} ({:.1}% of bases, {n_adapt} adapted)",
+            het.genome_log_bf,
+            het.contigs.len(),
+            100.0 * het.discordant_base_share,
+        );
+        for (c, f) in contigs.iter().zip(&het.contigs) {
+            if f.p_discordant > 0.5 {
+                log!(
+                    "startle: discordant contig={} len={} gc={:.3} genes={} bf_comp={:+.1} bf_coding={:+.1} bf_start={:+.1} log_bf={:+.1} p={:.3} adapted={}",
+                    c.id, f.len, f.gc, f.genes, f.bf_comp, f.bf_coding, f.bf_start, f.log_bf, f.p_discordant, f.adapted
+                );
+            }
+        }
+    }
+}
+
+fn write_predict_gff(path: Option<&Path>, contigs: &[Contig], calls: &Calls, flags: &[Flag]) -> Result<()> {
+    let mut out = startle::create_output(path)?;
+    startle::write_gff_header(&mut out, contigs)?;
+    for note in &calls.header_comments {
+        writeln!(out, "# startle: {note}")?;
+    }
+    for (name, msg) in flags {
+        writeln!(out, "# startle: flag {name}: {msg}")?;
+    }
+    for (i, c) in contigs.iter().enumerate() {
+        startle::write_gff_genes(&mut out, &c.id, &calls.genes[i], calls.contig_scores(i))?;
+    }
+    out.finish()?;
+    Ok(())
+}
+
+fn build_genome_report(
+    genome: String,
+    file: String,
+    contigs: &[Contig],
+    seqs: &[&[u8]],
+    calls: &Calls,
+    flags: &[Flag],
+    status: GenomeStatus,
+) -> GenomeReport {
+    let bp: usize = contigs.iter().map(|c| c.seq.len()).sum();
+    let genes: usize = calls.genes.iter().map(Vec::len).sum();
+    let tables: Vec<u8> = if contigs.is_empty() {
+        Vec::new()
+    } else {
+        calls.contig_tables.iter().copied().collect::<BTreeSet<_>>().into_iter().collect()
+    };
+    let (warnings, notes, details) = GenomeReport::split_flags(flags);
+    GenomeReport {
+        genome,
+        file,
+        status,
+        contigs: contigs.len(),
+        bp,
+        gc: gc_fraction(contigs),
+        tables,
+        genes,
+        coding_density: startle::coding_density(seqs, &calls.genes),
+        warnings,
+        notes,
+        details,
+    }
+}
+
+fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnings_are_errors: bool) -> Result<()> {
+    if args.stops.is_some() {
+        bail!("--stops cannot be combined with a directory input");
+    }
+    if args.save_model.is_some() && args.model.is_baseline() {
+        bail!("--save-model requires a self-trained coding model");
+    }
+    if !args.outputs.is_empty() && args.out_dir.is_none() {
+        bail!("--outputs requires --out-dir / -O <DIR>");
+    }
+
+    let started_at = SystemTime::now();
+    let started_utc = format_utc_timestamp(started_at);
+    let default_log_name = format!("startle-{}.log", format_utc_filename_timestamp(started_at));
+    let report_path = args.report.clone().or_else(|| args.out_dir.as_ref().map(|d| d.join("report.tsv")));
+    let report_md_path = args.report_md.clone().or_else(|| args.out_dir.as_ref().map(|d| d.join("report.md")));
+    let log_path = args.log.clone().or_else(|| args.out_dir.as_ref().map(|d| d.join(&default_log_name)));
+    let (Some(report_path), Some(report_md_path), Some(log_path)) = (report_path, report_md_path, log_path) else {
+        bail!(
+            "directory input requires --out-dir / -O <DIR> (or explicit --report, --report-md, and --log paths with output directories)"
+        );
+    };
+
+    let explicit_any = args.gff.is_some()
+        || args.faa.is_some()
+        || args.fna.is_some()
+        || args.contig_stats.is_some()
+        || args.save_model.is_some();
+    let default_gff = args.outputs.is_empty() && !explicit_any;
+
+    let gff_dir = args.gff.clone().or_else(|| {
+        if default_gff || args.outputs.contains(&OutputKind::Gff) {
+            args.out_dir.as_ref().map(|d| d.join("gff"))
+        } else {
+            None
+        }
+    });
+    let faa_dir = args.faa.clone().or_else(|| {
+        if args.outputs.contains(&OutputKind::Faa) {
+            args.out_dir.as_ref().map(|d| d.join("faa"))
+        } else {
+            None
+        }
+    });
+    let fna_dir = args.fna.clone().or_else(|| {
+        if args.outputs.contains(&OutputKind::Fna) {
+            args.out_dir.as_ref().map(|d| d.join("fna"))
+        } else {
+            None
+        }
+    });
+    let contig_stats_dir = args.contig_stats.clone();
+    let save_model_dir = args.save_model.clone();
+
+    if gff_dir.is_none() && faa_dir.is_none() && fna_dir.is_none() && contig_stats_dir.is_none() && save_model_dir.is_none() {
+        bail!("directory input requires at least one output directory (--out-dir, -o, -a, -d, --contig-stats, or --save-model)");
+    }
+
+    let entries = discover_fasta_files(input_dir, args.ext.as_deref())?;
+
+    // Load shared resources once before processing any files.
+    let bank = if bank_mode { Some(load_bank_for_meta(args.bank.as_deref())?) } else { None };
+    let loaded_model = match &args.load_model {
+        Some(path) => Some(startle::load_model(path)?),
+        None => None,
+    };
+
+    if let Some(d) = &args.out_dir {
+        std::fs::create_dir_all(d).with_context(|| format!("cannot create output directory {}", d.display()))?;
+    }
+    for dir in [&gff_dir, &faa_dir, &fna_dir, &contig_stats_dir, &save_model_dir].into_iter().flatten() {
+        if dir == Path::new("-") {
+            bail!("directory mode outputs must be directory paths, not `-`");
+        }
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create output directory {}", dir.display()))?;
+    }
+
+    let run_t0 = Instant::now();
+    let mut log_out = open_output_creating_parents(&log_path)?;
+    write_log_header(
+        &mut log_out,
+        &started_utc,
+        Some(input_dir),
+        args.out_dir.as_deref(),
+        Some(&report_path),
+        Some(&report_md_path),
+        entries.len(),
+    )?;
+    log_out.flush()?;
+
+    let comp_suffix = args.output_compression.suffix();
+    let mut report_entries = Vec::with_capacity(entries.len());
+    let total_files = entries.len();
+
+    for (idx, item) in entries.iter().enumerate() {
+        let t0 = Instant::now();
+        let read_res: Result<Vec<Contig>> = match File::open(&item.path) {
+            Ok(file) => startle::read_fasta_from(file, &item.file_name),
+            Err(e) => Err(anyhow::anyhow!("{}: cannot open file ({})", item.file_name, e.kind())),
+        };
+        let contigs = match read_res {
+            Ok(c) => c,
+            Err(e) => {
+                let err_msg = format!("{e:#}");
+                let entry = GenomeReport {
+                    genome: item.stem.clone(),
+                    file: item.file_name.clone(),
+                    status: GenomeStatus::Error,
+                    contigs: 0,
+                    bp: 0,
+                    gc: 0.0,
+                    tables: vec![],
+                    genes: 0,
+                    coding_density: 0.0,
+                    warnings: vec!["read_error".to_string()],
+                    notes: vec![],
+                    details: vec![err_msg.clone()],
+                };
+                if !args.quiet {
+                    log!("startle: error: {}: {err_msg}", item.file_name);
+                }
+                write_log_entry(&mut log_out, idx + 1, total_files, &entry, t0.elapsed().as_secs_f64())?;
+                log_out.flush()?;
+                report_entries.push(entry);
+                continue;
+            }
+        };
+
+        let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
+        let calls = match predict_one(args, &contigs, &seqs, None, bank.as_ref(), loaded_model.as_ref()) {
+            Ok(c) => c,
+            Err(e) => {
+                let err_msg = format!("{}: {e:#}", item.file_name);
+                let entry = GenomeReport {
+                    genome: item.stem.clone(),
+                    file: item.file_name.clone(),
+                    status: GenomeStatus::Error,
+                    contigs: contigs.len(),
+                    bp: contigs.iter().map(|c| c.seq.len()).sum(),
+                    gc: gc_fraction(&contigs),
+                    tables: vec![],
+                    genes: 0,
+                    coding_density: 0.0,
+                    warnings: vec!["predict_error".to_string()],
+                    notes: vec![],
+                    details: vec![err_msg.clone()],
+                };
+                if !args.quiet {
+                    log!("startle: error: {err_msg}");
+                }
+                write_log_entry(&mut log_out, idx + 1, total_files, &entry, t0.elapsed().as_secs_f64())?;
+                log_out.flush()?;
+                report_entries.push(entry);
+                continue;
+            }
+        };
+
+        if args.verbose {
+            log!("startle: [{}] ({}/{})", item.file_name, idx + 1, total_files);
+            log_verbose_calls(&contigs, &calls);
+        }
+
+        let flags = all_flags(&contigs, &calls);
+        let has_warnings = flags.iter().any(|f| !is_note(f));
+        let status = if warnings_are_errors && has_warnings {
+            GenomeStatus::Error
+        } else {
+            GenomeStatus::Ok
+        };
+
+        if !args.quiet {
+            for f in &flags {
+                if is_note(f) {
+                    log!("startle: note: {}: flag {}: {}", item.file_name, f.0, f.1);
+                } else {
+                    log!("startle: warning: {}: flag {}: {}", item.file_name, f.0, f.1);
+                }
+            }
+        }
+
+        if status == GenomeStatus::Ok {
+            if let Some(dir) = &save_model_dir {
+                let mut trained = calls
+                    .model
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("--save-model requires a self-trained coding model"))?;
+                trained.comment = Some(args.model_comment.clone().unwrap_or_else(|| format!("genome={}", item.file_name)));
+                let path = dir.join(format!("{}.model{comp_suffix}", item.stem));
+                startle::save_model(&trained, &path)?;
+            }
+            if let (Some(dir), Some(het)) = (&contig_stats_dir, &calls.heterogeneity) {
+                let path = dir.join(format!("{}.tsv{comp_suffix}", item.stem));
+                write_contig_stats(&path, &contigs, het)?;
+            }
+            if let Some(dir) = &gff_dir {
+                let path = dir.join(format!("{}.gff{comp_suffix}", item.stem));
+                write_predict_gff(Some(&path), &contigs, &calls, &flags)?;
+            }
+            if let Some(dir) = &faa_dir {
+                let path = dir.join(format!("{}.faa{comp_suffix}", item.stem));
+                write_faa(&path, &contigs, &calls.genes, &calls.contig_tables, !args.no_stop_codon)?;
+            }
+            if let Some(dir) = &fna_dir {
+                let path = dir.join(format!("{}.fna{comp_suffix}", item.stem));
+                write_fna(&path, &contigs, &calls.genes)?;
+            }
+        }
+
+        let entry = build_genome_report(item.stem.clone(), item.file_name.clone(), &contigs, &seqs, &calls, &flags, status);
+        write_log_entry(&mut log_out, idx + 1, total_files, &entry, t0.elapsed().as_secs_f64())?;
+        log_out.flush()?;
+        report_entries.push(entry);
+    }
+
+    let run_report = RunReport {
+        version: LONG_VERSION.to_string(),
+        mode: predict_mode_label(args, bank_mode),
+        options: non_default_options(args, bank_mode, bank.as_ref(), loaded_model.as_ref(), warnings_are_errors),
+        entries: report_entries,
+    };
+    write_report_tsv_file(&report_path, &run_report)?;
+    write_report_md_file(&report_md_path, &run_report, Some(&report_path))?;
+
+    let total_elapsed = run_t0.elapsed().as_secs_f64();
+    write_log_footer(&mut log_out, &run_report, total_elapsed)?;
+    log_out.finish()?;
+
+    let summary = run_report.summary();
+    if summary.genomes_failed > 0 {
+        bail!(
+            "{} of {} input files failed (see {})",
+            summary.genomes_failed,
+            summary.genomes_total,
+            report_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn open_output_creating_parents(path: &Path) -> Result<startle::Output> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).with_context(|| format!("cannot create directory {}", parent.display()))?;
+    }
+    startle::create_output(Some(path))
+}
+
+fn write_report_tsv_file(path: &Path, report: &RunReport) -> Result<()> {
+    let mut out = open_output_creating_parents(path)?;
+    report.write_tsv(&mut out)?;
+    out.finish()?;
+    Ok(())
+}
+
+fn write_report_md_file(path: &Path, report: &RunReport, tsv_path: Option<&Path>) -> Result<()> {
+    let mut out = open_output_creating_parents(path)?;
+    let tsv_name = tsv_path.and_then(|p| if p == Path::new("-") { None } else { p.file_name()?.to_str() });
+    report.write_markdown(&mut out, tsv_name)?;
+    out.finish()?;
+    Ok(())
+}
+
+fn write_log_header<W: Write>(
+    out: &mut W,
+    started_utc: &str,
+    input: Option<&Path>,
+    out_dir: Option<&Path>,
+    report_tsv: Option<&Path>,
+    report_md: Option<&Path>,
+    n_files: usize,
+) -> Result<()> {
+    writeln!(out, "# startle runtime log (non-reproducible: contains timestamps, paths, and timings)")?;
+    writeln!(out, "started_utc: {started_utc}")?;
+    writeln!(out, "version: {LONG_VERSION}")?;
+    let cmd: Vec<String> = std::env::args().collect();
+    writeln!(out, "command: {}", cmd.join(" "))?;
+    writeln!(out, "input: {}", input.map_or_else(|| "stdin".to_string(), |p| p.display().to_string()))?;
+    if let Some(d) = out_dir {
+        writeln!(out, "out_dir: {}", d.display())?;
+    }
+    if let Some(r) = report_tsv {
+        writeln!(out, "report_tsv: {}", r.display())?;
+    }
+    if let Some(r) = report_md {
+        writeln!(out, "report_md: {}", r.display())?;
+    }
+    writeln!(out, "files: {n_files}")?;
+    Ok(())
+}
+
+fn write_log_entry<W: Write>(
+    out: &mut W,
+    index: usize,
+    total: usize,
+    entry: &GenomeReport,
+    elapsed_s: f64,
+) -> Result<()> {
+    let rate_mbs = if elapsed_s > 0.0 { (entry.bp as f64 / 1e6) / elapsed_s } else { 0.0 };
+    let warn_str = if entry.warnings.is_empty() { "-".to_string() } else { entry.warnings.join(",") };
+    let note_str = if entry.notes.is_empty() { "-".to_string() } else { entry.notes.join(",") };
+    writeln!(
+        out,
+        "[{index}/{total}] {} status={} contigs={} bp={} genes={} table={} elapsed={elapsed_s:.3}s rate={rate_mbs:.2}Mb/s warnings={warn_str} notes={note_str}",
+        entry.file,
+        entry.status.as_str(),
+        entry.contigs,
+        entry.bp,
+        entry.genes,
+        entry.table_label(),
+    )?;
+    for d in &entry.details {
+        writeln!(out, "  detail: {d}")?;
+    }
+    Ok(())
+}
+
+fn write_log_footer<W: Write>(out: &mut W, report: &RunReport, total_elapsed_s: f64) -> Result<()> {
+    let s = report.summary();
+    let rate_mbs = if total_elapsed_s > 0.0 { (s.total_bp as f64 / 1e6) / total_elapsed_s } else { 0.0 };
+    writeln!(out, "finished_utc: {}", format_utc_timestamp(SystemTime::now()))?;
+    writeln!(out, "total_elapsed: {total_elapsed_s:.3}s")?;
+    writeln!(out, "total_rate: {rate_mbs:.2}Mb/s")?;
+    writeln!(
+        out,
+        "summary: total={} ok={} failed={} with_warnings={} with_notes={} contigs={} bp={} genes={}",
+        s.genomes_total,
+        s.genomes_ok,
+        s.genomes_failed,
+        s.genomes_with_warnings,
+        s.genomes_with_notes,
+        s.total_contigs,
+        s.total_bp,
+        s.total_genes,
+    )?;
     Ok(())
 }
 
@@ -593,7 +1195,8 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
     let mut to_save: Option<(&Path, TrainedModel)> = None;
     let (calls, run_type) = match args.mode {
         ProdigalMode::Meta => {
-            let calls = run_bank_mode(&contigs, &seqs, args.bank.as_deref(), true, None, None, args.closed, false)?;
+            let bank = load_bank_for_meta(args.bank.as_deref())?;
+            let calls = run_bank_mode(&contigs, &seqs, &bank, true, None, None, args.closed, false)?;
             (calls, "Metagenomic")
         }
         ProdigalMode::Single => {
@@ -939,14 +1542,13 @@ fn load_bank_for_meta(bank_opt: Option<&Path>) -> Result<TrainedBank> {
 fn run_bank_mode(
     contigs: &[Contig],
     seqs: &[&[u8]],
-    bank_opt: Option<&Path>,
+    bank: &TrainedBank,
     use_meta_defaults: bool,
     gc_window: Option<f64>,
     adapt_prior: Option<f64>,
     closed: bool,
     verbose: bool,
 ) -> Result<Calls> {
-    let bank = load_bank_for_meta(bank_opt)?;
     let defaults = if use_meta_defaults {
         predict::BankOptions::meta_default()
     } else {
@@ -965,7 +1567,7 @@ fn run_bank_mode(
         adapt_rounds: defaults.adapt_rounds,
         closed,
     };
-    let (pred_genes, choices) = predict::predict_with_bank(seqs, &bank, opts)?;
+    let (pred_genes, choices) = predict::predict_with_bank(seqs, bank, opts)?;
     if verbose {
         for (c, ch) in contigs.iter().zip(&choices) {
             log!(

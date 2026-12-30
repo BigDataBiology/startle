@@ -3,6 +3,15 @@
 Changes that matter to users, newest first. How the model developed before the
 first release is in `docs/model-history.md`.
 
+## 0.2.0 (unreleased)
+
+- Directory mode in `startle predict` (`-i`/`--input-dir <DIR>` with `-O`/`--out-dir <DIR>`):
+  processes every FASTA file in a directory (optional `-x`/`--ext`, `--outputs`,
+  `--output-compression`), writes per-genome outputs, bit-for-bit reproducible
+  summary reports (`report.tsv` / `--report` and human-readable `report.md` /
+  `--report-md`) with genome counts, flags, and notes, and a separate timestamped
+  runtime log (`startle-<UTC>.log` / `--log`) with timestamps and timings.
+
 ## 0.1.0 (2026-12-30)
 
 First public release, as an early beta.

@@ -407,7 +407,22 @@ impl TrainedModel {
     /// including an IEEE CRC32 checksum over all non-comment lines.
     pub fn to_writer<W: Write>(&self, w: &mut W) -> Result<()> {
         let mut cw = CrcWriter::new(w);
-        let w = &mut cw;
+        self.write_body(&mut cw)?;
+        let sum = cw.finish_crc();
+        let inner = cw.into_inner();
+        writeln!(inner, "checksum crc32:{sum:08x}")?;
+        writeln!(inner, "end")?;
+        Ok(())
+    }
+
+    /// Compute the IEEE CRC32 checksum of this model (excluding `comment` lines).
+    pub fn crc32(&self) -> u32 {
+        let mut cw = CrcWriter::new(std::io::sink());
+        let _ = self.write_body(&mut cw);
+        cw.finish_crc()
+    }
+
+    fn write_body<W: Write>(&self, w: &mut W) -> Result<()> {
         writeln!(w, "{HEADER}")?;
         if let Some(c) = &self.comment {
             write_comment(w, c)?;
@@ -514,10 +529,6 @@ impl TrainedModel {
                 eb.hexamer_transitions, eb.starts_genes, eb.context_genes, eb.structure_genes
             )?;
         }
-        let sum = cw.finish_crc();
-        let inner = cw.into_inner();
-        writeln!(inner, "checksum crc32:{sum:08x}")?;
-        writeln!(inner, "end")?;
         Ok(())
     }
 
