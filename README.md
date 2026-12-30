@@ -56,7 +56,7 @@ macro-average across 9 fragment lengths `500 bp..200 kb`):
 |---|---|---:|---:|---:|---:|
 | **Whole genome** | `pyrodigal -p single` | 96.89% | 94.87% | 93.73% | ~2.2 Mb/s |
 | | **`startle predict`** | **97.22%** | **95.41%** | **96.16%** | **~8.7 Mb/s** |
-| **Metagenomic** *(held-out)* | `pyrodigal -p meta` | 96.08% | 93.64% | 92.90% | 0.83 Mb/s |
+| **Metagenomic** *(held-out)* | `pyrodigal -p meta` | 96.08% | 93.64% | 92.90% | 0.91 Mb/s |
 | | **`startle --meta` (`k=75`)** | **96.87%** | **95.11%** | **95.20%** | **4.92 Mb/s** |
 
 ## Documentation

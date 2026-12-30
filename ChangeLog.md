@@ -3,7 +3,7 @@
 Changes that matter to users, newest first. How the model developed before the
 first release is in `docs/model-history.md`.
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-30)
 
 First public release, as an early beta.
 

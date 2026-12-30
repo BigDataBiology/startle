@@ -2,6 +2,8 @@ cff-version: 1.2.0
 message: "If you use startle, please cite it as below, with the version you used."
 type: software
 title: "startle: a gene predictor for microbial genomes"
+version: 0.1.0
+date-released: 2026-12-30
 authors:
   - family-names: Coelho
     given-names: Luis Pedro

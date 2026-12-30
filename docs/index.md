@@ -58,8 +58,8 @@ training; macro-average across 9 fragment lengths from `500 bp` to `200 kb`):
 |---|---|---:|---:|---:|---:|---:|---:|
 | **Whole genome** | `pyrodigal -p single` | 97.93% | 95.87% | 96.89% | 94.87% | 93.73% | ~2.2 Mb/s |
 | | **`startle predict`** | 97.52% | **96.92%** | **97.22%** | **95.41%** | **96.16%** | **~8.7 Mb/s** |
-| **Metagenomic** *(held-out)* | `pyrodigal -p meta` | 97.53% | 94.68% | 96.08% | 93.64% | 92.90% | 0.83 Mb/s |
-| | **`startle --meta` (`k=75`)** | 97.41% | **96.35%** | **96.87%** | **95.11%** | **95.20%** | **4.92 Mb/s** |
+| **Metagenomic** *(held-out)* | `pyrodigal -p meta` | 97.53% | 94.68% | 96.08% | 93.64% | 92.90% | 0.91 Mb/s |
+| | **`startle --meta` (`k=75`)** | 97.40% | **96.35%** | **96.87%** | **95.11%** | **95.20%** | **4.92 Mb/s** |
 
 ## Current Limitations (v0.1)
 
