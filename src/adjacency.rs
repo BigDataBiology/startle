@@ -1,4 +1,4 @@
-//! Interactions between consecutive genes (β; roadmap Phase 4), and the
+//! Interactions between consecutive genes (β; model history, Phase 4), and the
 //! chain decoder that uses them.
 //!
 //! The α-only decoder ([`crate::predict::decode`]) has hard interactions only:

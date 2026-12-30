@@ -1,4 +1,4 @@
-//! Trivial baselines (roadmap Phase 2): the floor any real model has to beat.
+//! Trivial baselines (model history, Phase 2): the floor any real model has to beat.
 //!
 //! Each ORF gets one start by a fixed rule ([`StartRule`]); genes shorter than
 //! [`MIN_GENE_LEN`] are dropped; overlaps are then resolved greedily, longest

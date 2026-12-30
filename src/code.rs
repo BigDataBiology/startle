@@ -7,7 +7,7 @@
 use anyhow::{Result, bail};
 
 /// Canonical start codons. Non-canonical ones (CTG, ATT, ...) are left for
-/// later (roadmap Phase 5).
+/// later (roadmap, "Model").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartCodon {
     Atg,

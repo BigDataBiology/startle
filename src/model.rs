@@ -1,5 +1,5 @@
 //! Export and import of trained startle models as additive sufficient
-//! statistics (roadmap, "Metagenomic mode").
+//! statistics (model history, "Metagenomic mode").
 //!
 //! Storing counts rather than log-ratios lets a saved model be:
 //! - re-applied verbatim to new sequences (e.g. metagenomic fragments);

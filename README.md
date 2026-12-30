@@ -17,7 +17,7 @@ and Intel) are on the
 [GitHub Releases page](https://github.com/BigDataBiology/startle/releases).
 
 To build from source (requires Rust ≥ 1.92; recent compilers run substantially
-faster):
+faster; for `--meta`, see [model banks](docs/install.md#metagenomic-model-bank)):
 
 ```bash
 cargo build --release      # binary at target/release/startle
@@ -49,7 +49,7 @@ Plain, `.gz`, `.bz2`, `.xz`, and `.zst` inputs and outputs are handled natively.
 Evaluated in
 [startle-benchmarks](https://github.com/BigDataBiology/startle-benchmarks) on
 23 diverse reference genomes and on out-of-family held-out metagenomic
-fragments (all 22 benchmark GTDB families excluded from bank training;
+fragments (the GTDB families of all 23 genomes excluded from bank training;
 macro-average across 9 fragment lengths `500 bp..200 kb`):
 
 | Mode | Method | 3′ F1 | Verified starts | Silver starts | Single-thread speed |
@@ -70,7 +70,17 @@ lives in [`docs/`](docs/index.md) and is configured for Read the Docs
 - [Install & shell completions](docs/install.md)
 - [Usage, flags & Prodigal compatibility](docs/usage.md)
 - [Metagenomic model banks](docs/banks.md)
-- [Design notes](docs/design-notes.md) and [development roadmap](docs/roadmap.md)
+- [Design notes](docs/design-notes.md): how the model works
+
+For development: [goals](GOALS.md), [roadmap](docs/roadmap.md),
+[model history](docs/model-history.md) (what was tried, with results) and
+[ChangeLog](ChangeLog.md).
+
+## Citation
+
+There is no paper yet. Please cite this repository (see
+[CITATION.cff](CITATION.cff)) and give the version, as printed by
+`startle --version`.
 
 ## License
 

@@ -14,7 +14,7 @@
 startle predict genome.fna.gz -o genes.gff -a proteins.faa -d genes.fna
 
 # Metagenomic contigs
-startle predict --meta --bank models.bank.gz -i contigs.fna.gz -o genes.gff -a proteins.faa
+startle predict --meta contigs.fna.gz -o genes.gff -a proteins.faa
 ```
 
 | Option | Meaning |
@@ -25,7 +25,7 @@ startle predict --meta --bank models.bank.gz -i contigs.fna.gz -o genes.gff -a p
 | `-d`, `--fna`, `--genes` | Output nucleotide CDS FASTA with Prodigal-compatible headers (compressed by extension) |
 | `--no-stop-codon` | Omit trailing `*` stop characters in protein FASTA (`-a`/`--faa`) |
 | `-g`, `--table` | Translation table: `11`, `4`, `25`, or `11,4` (defaults to `11,4` in genomics mode, `11` for baselines/`--stops`) |
-| `--meta` | Metagenomic mode: per-contig bank selection and Empirical Bayes MAP-EM adaptation using `--bank` or `STARTLE_BANK` |
+| `--meta` | Metagenomic mode: per-contig bank selection and Empirical Bayes MAP-EM adaptation, with the bank from `--bank`, else `STARTLE_BANK`, else the one embedded in the release binaries |
 | `--bank`, `--load-bank` | Metagenomic model bank file (`startle-bank v1`, optionally compressed) |
 | `--gc-window`, `--bank-gc-window` | Override the GC pre-filter window (defaults to the bank's `gc_window` header, or `0.12` under `--meta`; always retains the closest model per table) |
 | `--adapt-prior` | Override MAP-EM prior strength in effective genes (`0` disables adaptation; omitted under `--meta` uses each bank model's Empirical Bayes prior) |
@@ -49,7 +49,7 @@ Accepts Prodigal's flags (`-i`, `-o`, `-a`, `-d`, `-f gbk|gff|sco` [default `gbk
 A symlink named `prodigal` pointing to `startle` dispatches to `startle prodigal`. Note the intentional differences:
 
 - `-v` prints `startle <version>` and outputs identify `startle`: tools that explicitly check for Prodigal's version string (such as Prokka) will refuse to run.
-- `-p meta` requires a model bank (`--load-bank` or `STARTLE_BANK`).
+- `-p meta` uses startle's own model bank: `--load-bank`, else `STARTLE_BANK`, else the one embedded in the release binaries.
 - `score` is startle's own log-likelihood ratio (different scale from Prodigal's). Calibrated `conf`, partial scores (`cscore`, `sscore`, ...), RBS motif strings, and `-s` are not emitted.
 
 ## Output Formats & Gene Scores

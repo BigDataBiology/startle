@@ -1,92 +1,85 @@
-# Start-site selection as optimization: design notes
+# Design notes
 
-*Summary of a design discussion, 2026-12-09.*
+How startle's model works, why it is built this way, and how it differs from
+Prodigal's.
 
-## The proposal
+## The model
 
-Find optimal translation start sites in microbial genomes by solving
+A candidate gene is a (start, stop) pair. startle gives each candidate a score α, a
+log-likelihood ratio of "gene" against "not a gene", and each pair of neighbouring
+genes a score β, and finds the set of genes with the highest total, exactly, by
+dynamic programming. Every parameter is learned from the genome itself.
 
-```
-max  Σ_i α_i x_i  +  Σ_{i,j} β_ij x_i x_j      s.t.  x_i ∈ {0, 1}
-```
+α adds up:
 
-- `x_i`: whether candidate start site *i* is used.
-- `α_i`: per-candidate score from features such as RBS strength, codon usage
-  and upstream regulatory elements, combined as a weighted sum
-  (`α_i = Σ_k w_k f_ik`).
-- `β_ij`: interactions between candidates (overlapping ORFs, distance between
-  genes, …).
-- α, β learned from data and/or by EM-style iterative self-training, as
-  Prodigal does.
+- **Coding potential**: a first-order Markov chain on codons, against a background
+  of all six frames. A second, *stop-free* class covers genes of unusual
+  composition, such as horizontally transferred ones: it asks only how unlikely
+  the ORF's length without a stop is, given its own dinucleotides. The share of the
+  two classes is learned.
+- **Start codon**: how often ATG, GTG and TTG start genes, against how often they
+  occur as the other candidate starts of the same ORFs.
+- **Start context**: the 30 bp before the start codon and the 15 bp after it, base
+  by base, against the same positions at the other candidates. The upstream part is a mixture
+  of two learned classes, so a genome can have both Shine-Dalgarno and leaderless
+  genes without a fixed motif.
+- **Stop codon** and **gene length** (log-normal), as learned from the genes. A
+  gene cut by a contig edge scores the probability of being at least as long as
+  what is visible.
+- **A gene prior** and a term for the intergenic bases the gene replaces, from the
+  genome's own gene density.
 
-## Assessment
+β scores the distance between neighbours for each arrangement (same strand,
+convergent, divergent): the sharp preference for 1 and 4 bp overlaps on the same
+strand, the spacing within operons, and long overlaps through a learned
+distribution of overlap lengths. Bases shared by two genes count once.
 
-The objective is a pairwise Markov random field / binary quadratic program
-(QUBO), with the MAP assignment as the prediction. The α/β split is sound, but
-the general QUBO framing has problems:
+**Training** is hard EM: call genes, learn the parameters from the calls, repeat
+until nothing changes (at most 20 rounds; usually fewer). Some details matter:
 
-1. **It throws away the 1D structure.** General QUBO is NP-hard. Overlap
-   avoidance alone (β = −∞ on conflicts) is maximum-weight independent set.
-   ORFs are intervals on a line, though, so the conflict graph is roughly an
-   interval graph, and the problem is solved exactly in linear time by dynamic
-   programming. That is essentially what Prodigal does.
+- The first call comes from a universal score of codon-position composition, not
+  from the longest ORFs, which in GC-rich genomes can lie on the wrong strand.
+- The coding model is trained on the first call's genes in every round, as well
+  as on the current call. Otherwise it narrows to the typical genes, round after
+  round, and loses the others.
+- Start features are learned only from genes whose start is a clear choice, and
+  the rival starts upstream and downstream of it count equally.
 
-2. **Pairwise terms can't express "adjacent gene" interactions.** The most
-   informative interactions are between *consecutive* genes: intergenic
-   distance (operons), allowed 3′/5′ overlaps, translational coupling
-   (ATGA/TAATG). Whether A and B are consecutive depends on whether any gene C
-   between them is selected, which is a higher-order condition. A fixed
-   `β_AB` would fire even with C in between and double-count. A chain DP
-   handles this naturally.
+**Several contigs** are trained together. Contigs that do not match the rest
+(plasmids, contamination) are then left out of the training and get parameters
+of their own, shrunk towards the genome's.
 
-3. **Missing constraints and scoring details.**
-   - Need "at most one start per stop codon" (one-hot per ORF group).
-     Encoding it as a large negative β makes the problem harder to optimize.
-   - `α_i` must include the coding potential of the whole stretch from *i* to
-     the stop, not just start-site features. It should be a log-likelihood
-     ratio, so that weak candidates score below zero and drop out.
-   - A dense β is infeasible: there are about 10⁵–10⁶ candidate starts per
-     5 Mb genome. Once β is sparse and local, the problem is back to a 1D
-     structure.
+**Short contigs** (`--meta`) cannot train a model. Each takes the bank model under
+which its whole sequence is most likely, and adapts it to its own genes, as far as
+the variation within that model's cluster allows (see [Model banks](banks.md)).
 
-4. **Learning.**
-   - Avoid user-defined weights: fixed weights are fragile across genomes with
-     different GC content and RBS usage. Prodigal's main advantage is
-     re-learning its weights for each genome.
-   - "Ala Prodigal" is *hard* EM (Viterbi training): call genes, re-estimate
-     parameters from those calls, call again. That works with any exact MAP
-     solver.
-   - *Soft* EM, CRF likelihood training and per-start posterior confidence
-     need marginals. These are intractable for a general pairwise MRF but
-     exact via forward–backward on a chain or semi-Markov structure.
-   - Supervised training should use experimentally verified starts, never
-     RefSeq starts: those mostly come from Prodigal or GeneMarkS-2, which makes
-     the evaluation circular.
+**The translation table** is chosen from whether coding continues past TGA (see
+[Usage](usage.md#automatic-translation-table-selection-g-114)).
 
-5. **Where the gains probably are.** Remaining start errors come mostly from
-   weak *features*, not from the optimizer: high-GC genomes, non-Shine-Dalgarno
-   or leaderless translation (Bacteroidetes, Cyanobacteria, archaea). Improving
-   α likely matters more than the form of β.
+## Why a chain and not a general optimization
 
-### Recommendation
+The first idea was a general quadratic problem over candidate starts. A chain over
+genes is better:
 
-Keep the α + β idea, but frame it as a **semi-Markov CRF / weighted interval
-scheduling** problem:
+- It keeps the one-dimensional structure. The general problem is NP-hard; the
+  chain is solved exactly in near-linear time.
+- "Neighbouring" depends on whether a gene in between is called, which fixed
+  pairwise terms cannot express.
+- One start per stop comes for free, and α can hold the coding evidence of the
+  whole gene, not only of its start.
+- Posteriors would be exact too, by the forward–backward algorithm.
 
-- each node is a (start, stop) pair, scored by α;
-- each edge links consecutive genes, scored by β (distance, overlap, strand
-  configuration).
-
-This gives exact linear-time decoding, posteriors and principled EM, and has
-Prodigal as a special case. Genuine 3-gene terms would make it a second-order
-chain, still exact by DP. Use a general QUBO (ILP, Lagrangian relaxation around
-the DP) only if a genuinely non-local interaction turns out to matter.
+Start errors come mostly from weak features, not from the optimizer: GC-rich
+genomes, and genes without a Shine-Dalgarno site. So most of the work went into α.
+Weights are learned for each genome, not fixed, as fixed ones are fragile across GC
+content and initiation signals. Annotated starts are never used as truth: most of
+them come from other gene finders.
 
 ## Reformulations: same problem or a different one?
 
-*Added 2026-12-15.*
-
-Going from the original sum to "MRF" to "chain DP" involves three distinct
+The aim in `GOALS.md` is a sum of scores of candidate starts and of pairs of them,
+`max Σ α_i x_i + Σ β_ij x_i x_j` over binary `x`. This is a quadratic binary
+problem (QUBO). Going from that sum to "MRF" to "chain DP" involves three distinct
 steps. Only some of them preserve the objective.
 
 ### Hard and soft β
@@ -183,14 +176,12 @@ GitHub).
 - Genes are coupled indirectly through shared parameters in self-training, but
   not within one decoding pass.
 
-So Prodigal is effectively a first-order chain over genes with heuristics. A
-model with exact DP and *learned* pairwise β either matches it or improves on
-it, which makes the comparison a clean ablation.
+So Prodigal is effectively a first-order chain over genes with heuristics;
+startle's is a first-order chain with exact DP and *learned* β.
 
 ### The "f r r" triple overlap
 
-*Added 2026-12-15. Checked against `dprog.c` on the `GoogleImport` branch;
-read, not run.*
+*From `dprog.c` on the `GoogleImport` branch; read, not run.*
 
 The case covers a forward gene F, then reverse genes R1 and R2:
 
@@ -232,17 +223,13 @@ first-order chain checks adjacent pairs only, so it never checks:
   second-order constraint.
 
 Both require the middle gene to be almost fully covered by its neighbours,
-which is rare and biologically implausible. Options:
-
-1. Carry the rightmost covered coordinate in the DP state, a narrow form of
-   second order.
-2. Require each gene's overlaps to sum to less than its length, and flag
-   violations.
-3. Ignore it and post-filter. This is probably fine for a first version.
+which is rare and biologically implausible. startle ignores it. If it mattered,
+the rightmost covered coordinate could be carried in the DP state, a narrow form
+of second order.
 
 ## Prodigal's length and short-gene terms
 
-*Added 2026-12-18. Read in Prodigal's source (`node.c`, the `GoogleImport`
+*Read in Prodigal's source (`node.c`, the `GoogleImport`
 branch on GitHub) and the paper (Hyatt et al. 2010, which describes
 v1.20); not run.*
 
@@ -265,92 +252,7 @@ v1.20); not run.*
 - All these rules and constants were set by trial and error on ~13 curated
   genomes (plus > 100 from GenBank), the test genomes included.
 
-startle has none of these terms: only a 90 bp minimum and a score above 0,
-plus the gene length prior of `--model coding-start-context-mix-length`.
-Any length term must not count twice the stop-free evidence that startle's
-coding score already has (its background chain emits stops, the coding
-chain none).
-
-## Benchmarks
-
-*These were the first ideas (2026-12-09). The benchmark as built, with its
-datasets and metrics, is in startle-benchmarks (`PLAN.md`).*
-
-### 1. Gold standard: experimentally verified starts
-
-- **E. coli K-12, EcoGene-verified starts**: about 900 genes with N-terminal
-  protein sequencing. EcoGene is offline; copies are in later papers'
-  supplementary data.
-- **Verified-start genomes used by GeneMarkS-2 / StartLink** (Borodovsky lab).
-  From memory, to be checked against their supplements: E. coli,
-  *M. tuberculosis*, *Roseobacter denitrificans*, *Halobacterium salinarum*,
-  *Natronomonas pharaonis*, *Aeropyrum pernix*, possibly *Synechocystis* and
-  *Deinococcus deserti*. The set is valuable because it mixes SD, weak-SD and
-  leaderless genomes.
-- **Ribo-seq with initiation-stalling drugs** (retapamulin, Onc112): maps start
-  sites genome-wide, including internal and alternative starts. Larger than
-  N-terminal sequencing, but noisier.
-- **N-terminomics / proteogenomics** datasets (TAILS, COFRADIC-style).
-
-Caveat: N-terminal sequencing favors highly expressed proteins with strong
-RBSs, i.e. the easier starts.
-
-### 2. Silver standard at scale
-
-- **StartLink / StartLink+**: starts inferred from multiple alignments of
-  homologs. StartLink+ keeps genes where StartLink and GeneMarkS-2 agree,
-  reported as about 98–99% accurate on the verified sets. This gives thousands
-  of genomes across phyla and GC content.
-- Biased toward genes with homologs, and part of the signal comes from a
-  competing tool, so use it for stratified analysis rather than as the main
-  number.
-
-### 3. Gene-level (3′ end) agreement with RefSeq
-
-Stop-codon agreement is reliable even though RefSeq starts are not. Use RefSeq
-to measure gene detection, not start accuracy.
-
-### 4. Stress tests
-
-- **GC content**: high-GC genomes have more candidate starts and longer ORFs,
-  and start accuracy drops there.
-- **Translation-initiation mode**: Bacteroidetes (non-SD), Cyanobacteria
-  (weak SD), archaea (leaderless).
-- **Fragmented input**: simulated metagenomic contigs of 500 bp–5 kb, where
-  per-genome training is weak.
-- **False positives**: shuffled genomes that preserve codon composition.
-
-### Protocol
-
-- **Metrics**
-  - Start accuracy conditional on the stop being correct.
-  - Signed offset of wrong starts (upstream vs. downstream, in codons).
-  - 3′ sensitivity and specificity, reported separately.
-  - Calibration of posteriors, if computed.
-- **Baselines**
-  - Prodigal, via pyrodigal (Python bindings, same results).
-  - GeneMarkS-2 (license terms may restrict use).
-  - Balrog.
-  - An **α-only** ablation (independent argmax per gene).
-- **Splits**: if α/β are learned with supervision, hold out whole genomes,
-  ideally whole phyla. Splitting by gene leaks per-genome RBS and codon
-  statistics.
-
-## Proposed first experiment
-
-Isolate start selection from gene calling:
-
-1. Fix stop codons from a reference with verified starts (E. coli first, then
-   the archaeal sets).
-2. For each gene, list candidate starts (ATG/GTG/TTG) back to the previous
-   in-frame stop.
-3. Compare:
-   - **(a) α only**: independent argmax per gene;
-   - **(b) α + β**: exact DP over neighboring genes, with β for overlap and
-     distance;
-   - **(c) Prodigal** (pyrodigal, default settings).
-4. Report start accuracy stratified by GC content and RBS class.
-
-If (a) ≈ (b), the interaction term isn't worth its complexity and the effort
-should go into α. If (b) clearly beats (a), there is evidence for the pairwise
-model and a baseline to extend.
+startle has none of these rules: only a 90 bp minimum, a score above 0, and the
+learned length distribution. Its coding score already holds the evidence of a long
+stretch without a stop, so a length factor like Prodigal's would count it twice;
+the stop-free class (above) does the work of Prodigal's floor.

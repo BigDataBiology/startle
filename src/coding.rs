@@ -1,4 +1,4 @@
-//! Coding potential (roadmap Phase 3, step 1): a log-likelihood ratio,
+//! Coding potential (model history, Phase 3, step 1): a log-likelihood ratio,
 //! coding against background, of a first-order Markov chain on codons.
 //!
 //! Both models are learned from hexamer (dicodon) counts: the coding model

@@ -19,7 +19,7 @@ running several times faster.
 # Single genome or MAG (automatic table 11/4 detection & multi-contig adaptation)
 startle predict genome.fna.gz -o genes.gff -a proteins.faa -d genes.fna
 
-# Metagenomic contigs (requires a model bank; embedded in release binaries)
+# Metagenomic contigs (with the model bank embedded in the release binaries)
 startle predict --meta contigs.fna.gz -o genes.gff -a proteins.faa
 
 # Prodigal-compatible CLI & output formats
@@ -51,7 +51,7 @@ startle prodigal -i genome.fna -a proteins.faa -f gff -o genes.gff -q
 Evaluated in [startle-benchmarks](https://github.com/BigDataBiology/startle-benchmarks)
 against `pyrodigal` on 23 diverse reference genomes (with experimentally
 verified and evolutionary "silver" start sites) and on out-of-family held-out
-metagenomic fragments (all 22 benchmark GTDB families excluded from bank
+metagenomic fragments (the GTDB families of all 23 genomes excluded from bank
 training; macro-average across 9 fragment lengths from `500 bp` to `200 kb`):
 
 | Mode | Method | 3′ Sens | 3′ Prec | 3′ F1 | Verified starts | Silver starts | Single-thread speed |
@@ -66,7 +66,7 @@ training; macro-average across 9 fragment lengths from `500 bp` to `200 kb`):
 - **Single-threaded**: `startle` does not yet parallelize across contigs
   internally (though single-threaded throughput is already 4–6× faster than
   `pyrodigal`).
-- **No automatic `--meta` fallback on tiny inputs**: genomics mode flags inputs
+- **No automatic `--meta` fallback on tiny inputs**: genome mode flags inputs
   that are too short to self-train (`weak_coding_model`); pass `--meta`
   explicitly for short contigs or metagenomes.
 - **Uncalibrated gene scores**: GFF column 6 is a raw log-likelihood ratio in

@@ -1,0 +1,26 @@
+# ChangeLog
+
+Changes that matter to users, newest first. How the model developed before the
+first release is in `docs/model-history.md`.
+
+## 0.1.0 (unreleased)
+
+First public release, as an early beta.
+
+- `startle predict`: genes of single genomes and MAGs, with a model trained on the
+  genome itself. Writes GFF3 with gene scores, proteins and gene sequences.
+- `--meta`: genes of metagenomic contigs, with a bank of 75 pre-trained models
+  (from GlobDB r232; <https://doi.org/10.5281/zenodo.25732372>) embedded in the
+  release binaries. Builds from source can embed it with `STARTLE_EMBED_BANK`.
+- `-g 11,4` (the default): chooses between translation tables 11 and 4 from the
+  genome. Tables 4, 11 and 25 can be given.
+- Contigs that do not match the rest of the genome (plasmids, contamination) get
+  parameters of their own.
+- `startle prodigal`: Prodigal's options and output formats, also through a
+  symlink named `prodigal`. It always identifies itself as startle.
+- `startle bank`: builds, edits and inspects model banks.
+- `startle completions`: for bash, fish, luish and zsh.
+- Flags unusual inputs instead of failing; `--warnings-are-errors` makes them
+  errors.
+- Reads and writes gzip, bzip2, xz and zstd.
+- Same input, same output; `--require-version` pins the version in a pipeline.

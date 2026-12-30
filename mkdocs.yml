@@ -29,6 +29,7 @@ theme:
 exclude_docs: |
   requirements.txt
   roadmap.md
+  model-history.md
 
 markdown_extensions:
   - admonition

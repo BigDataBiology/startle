@@ -9,6 +9,9 @@ contig via threshold-free Empirical Bayes MAP-EM adaptation.
 
 ## Official v0.1 Bank (GlobDB r232)
 
+`--meta` uses the bank given with `--bank`, else the one in `STARTLE_BANK`, else the
+default bank embedded in the release binaries.
+
 The official v0.1 banks are archived on Zenodo at
 **[doi:10.5281/zenodo.25732372](https://doi.org/10.5281/zenodo.25732372)**
 (pinned in `bank.toml` and embedded in prebuilt release binaries) and built

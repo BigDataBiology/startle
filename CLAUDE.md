@@ -4,32 +4,24 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-startle is a Rust gene predictor for microbial genomes that aims to beat
-Prodigal, mainly at choosing translation start sites. It is early-stage: so far it
-has translation tables, ORF enumeration, two trivial baselines
-(`--model longest|atg`) and the first steps of the Phase 3 model: coding
-potential (`--model coding`), learned start-codon priors on top of it
-(`--model coding-start`), a learned model of the bases around the start
-on top of that (`--model coding-start-context`), and that model with its
-upstream part a mixture of two learned classes (`--model
-coding-start-context-mix`), and that with a learned gene-length prior
-(`--model coding-start-context-mix-length`), and the first Phase 4 model:
-that with learned interactions between consecutive genes (β; `--model
-coding-start-context-mix-length-beta`), and that with the coding chain
-also trained on the seed in every round (`--model
-coding-start-context-mix-length-beta-seed`), and that with overlaps of any length after the first round, scored by a learned
-overlap-length distribution (`--model
-coding-start-context-mix-length-beta-seed-overlap`), uncentred semi-Markov
-generative accounting (`-gen`), and a local-dinucleotide stop-free atypical
-coding class (`-gen-stopfree`, the best single-genome model so far). It also
-supports model serialization (`--save-model` / `--load-model`) and metagenomic
-mode (`--meta` with `--load-bank` / `STARTLE_BANK`).
+startle is a Rust gene predictor for microbial genomes, MAGs and metagenomic
+contigs that aims to beat Prodigal, mainly at choosing translation start sites. The
+default model (`--model default`, long name `coding-...-gen-stopfree`,
+`Features::full()`) is self-trained on each genome; `--meta` uses a bank of
+pre-trained models instead. The other `--model` values are the baselines
+(`longest`, `atg`) and, hidden, the steps that led to the default model, each
+adding one feature, kept for the ablation in the benchmark.
 
-`docs/roadmap.md` has the phased plan, the results so far, what was tried and
-the ideas not tried yet; `docs/design-notes.md` the modelling background (start
-selection as a chain DP rather than the general QUBO sketched in `GOALS.md`,
-and what Prodigal's source does). Results come from startle-benchmarks, which
-includes this repository as its `startle/` submodule.
+Documents (keep each fact in one of them):
+- `docs/index.md`, `install.md`, `usage.md`, `banks.md`: for users, published on
+  Read the Docs, with `docs/design-notes.md` (how the model works and why).
+- `docs/roadmap.md`: what is left to do. `docs/model-history.md`: what was done and
+  tried, with results; look there before trying an idea. Neither is published.
+- `GOALS.md`: the aims. `ChangeLog.md`: changes that users see; add an entry with
+  every such change.
+
+Results come from startle-benchmarks, which includes this repository as its
+`startle/` submodule.
 
 ## Commands
 
@@ -56,8 +48,9 @@ GitHub Actions (`.github/workflows/`):
   It has never run yet (no tag exists): run it by hand before the first tag.
   Between releases the version ends in `-dev`, so that `--require-version
   X.Y.Z` accepts only the release. To release: drop `-dev` (in `Cargo.toml`,
-  `Cargo.lock` and `fuzz/Cargo.lock`), commit, tag that commit, then commit
-  the next version with `-dev`.
+  `Cargo.lock` and `fuzz/Cargo.lock`) and date the version in `ChangeLog.md` and
+  `CITATION.cff`, commit, tag that commit, then commit the next version with
+  `-dev`.
 - `fuzz.yml`: weekly, 10 minutes per fuzz target.
 
 The code is not rustfmt-formatted and CI does not check fmt, so don't reformat
@@ -98,7 +91,7 @@ Model variants are selected by CLI flags in one binary, not separate programs.
     pass for Prodigal, also through a `prodigal` symlink: tools that check for
     Prodigal should fail.
   - `startle bank`: `build` (pool clusters into plain or deterministic `.gz`
-    `startle-bank v1`) and `info`.
+    `startle-bank v1`), `edit` (comments, `gc_window`, compression) and `info`.
   - `startle completions bash|fish|luish|zsh` (`src/bin/startle/completions.rs`):
     scripts generated from the clap definition, so options need nothing extra
     (a path given as a `String` needs a `value_hint`). bash, fish and zsh are
@@ -106,7 +99,7 @@ Model variants are selected by CLI flags in one binary, not separate programs.
     plugin. Test a luish script with `__luish_internal plugin load -c` and
     `__luish_internal complete 'startle ...'`.
 - Flags (`src/flags.rs` for those of the sequences alone, `all_flags` in the
-  CLI for the rest; table in the README): odd inputs are flagged on
+  CLI for the rest; table in `docs/usage.md`): odd inputs are flagged on
   stderr and in the GFF, not errors, in `predict` and `prodigal` alike. Flag
   aggressively, but without tuned thresholds. `weak_coding_model`:
   `HexamerCounts::held_out_llr` ≤ 0, each gene scored by the codon chain of the
@@ -119,6 +112,10 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   `--warnings-are-errors` must leave none. `heterogeneous_contigs` is a note
   (`flags::is_note`), not a warning: it fires on 5 of the 7 multi-contig
   reference genomes (all plasmids) and on 81 of 240 SPIRE MAGs.
+- Default bank: `bank.toml` pins it (Zenodo URL, SHA-256, CRC32). `build.rs`
+  embeds the file named by `STARTLE_EMBED_BANK`, which `release.yml` downloads and
+  checks; without it, builds stay offline and `--meta` needs `--bank` or
+  `STARTLE_BANK` (`load_bank_for_meta`).
 - `build.rs`, `src/version.rs`: the git commit in `--version` (and `-dirty`,
   if a tracked file has changes) and `--require-version` (global option,
   checked before anything else). The commit comes from the checkout, else from
@@ -172,7 +169,7 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   - Runs of ≥ `MIN_GAP` (50) ambiguous bases act as contig edges; shorter runs
     are read through.
   - Contigs are linear: origin-spanning genes are not built.
-- `src/baseline.rs`: the Phase 2 baselines. One start per ORF by a fixed rule
+- `src/baseline.rs`: the two baselines. One start per ORF by a fixed rule
   (`longest`: most upstream start; `atg`: most upstream ATG, else most
   upstream start; 5'-open ORFs give a partial gene from the edge), genes
   ≥ 90 bp, then greedy overlap resolution, longest first, allowing overlaps up
@@ -220,16 +217,12 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   contigs' counts, prior uniform on `2 / (2 + κ)`). Each contig's TGA ends
   are beta-binomial under that Beta updated by the contig's own control
   counts, κ integrated (`ln_predictive`), so one-contig genomes keep their
-  pooled evidence. Replaced: a genome-wide Beta(mean κ, (1 - mean) κ) with
-  κ by moments (NaN on P. abyssi, whose plasmid has one TAA/TAG end: κ =
-  0), and the same integrated with no own counts (complete genomes then
-  got |ln BF| ≈ 6). Models: table 11 (all contigs like TAA/TAG), table 4 (all
+  pooled evidence. Models: table 11 (all contigs like TAA/TAG), table 4 (all
   like TGG), mixed (each contig table 4 with probability `π`, uniform,
   integrated on a grid). The best
   marginal likelihood wins (ties to 11); a mixed genome takes the majority
-  of its bases' table and is flagged. A table-4 model with a free rate above
-  the TAA/TAG rate was tried first: small differences between stop codons
-  then called table 4 or mixed on table-11 genomes (3 + 15 of 1,438).
+  of its bases' table and is flagged. What was tried
+  before is in `docs/model-history.md`.
 - `src/length.rs`: gene length prior, `ln P(L | gene)` for a log-normal
   fitted to the training genes' lengths in codons, centred (mean over them
   subtracted), or uncentred under `-gen`. Not a stop-free reward: the coding
@@ -251,7 +244,7 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   set with overlaps ≤ 60 bp (`decode`: exact weighted interval scheduling on
   intervals shrunk by 30 bp at each end); oracle mode the best start per
   stop. Self-trained (hard EM, at most `--max-rounds` rounds, default 20,
-  all contigs pooled) from the `longest` baseline's genes ≥ 300 bp, or in oracle mode from the given
+  all contigs pooled) from the seed's genes, or in oracle mode from the given
   stops' genes; the start prior, the start context and the length prior
   are flat in the first round and learned from the predictions after that
   (the length prior from all complete genes), the first two only from genes
@@ -278,7 +271,7 @@ Model variants are selected by CLI flags in one binary, not separate programs.
   `predict` and `predict_at_stops` return a `Prediction`: the genes plus one
   `Round` of statistics per EM round (start weights, genes and how many are
   new, start codons, upstream starts skipped, β), which `-v` prints.
-- `src/adjacency.rs`: β, the Phase 4 interactions between consecutive
+- `src/adjacency.rs`: β, the interactions between consecutive
   genes, and the chain decoder that uses them (`adjacency::decode`, used
   with `Features::adjacency`). β depends on the `Arrangement` (tandem,
   convergent → ←, divergent ← →; unchanged by reverse-complementing) and on

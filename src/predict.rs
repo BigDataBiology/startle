@@ -1,4 +1,4 @@
-//! The α-only model (roadmap Phase 3), so far with coding potential and,
+//! The α-only model (model history, Phase 3), so far with coding potential and,
 //! optionally, start-codon priors and start context ([`Features`]).
 //!
 //! Every (start, stop) pair of an ORF is a candidate gene, scored by the

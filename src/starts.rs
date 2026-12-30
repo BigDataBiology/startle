@@ -1,4 +1,4 @@
-//! Start-codon priors (roadmap Phase 3, step 2): ATG/GTG/TTG weights learned
+//! Start-codon priors (model history, Phase 3, step 2): ATG/GTG/TTG weights learned
 //! per genome.
 //!
 //! The weight of a start codon type comes from a log ratio: how often genes
