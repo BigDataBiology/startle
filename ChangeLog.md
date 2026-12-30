@@ -5,6 +5,12 @@ first release is in `docs/model-history.md`.
 
 ## 0.2.0 (unreleased)
 
+- Multithreading (`-j`/`--threads` / `--jobs`, default `1`; `-j auto` or `-j 0`
+  respects CPU affinity, Linux cgroup quotas, and HPC scheduler variables such as
+  `SLURM_CPUS_PER_TASK`, `PBS_NP`, `NCPUS`, `NSLOTS`, `LSB_DJOB_NUMPROC`, and
+  `OMP_NUM_THREADS`): parallelises across genomes in directory mode and across
+  contigs in `--meta` and multi-contig genomics modes with bit-for-bit identical
+  outputs.
 - Directory mode in `startle predict` (`-i`/`--input-dir <DIR>` with `-O`/`--out-dir <DIR>`):
   processes every FASTA file in a directory (optional `-x`/`--ext`, `--outputs`,
   `--output-compression`), writes per-genome outputs, bit-for-bit reproducible

@@ -1330,3 +1330,113 @@ fn predict_directory_resilience_options_and_single_file_report() {
 
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn multithreading_is_bit_for_bit_identical_across_modes() {
+    let root = std::env::temp_dir().join(format!("startle-test-threads-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let in_dir = root.join("in_dir");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    // Multi-contig inputs with varied sizes and tables.
+    let g1 = format!(">g1_a\n{}\n>g1_b\n{}\n>g1_c\n{}\n", random_genome(20, false), random_genome(15, false), random_genome(10, false));
+    let g2 = format!(">g2_a\n{}\n>g2_b\n{}\n", random_genome(20, true), random_genome(15, true));
+    let g3 = format!(">g3_a\n{}\n>g3_b\n{}\n", random_genome(12, false), random_genome(18, false));
+    let g4 = ">g4_tiny\nACGTACGT\n".to_string();
+    std::fs::write(in_dir.join("g1.fna"), &g1).unwrap();
+    std::fs::write(in_dir.join("g2.fna"), &g2).unwrap();
+    std::fs::write(in_dir.join("g3.fna"), &g3).unwrap();
+    std::fs::write(in_dir.join("g4.fa"), &g4).unwrap();
+
+    // 1. Directory mode: -j 1 vs -j 4 vs -j auto (capped by SLURM_CPUS_PER_TASK=2).
+    let out1 = root.join("dir_j1");
+    let out4 = root.join("dir_j4");
+    let out_auto = root.join("dir_auto");
+    for (out_d, j) in [(&out1, "1"), (&out4, "4")] {
+        let r = Command::new(env!("CARGO_BIN_EXE_startle"))
+            .args(["predict", in_dir.to_str().unwrap(), "-O", out_d.to_str().unwrap(), "--outputs", "gff,faa,fna", "-j", j, "-q"])
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "j={j} stderr: {}", String::from_utf8_lossy(&r.stderr));
+    }
+    let r_auto = Command::new(env!("CARGO_BIN_EXE_startle"))
+        .env("SLURM_CPUS_PER_TASK", "2")
+        .args(["predict", in_dir.to_str().unwrap(), "-O", out_auto.to_str().unwrap(), "--outputs", "gff,faa,fna", "-j", "auto", "-q"])
+        .output()
+        .unwrap();
+    assert!(r_auto.status.success(), "j=auto stderr: {}", String::from_utf8_lossy(&r_auto.stderr));
+
+    for stem in ["g1", "g2", "g3", "g4"] {
+        for (sub, ext) in [("gff", "gff"), ("faa", "faa"), ("fna", "fna")] {
+            let b1 = std::fs::read(out1.join(sub).join(format!("{stem}.{ext}"))).unwrap();
+            let b4 = std::fs::read(out4.join(sub).join(format!("{stem}.{ext}"))).unwrap();
+            let ba = std::fs::read(out_auto.join(sub).join(format!("{stem}.{ext}"))).unwrap();
+            assert_eq!(b1, b4, "dir {sub}/{stem}.{ext} differs between -j 1 and -j 4");
+            assert_eq!(b1, ba, "dir {sub}/{stem}.{ext} differs between -j 1 and -j auto");
+        }
+    }
+    for rep in ["report.tsv", "report.md"] {
+        let r1 = std::fs::read_to_string(out1.join(rep)).unwrap();
+        let r4 = std::fs::read_to_string(out4.join(rep)).unwrap();
+        let ra = std::fs::read_to_string(out_auto.join(rep)).unwrap();
+        assert_eq!(r1, r4, "{rep} must be identical for -j 1 vs -j 4");
+        assert_eq!(r1, ra, "{rep} must be identical for -j 1 vs -j auto");
+        assert!(!r4.contains("threads"), "{rep} must not mention thread count");
+    }
+    let find_log = |d: &std::path::Path| -> String {
+        let p = std::fs::read_dir(d)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("startle-") && n.ends_with(".log")))
+            .unwrap();
+        std::fs::read_to_string(p).unwrap()
+    };
+    assert!(find_log(&out1).contains("threads: 1\n"));
+    assert!(find_log(&out4).contains("threads: 4\n"));
+    let log_auto = find_log(&out_auto);
+    assert!(
+        log_auto.contains("threads: 2\n") || log_auto.contains("threads: 1\n"),
+        "SLURM_CPUS_PER_TASK=2 must cap -j auto at <=2: {log_auto}"
+    );
+
+    // 2. Single-file multi-contig genomics mode: -j 1 vs -j 4.
+    let multi_fna = in_dir.join("g1.fna");
+    let gen1 = root.join("gen_j1.gff");
+    let gen4 = root.join("gen_j4.gff");
+    for (out_f, j) in [(&gen1, "1"), (&gen4, "4")] {
+        let r = Command::new(env!("CARGO_BIN_EXE_startle"))
+            .args(["predict", "-i", multi_fna.to_str().unwrap(), "-o", out_f.to_str().unwrap(), "-j", j, "-q"])
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "stderr: {}", String::from_utf8_lossy(&r.stderr));
+    }
+    assert_eq!(std::fs::read(&gen1).unwrap(), std::fs::read(&gen4).unwrap(), "multi-contig genomics differs between -j 1 and -j 4");
+
+    // 3. Metagenomic mode (`predict --meta` and `prodigal -p meta`): -j 1 vs -j 4.
+    let bank_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/test_k5.bank.gz");
+    let meta_fna = root.join("meta.fna");
+    std::fs::write(&meta_fna, format!("{g1}{g2}{g3}")).unwrap();
+    let m1 = root.join("meta_j1.gff");
+    let m4 = root.join("meta_j4.gff");
+    for (out_f, j) in [(&m1, "1"), (&m4, "4")] {
+        let r = Command::new(env!("CARGO_BIN_EXE_startle"))
+            .args(["predict", "--meta", "--bank", bank_path.to_str().unwrap(), "-i", meta_fna.to_str().unwrap(), "-o", out_f.to_str().unwrap(), "-j", j, "-q"])
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "stderr: {}", String::from_utf8_lossy(&r.stderr));
+    }
+    assert_eq!(std::fs::read(&m1).unwrap(), std::fs::read(&m4).unwrap(), "predict --meta differs between -j 1 and -j 4");
+
+    let pm1 = root.join("prodigal_meta_j1.gff");
+    let pm4 = root.join("prodigal_meta_j4.gff");
+    for (out_f, j) in [(&pm1, "1"), (&pm4, "4")] {
+        let r = Command::new(env!("CARGO_BIN_EXE_startle"))
+            .args(["prodigal", "-p", "meta", "--load-bank", bank_path.to_str().unwrap(), "-f", "gff", "-i", meta_fna.to_str().unwrap(), "-o", out_f.to_str().unwrap(), "-j", j, "-q"])
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "stderr: {}", String::from_utf8_lossy(&r.stderr));
+    }
+    assert_eq!(std::fs::read(&pm1).unwrap(), std::fs::read(&pm4).unwrap(), "prodigal -p meta differs between -j 1 and -j 4");
+
+    std::fs::remove_dir_all(&root).unwrap();
+}

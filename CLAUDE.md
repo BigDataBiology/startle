@@ -85,7 +85,9 @@ Model variants are selected by CLI flags in one binary, not separate programs.
     `--report` / `--report-md` (reproducible TSV and Markdown summary reports via `src/report.rs`),
     `--log` (non-reproducible runtime log with UTC timestamps and timings),
     `-o`/`--gff`, `-a`/`--faa`/`--proteins`, `-d`/`--fna`/`--genes`
-    (compressed by extension), `--meta`/`--bank`/`STARTLE_BANK`,
+    (compressed by extension), `-j`/`--threads`/`--jobs` (`1` default, `auto`/`0`
+    HPC-aware via `src/parallel.rs`, parallel across genomes in directory mode and
+    across contigs in `--meta` / multi-contig genomics), `--meta`/`--bank`/`STARTLE_BANK`,
     `--save-model`/`--load-model`, `--stops`, `-c`/`--closed`, and hidden
     historical `--model coding-...` ablations.
   - `startle prodigal`: Prodigal's options and output formats (`-i`, `-o`, `-a`,

@@ -35,6 +35,7 @@
 //! contigs are linear.
 
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use crate::baseline::{self, Gene, MAX_OVERLAP, MIN_GENE_LEN, StartRule};
 use crate::code::{Encoded, GeneticCode};
@@ -229,11 +230,13 @@ pub struct GenomicsOptions {
     pub adapt_contigs: bool,
     /// Closed ends (`-c`): disallow partial genes running off contig edges.
     pub closed: bool,
+    /// Worker threads for multi-contig genomes (`1` = single-threaded).
+    pub threads: usize,
 }
 
 impl Default for GenomicsOptions {
     fn default() -> Self {
-        GenomicsOptions { check_contigs: true, adapt_contigs: true, closed: false }
+        GenomicsOptions { check_contigs: true, adapt_contigs: true, closed: false, threads: 1 }
     }
 }
 
@@ -465,28 +468,40 @@ impl Prepared<'_> {
 }
 
 fn prepare<'a>(contigs: &[&'a [u8]], code: &GeneticCode, min_len: usize) -> Vec<Prepared<'a>> {
-    contigs
-        .iter()
-        .map(|&seq| {
-            let fwd = Encoded::new(seq);
-            let rev = fwd.reverse_complement();
-            let orfs = orfs::orfs_encoded(&fwd, &rev, code, min_len);
-            let mut p = Prepared {
-                seq,
-                enc: [fwd, rev],
-                orfs,
-                min_len,
-                orf_by_end: Default::default(),
-                orf_by_end_built: false,
-                start_offsets: Vec::new(),
-                start_windows: Vec::new(),
-                sf_rates: Vec::new(),
-                dinuc_prefix: None,
-            };
-            p.index();
-            p
-        })
-        .collect()
+    prepare_parallel(contigs, code, min_len, false, 1)
+}
+
+fn prepare_parallel<'a>(
+    contigs: &[&'a [u8]],
+    code: &GeneticCode,
+    min_len: usize,
+    closed: bool,
+    threads: usize,
+) -> Vec<Prepared<'a>> {
+    let weights: Vec<usize> = contigs.iter().map(|s| s.len()).collect();
+    crate::parallel::map_weighted(&weights, threads, |i| {
+        let seq = contigs[i];
+        let fwd = Encoded::new(seq);
+        let rev = fwd.reverse_complement();
+        let mut orfs = orfs::orfs_encoded(&fwd, &rev, code, min_len);
+        if closed {
+            orfs::close_ends(&mut orfs, min_len);
+        }
+        let mut p = Prepared {
+            seq,
+            enc: [fwd, rev],
+            orfs,
+            min_len,
+            orf_by_end: Default::default(),
+            orf_by_end_built: false,
+            start_offsets: Vec::new(),
+            start_windows: Vec::new(),
+            sf_rates: Vec::new(),
+            dinuc_prefix: None,
+        };
+        p.index();
+        p
+    })
 }
 
 /// End of the gene body (strand coordinates): before the stop codon, or the
@@ -994,38 +1009,69 @@ fn build_model_parts(
 
 /// Precompute per-ORF `(sf_rate, sf_stop_adj)` from background hexamer counts.
 fn populate_sf_rates(prepared: &mut [Prepared], bg: &HexamerCounts, code: &GeneticCode) {
+    populate_sf_rates_parallel(prepared, bg, code, 1);
+}
+
+fn populate_sf_rates_parallel(prepared: &mut [Prepared], bg: &HexamerCounts, code: &GeneticCode, threads: usize) {
     let bg_model = bg.model();
     let bg_stops = bg.bg_stop_probs(code);
     let ln_bg_stops: [f64; 64] = bg_stops.map(|p| if p > 0.0 { crate::coding::fast_ln(p) } else { f64::NEG_INFINITY });
     let stops = crate::coding::StopCodons::from_code(code);
-    for p in prepared.iter_mut() {
-        if p.dinuc_prefix.is_none() {
-            p.dinuc_prefix = crate::coding::DinucPrefix::new(&p.enc[0]);
+    if threads <= 1 || prepared.len() <= 1 {
+        for p in prepared.iter_mut() {
+            if p.dinuc_prefix.is_none() {
+                p.dinuc_prefix = crate::coding::DinucPrefix::new(&p.enc[0]);
+            }
+            p.sf_rates = compute_contig_sf_rates(p, p.dinuc_prefix.as_ref(), &bg_model, &bg_stops, &ln_bg_stops, &stops);
         }
-        let fwd_bases = &p.enc[0].bases;
-        p.sf_rates = p
-            .orfs
-            .iter()
-            .map(|o| {
-                let seq = match o.strand {
-                    Strand::Forward => &p.enc[0],
-                    Strand::Reverse => &p.enc[1],
-                };
-                let be = body_end(o);
-                let sc = (!o.open_3p).then(|| seq.codon(o.end - 3)).flatten();
-                let lc = match &p.dinuc_prefix {
-                    Some(prefix) => prefix.span_counts(fwd_bases, o.strand == Strand::Reverse, o.begin, be, sc),
-                    None => crate::coding::OrfLocalCounts::from_span(seq, o.begin, be, sc),
-                };
-                let (rate, p_loc) = bg_model.local_stopfree_from_counts_fast(&lc, &stops);
-                let adj = match sc {
-                    Some(c) if p_loc > 0.0 && bg_stops[c] > 0.0 => ln_bg_stops[c] - crate::coding::fast_ln(p_loc),
-                    _ => 0.0,
-                };
-                (rate, adj)
-            })
-            .collect();
+        return;
     }
+    let weights: Vec<usize> = prepared.iter().map(|p| p.seq.len()).collect();
+    let results = crate::parallel::map_weighted(&weights, threads, |i| {
+            let p = &prepared[i];
+            let new_prefix = if p.dinuc_prefix.is_none() { crate::coding::DinucPrefix::new(&p.enc[0]) } else { None };
+            let prefix_ref = p.dinuc_prefix.as_ref().or(new_prefix.as_ref());
+            let rates = compute_contig_sf_rates(p, prefix_ref, &bg_model, &bg_stops, &ln_bg_stops, &stops);
+            (new_prefix, rates)
+        });
+    for (p, (new_prefix, rates)) in prepared.iter_mut().zip(results) {
+        if let Some(dp) = new_prefix {
+            p.dinuc_prefix = Some(dp);
+        }
+        p.sf_rates = rates;
+    }
+}
+
+fn compute_contig_sf_rates(
+    p: &Prepared,
+    dinuc_prefix: Option<&crate::coding::DinucPrefix>,
+    bg_model: &CodingModel,
+    bg_stops: &[f64; 64],
+    ln_bg_stops: &[f64; 64],
+    stops: &crate::coding::StopCodons,
+) -> Vec<(f64, f64)> {
+    let fwd_bases = &p.enc[0].bases;
+    p.orfs
+        .iter()
+        .map(|o| {
+            let seq = match o.strand {
+                Strand::Forward => &p.enc[0],
+                Strand::Reverse => &p.enc[1],
+            };
+            let be = body_end(o);
+            let sc = (!o.open_3p).then(|| seq.codon(o.end - 3)).flatten();
+            let lc = match dinuc_prefix {
+                Some(prefix) => prefix.span_counts(fwd_bases, o.strand == Strand::Reverse, o.begin, be, sc),
+                None => crate::coding::OrfLocalCounts::from_span(seq, o.begin, be, sc),
+            };
+            let (rate, p_loc) = bg_model.local_stopfree_from_counts_fast(&lc, stops);
+            let adj = match sc {
+                Some(c) if p_loc > 0.0 && bg_stops[c] > 0.0 => ln_bg_stops[c] - crate::coding::fast_ln(p_loc),
+                _ => 0.0,
+            };
+            (rate, adj)
+        })
+        .collect()
 }
 
 fn predict_contig(p: &Prepared, model: &Model, start_scores: &mut StartScores) -> Vec<Scored> {
@@ -1140,9 +1186,9 @@ fn candidates(p: &Prepared, model: &Model, context: &[f64], start_scores: &mut S
 /// out by [`Prepared::start_offsets`]).
 fn self_train<F>(prepared: &mut [Prepared], code: &GeneticCode, seed: Vec<Vec<Scored>>, features: Features, max_rounds: usize, predict: F) -> Prediction
 where
-    F: Fn(&Prepared, &Model, &mut StartScores) -> Vec<Scored>,
+    F: Fn(&Prepared, &Model, &mut StartScores) -> Vec<Scored> + Sync,
 {
-    self_train_state(prepared, code, seed, features, max_rounds, predict).0
+    self_train_state(prepared, code, seed, features, max_rounds, 1, predict).0
 }
 
 fn self_train_state<F>(
@@ -1151,15 +1197,16 @@ fn self_train_state<F>(
     seed: Vec<Vec<Scored>>,
     features: Features,
     max_rounds: usize,
+    threads: usize,
     predict: F,
 ) -> (Prediction, Vec<StartScores>, Vec<Vec<Scored>>)
 where
-    F: Fn(&Prepared, &Model, &mut StartScores) -> Vec<Scored>,
+    F: Fn(&Prepared, &Model, &mut StartScores) -> Vec<Scored> + Sync,
 {
     assert!(max_rounds >= 1, "at least one training round is needed");
     let mut bg = background(prepared);
     if features.stopfree {
-        populate_sf_rates(prepared, &bg, code);
+        populate_sf_rates_parallel(prepared, &bg, code, threads);
     }
     // The seed's coding counts, the same every round (a gene in both counts
     // twice), are counted once, with the background.
@@ -1176,22 +1223,36 @@ where
     let mut rounds = Vec::new();
     let mut prev: Option<Model> = None;
     let mut last_trained: Option<TrainedModel> = None;
+    let weights: Vec<usize> = prepared.iter().map(|p| p.seq.len()).collect();
     // The start scores of the previous round's model and of this round's.
     let mut prev_scores: Vec<StartScores> = vec![Vec::new(); prepared.len()];
     let mut scores: Vec<StartScores> = vec![Vec::new(); prepared.len()];
     for round in 0..max_rounds {
         let previous = prev.as_ref().map(|model| Previous { model, start_scores: &prev_scores });
         let (model, trained) = train(&bg, code, prepared, &genes, &extra, features, round > 0, previous);
-        let next: Vec<Vec<Scored>> = prepared
-            .iter()
-            .zip(&mut scores)
-            .map(|(p, s)| {
-                s.clear();
-                let genes = predict(p, &model, s);
+        let next: Vec<Vec<Scored>> = if threads > 1 && prepared.len() > 1 {
+            let pairs: Vec<(Vec<Scored>, StartScores)> = crate::parallel::map_weighted(&weights, threads, |i| {
+                let p = &prepared[i];
+                let mut s = Vec::new();
+                let gs = predict(p, &model, &mut s);
                 assert_eq!(s.len(), *p.start_offsets.last().expect("offsets start at 0"), "a start score per candidate start");
-                genes
-            })
-            .collect();
+                (gs, s)
+            });
+            let (next_genes, next_scores): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+            scores = next_scores;
+            next_genes
+        } else {
+            prepared
+                .iter()
+                .zip(&mut scores)
+                .map(|(p, s)| {
+                    s.clear();
+                    let genes = predict(p, &model, s);
+                    assert_eq!(s.len(), *p.start_offsets.last().expect("offsets start at 0"), "a start score per candidate start");
+                    genes
+                })
+                .collect()
+        };
         std::mem::swap(&mut prev_scores, &mut scores);
         let stats = round_stats(prepared, &next, &genes, &model);
         let same = stats.new == 0 && stats.genes == genes.iter().map(Vec::len).sum::<usize>();
@@ -1263,47 +1324,39 @@ pub fn predict_with_options(
     max_rounds: usize,
     opts: GenomicsOptions,
 ) -> Prediction {
-    let mut prepared = prepare(contigs, code, MIN_GENE_LEN);
-    if opts.closed {
-        for p in &mut prepared {
-            orfs::close_ends(&mut p.orfs, MIN_GENE_LEN);
-            p.index();
-        }
-    }
+    let threads = opts.threads.max(1);
+    let mut prepared = prepare_parallel(contigs, code, MIN_GENE_LEN, opts.closed, threads);
+    let weights: Vec<usize> = prepared.iter().map(|p| p.seq.len()).collect();
     // Seed from ORFs >= MIN_SEED_LEN resolved by universal codon-position
     // frame score (falling back to the `longest` baseline if too few ORFs
     // score positive, e.g. on tiny or artificial sequences).
-    let frame_seed: Vec<Vec<Scored>> = prepared
-        .iter()
-        .map(|p| {
-            let cands: Vec<Scored> = baseline::candidates_from_orfs(&p.orfs, p.seq.len(), StartRule::Longest)
-                .into_iter()
-                .filter(|g| g.len() >= MIN_SEED_LEN)
-                .filter_map(|gene| {
-                    let (a, b) = strand_span(&gene, p.seq.len());
-                    let be = if gene.partial_3p { b } else { b - 3 };
-                    let sc = codon_frame_seed_score(p.strand_seq(gene.strand), a, be);
-                    (sc > 0.0).then_some(Scored { gene, score: sc })
-                })
-                .collect();
-            decode(cands)
-        })
-        .collect();
+    let frame_seed: Vec<Vec<Scored>> = crate::parallel::map_weighted(&weights, threads, |i| {
+        let p = &prepared[i];
+        let cands: Vec<Scored> = baseline::candidates_from_orfs(&p.orfs, p.seq.len(), StartRule::Longest)
+            .into_iter()
+            .filter(|g| g.len() >= MIN_SEED_LEN)
+            .filter_map(|gene| {
+                let (a, b) = strand_span(&gene, p.seq.len());
+                let be = if gene.partial_3p { b } else { b - 3 };
+                let sc = codon_frame_seed_score(p.strand_seq(gene.strand), a, be);
+                (sc > 0.0).then_some(Scored { gene, score: sc })
+            })
+            .collect();
+        decode(cands)
+    });
     let seed = if frame_seed.iter().map(Vec::len).sum::<usize>() >= crate::length::MIN_GENES {
         frame_seed
     } else {
-        prepared
-            .iter()
-            .map(|p| {
-                baseline::predict_from_orfs(&p.orfs, p.seq.len(), StartRule::Longest)
-                    .into_iter()
-                    .filter(|g| g.len() >= MIN_SEED_LEN)
-                    .map(|gene| Scored { gene, score: 0.0 })
-                    .collect()
-            })
-            .collect()
+        crate::parallel::map_weighted(&weights, threads, |i| {
+            let p = &prepared[i];
+            baseline::predict_from_orfs(&p.orfs, p.seq.len(), StartRule::Longest)
+                .into_iter()
+                .filter(|g| g.len() >= MIN_SEED_LEN)
+                .map(|gene| Scored { gene, score: 0.0 })
+                .collect()
+        })
     };
-    let (mut pred, mut prev_scores, seed) = self_train_state(&mut prepared, code, seed, features, max_rounds, predict_contig);
+    let (mut pred, mut prev_scores, seed) = self_train_state(&mut prepared, code, seed, features, max_rounds, threads, predict_contig);
     pred.held_out_llr = pred.model.as_ref().map(|m| {
         let bodies: Vec<(&Encoded, usize, usize)> = prepared
             .iter()
@@ -1439,6 +1492,8 @@ pub fn predict_with_options(
             let extra: Vec<Vec<Scored>> = Vec::new();
             let max_codons = prepared.iter().flat_map(|p| p.orfs.iter().map(|o| (o.end - o.begin) / 3)).max().unwrap_or(0);
             let mut cur_model = build_model(&host_trained, code, max_codons);
+            let host_indices: Vec<usize> = (0..prepared.len()).filter(|&i| is_host[i]).collect();
+            let host_weights: Vec<usize> = host_indices.iter().map(|&i| prepared[i].seq.len()).collect();
             for _ in 0..3 {
                 let previous = Some(Previous { model: &cur_model, start_scores: &prev_scores });
                 let (model, trained) = train_masked(
@@ -1452,13 +1507,15 @@ pub fn predict_with_options(
                     previous,
                     Some(&is_host),
                 );
+                let host_results: Vec<(Vec<Scored>, StartScores)> =
+                    crate::parallel::map_weighted(&host_weights, threads, |k| {
+                        let i = host_indices[k];
+                        let mut sc = Vec::new();
+                        let next = predict_contig(&prepared[i], &model, &mut sc);
+                        (next, sc)
+                    });
                 let mut changed = false;
-                for i in 0..prepared.len() {
-                    if !is_host[i] {
-                        continue;
-                    }
-                    let mut sc = Vec::new();
-                    let next = predict_contig(&prepared[i], &model, &mut sc);
+                for (&i, (next, sc)) in host_indices.iter().zip(host_results) {
                     if next.len() != pred.genes[i].len()
                         || next.iter().zip(&pred.genes[i]).any(|(a, b)| a.gene != b.gene)
                     {
@@ -1479,7 +1536,8 @@ pub fn predict_with_options(
         // 2. Per-contig James-Stein Empirical Bayes MAP adaptation on each
         //    discordant contig that has at least one complete gene.
         let stops = crate::coding::StopCodons::from_code(code);
-        for i in 0..prepared.len() {
+        let mut disc_jobs: Vec<(usize, Prepared, Vec<Scored>, StartScores)> = Vec::new();
+        for (i, p) in prepared.into_iter().enumerate() {
             if is_host[i] {
                 continue;
             }
@@ -1487,77 +1545,33 @@ pub fn predict_with_options(
             if !has_complete {
                 continue;
             }
-            let p = &mut prepared[i];
-            let n = p.seq.len();
-            let mut obs_hex = HexamerCounts::new();
-            obs_hex.add_background_both_strands(&p.enc[0]);
-            let mut obs_starts = StartCounts::new();
-            let mut obs_ctx = ContextCounts::new();
-            let mut obs_lengths = LengthCounts::new();
-            for g in pred.genes[i].iter().map(|s| &s.gene) {
-                let (a, b) = strand_span(g, n);
-                let seq = p.strand_seq(g.strand);
-                let body_b = if g.partial_3p { b } else { b - 3 };
-                obs_hex.add_coding_encoded(seq, a, body_b);
-                if !g.partial_5p && !g.partial_3p {
-                    obs_lengths.add((b - 3 - a) / 3);
-                }
-                if !g.partial_5p
-                    && let Some(k) = p.find_orf(g.strand, b)
-                {
-                    let o = &p.orfs[k];
-                    let chosen = g.start_codon.map(|_| a);
-                    if chosen.is_some_and(|c| confident(o, p.orf_start_scores(&prev_scores[i], k), c)) {
-                        obs_starts.add(o, chosen, p.min_len);
-                        let windows = p.orf_start_windows(k);
-                        if let Some(j) = chosen.and_then(|c| o.starts[..windows.len()].iter().position(|s| s.pos == c)) {
-                            obs_ctx.add_windows(windows, j);
-                        }
-                    }
-                }
-            }
-            let eb = crate::heterogeneity::estimate_contig_eb_prior(
-                &host_trained,
-                &obs_hex,
-                &obs_starts,
-                &obs_ctx,
-                &obs_lengths,
-            );
-            let mut prior_model = host_trained.clone();
-            prior_model.eb_prior = Some(eb);
-            let local_counts: Vec<crate::coding::OrfLocalCounts> = if features.stopfree {
-                if p.dinuc_prefix.is_none() {
-                    p.dinuc_prefix = crate::coding::DinucPrefix::new(&p.enc[0]);
-                }
-                let fwd_bases = &p.enc[0].bases;
-                p.orfs
-                    .iter()
-                    .map(|o| {
-                        let s = match o.strand {
-                            Strand::Forward => &p.enc[0],
-                            Strand::Reverse => &p.enc[1],
-                        };
-                        let be = body_end(o);
-                        let sc = (!o.open_3p).then(|| s.codon(o.end - 3)).flatten();
-                        match &p.dinuc_prefix {
-                            Some(prefix) => prefix.span_counts(fwd_bases, o.strand == Strand::Reverse, o.begin, be, sc),
-                            None => crate::coding::OrfLocalCounts::from_span(s, o.begin, be, sc),
-                        }
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
             let old_genes = std::mem::take(&mut pred.genes[i]);
             let old_scores = std::mem::take(&mut prev_scores[i]);
-            let adapt_prior = AdaptPrior::new(&prior_model, None, None);
-            let new_genes = adapt_contig_core(p, &local_counts, &adapt_prior, code, &stops, old_genes.clone(), old_scores, 5);
-            let changed = new_genes.len() != old_genes.len()
-                || new_genes.iter().zip(&old_genes).any(|(a, b)| a.gene != b.gene);
+            disc_jobs.push((i, p, old_genes, old_scores));
+        }
+        let disc_weights: Vec<usize> = disc_jobs.iter().map(|(_, p, _, _)| p.seq.len()).collect();
+        let disc_indices: Vec<usize> = disc_jobs.iter().map(|(i, _, _, _)| *i).collect();
+        let mut disc_slots: Vec<Option<(Prepared, Vec<Scored>, StartScores)>> =
+            disc_jobs.into_iter().map(|(_, p, g, s)| Some((p, g, s))).collect();
+        let disc_results = if threads > 1 && disc_slots.len() > 1 {
+            let moved: Vec<_> = disc_slots.into_iter().map(std::sync::Mutex::new).collect();
+            crate::parallel::map_weighted(&disc_weights, threads, |k| {
+                let (mut p, old_genes, old_scores) = moved[k].lock().unwrap().take().unwrap();
+                adapt_discordant_contig(&mut p, old_genes, old_scores, &host_trained, features, code, &stops)
+            })
+        } else {
+            disc_slots
+                .iter_mut()
+                .map(|slot| {
+                    let (mut p, old_genes, old_scores) = slot.take().unwrap();
+                    adapt_discordant_contig(&mut p, old_genes, old_scores, &host_trained, features, code, &stops)
+                })
+                .collect()
+        };
+        for (i, (new_genes, changed, density)) in disc_indices.into_iter().zip(disc_results) {
             het.contigs[i].adapted = changed;
             het.contigs[i].genes = new_genes.len();
-            let raw_genes: Vec<Gene> = new_genes.iter().map(|s| s.gene.clone()).collect();
-            het.contigs[i].coding_density = crate::coding_density(&[p.seq], &[raw_genes]);
+            het.contigs[i].coding_density = density;
             pred.genes[i] = new_genes;
         }
     }
@@ -1566,8 +1580,86 @@ pub fn predict_with_options(
     pred
 }
 
+fn adapt_discordant_contig(
+    p: &mut Prepared,
+    old_genes: Vec<Scored>,
+    old_scores: StartScores,
+    host_trained: &TrainedModel,
+    features: Features,
+    code: &GeneticCode,
+    stops: &crate::coding::StopCodons,
+) -> (Vec<Scored>, bool, f64) {
+    let n = p.seq.len();
+    let mut obs_hex = HexamerCounts::new();
+    obs_hex.add_background_both_strands(&p.enc[0]);
+    let mut obs_starts = StartCounts::new();
+    let mut obs_ctx = ContextCounts::new();
+    let mut obs_lengths = LengthCounts::new();
+    for g in old_genes.iter().map(|s| &s.gene) {
+        let (a, b) = strand_span(g, n);
+        let seq = p.strand_seq(g.strand);
+        let body_b = if g.partial_3p { b } else { b - 3 };
+        obs_hex.add_coding_encoded(seq, a, body_b);
+        if !g.partial_5p && !g.partial_3p {
+            obs_lengths.add((b - 3 - a) / 3);
+        }
+        if !g.partial_5p
+            && let Some(k) = p.find_orf(g.strand, b)
+        {
+            let o = &p.orfs[k];
+            let chosen = g.start_codon.map(|_| a);
+            if chosen.is_some_and(|c| confident(o, p.orf_start_scores(&old_scores, k), c)) {
+                obs_starts.add(o, chosen, p.min_len);
+                let windows = p.orf_start_windows(k);
+                if let Some(j) = chosen.and_then(|c| o.starts[..windows.len()].iter().position(|s| s.pos == c)) {
+                    obs_ctx.add_windows(windows, j);
+                }
+            }
+        }
+    }
+    let eb = crate::heterogeneity::estimate_contig_eb_prior(
+        host_trained,
+        &obs_hex,
+        &obs_starts,
+        &obs_ctx,
+        &obs_lengths,
+    );
+    let mut prior_model = host_trained.clone();
+    prior_model.eb_prior = Some(eb);
+    let local_counts: Vec<crate::coding::OrfLocalCounts> = if features.stopfree {
+        if p.dinuc_prefix.is_none() {
+            p.dinuc_prefix = crate::coding::DinucPrefix::new(&p.enc[0]);
+        }
+        let fwd_bases = &p.enc[0].bases;
+        p.orfs
+            .iter()
+            .map(|o| {
+                let s = match o.strand {
+                    Strand::Forward => &p.enc[0],
+                    Strand::Reverse => &p.enc[1],
+                };
+                let be = body_end(o);
+                let sc = (!o.open_3p).then(|| s.codon(o.end - 3)).flatten();
+                match &p.dinuc_prefix {
+                    Some(prefix) => prefix.span_counts(fwd_bases, o.strand == Strand::Reverse, o.begin, be, sc),
+                    None => crate::coding::OrfLocalCounts::from_span(s, o.begin, be, sc),
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let adapt_prior = AdaptPrior::new(&prior_model, None, None);
+    let new_genes = adapt_contig_core(p, &local_counts, &adapt_prior, code, stops, old_genes.clone(), old_scores, 5);
+    let changed = new_genes.len() != old_genes.len()
+        || new_genes.iter().zip(&old_genes).any(|(a, b)| a.gene != b.gene);
+    let raw_genes: Vec<Gene> = new_genes.iter().map(|s| s.gene.clone()).collect();
+    let density = crate::coding_density(&[p.seq], &[raw_genes]);
+    (new_genes, changed, density)
+}
+
 /// Options for metagenomic bank prediction ([`predict_with_bank`]).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct BankOptions {
     /// If `Some(w)`, evaluate only bank models whose GC is within `w` of the
     /// contig's GC (always keeping the closest model per translation table).
@@ -1590,6 +1682,22 @@ pub struct BankOptions {
     pub adapt_rounds: usize,
     /// Closed ends (`-c`): disallow partial genes running off contig edges.
     pub closed: bool,
+    /// Worker threads across contigs (`1` = single-threaded).
+    pub threads: usize,
+}
+
+impl Default for BankOptions {
+    fn default() -> Self {
+        BankOptions {
+            gc_window: None,
+            screen_top: None,
+            adapt: false,
+            adapt_prior_genes: None,
+            adapt_rounds: 0,
+            closed: false,
+            threads: 1,
+        }
+    }
 }
 
 impl BankOptions {
@@ -1606,6 +1714,7 @@ impl BankOptions {
             adapt_prior_genes: None,
             adapt_rounds: 3,
             closed: false,
+            threads: 1,
         }
     }
 }
@@ -1674,11 +1783,11 @@ struct BankEntry<'a> {
     /// Per-bp intergenic log-probability `ln(1 - q)`.
     ln_1m_q: f64,
     /// Cached background chain `(codon_lp, trans_lp)`.
-    bg: Option<BgChain>,
+    bg: OnceLock<BgChain>,
     /// Cached scoring model and stop probabilities.
-    built: Option<BankModel>,
+    built: OnceLock<BankModel>,
     /// Cached MAP adaptation prior (built only when this entry wins a contig).
-    adapt_prior: Option<AdaptPrior>,
+    adapt_prior: OnceLock<AdaptPrior>,
 }
 
 impl<'a> BankEntry<'a> {
@@ -1702,38 +1811,36 @@ impl<'a> BankEntry<'a> {
             stops,
             ln_pi_ig,
             ln_1m_q,
-            bg: None,
-            built: None,
-            adapt_prior: None,
+            bg: OnceLock::new(),
+            built: OnceLock::new(),
+            adapt_prior: OnceLock::new(),
         })
     }
 
-    fn ensure_bg(&mut self) -> (&[f64; 64], &[f64; crate::coding::N_HEXAMERS]) {
-        let (c, t) = self.bg.get_or_insert_with(|| self.trained.hexamers.bg_chain());
+    fn ensure_bg(&self) -> (&[f64; 64], &[f64; crate::coding::N_HEXAMERS]) {
+        let (c, t) = self.bg.get_or_init(|| self.trained.hexamers.bg_chain());
         (c, t)
     }
 
-    fn ensure_model(&mut self, max_codons: usize) -> &BankModel {
-        let trained = self.trained;
-        let code = &self.code;
-        self.built.get_or_insert_with(|| {
-            let model = build_model(trained, code, max_codons);
-            let bg_stops = trained.hexamers.bg_stop_probs(code);
+    fn ensure_model(&self, max_codons: usize) -> &BankModel {
+        self.built.get_or_init(|| {
+            let model = build_model(self.trained, &self.code, max_codons);
+            let bg_stops = self.trained.hexamers.bg_stop_probs(&self.code);
             let ln_bg_stops = bg_stops.map(|p| if p > 0.0 { crate::coding::fast_ln(p) } else { f64::NEG_INFINITY });
             BankModel { model, bg_stops, ln_bg_stops }
         })
     }
 
-    fn ensure_adapt_prior(&mut self, adapt_prior_genes: Option<f64>) -> &AdaptPrior {
-        let trained = self.trained;
-        let shape_init = self
-            .built
-            .as_ref()
-            .and_then(|b| b.model.adjacency.as_ref())
-            .and_then(Adjacency::overlap_dists)
-            .map(|d| d[0].shape.clone());
-        self.adapt_prior
-            .get_or_insert_with(|| AdaptPrior::new(trained, adapt_prior_genes, shape_init))
+    fn ensure_adapt_prior(&self, adapt_prior_genes: Option<f64>) -> &AdaptPrior {
+        self.adapt_prior.get_or_init(|| {
+            let shape_init = self
+                .built
+                .get()
+                .and_then(|b| b.model.adjacency.as_ref())
+                .and_then(Adjacency::overlap_dists)
+                .map(|d| d[0].shape.clone());
+            AdaptPrior::new(self.trained, adapt_prior_genes, shape_init)
+        })
     }
 }
 
@@ -1768,16 +1875,14 @@ fn prepare_one<'a>(seq: &'a [u8], enc: [Encoded; 2], code: &GeneticCode, closed:
 fn adapt_contig(
     p: &mut Prepared,
     local_counts: &[crate::coding::OrfLocalCounts],
-    winner: &mut BankEntry,
+    winner: &BankEntry,
     adapt_prior_genes: Option<f64>,
     genes: Vec<Scored>,
     prev_scores: StartScores,
     rounds: usize,
 ) -> Vec<Scored> {
-    let code = winner.code.clone();
-    let stops = winner.stops;
     let ap = winner.ensure_adapt_prior(adapt_prior_genes);
-    adapt_contig_core(p, local_counts, ap, &code, &stops, genes, prev_scores, rounds)
+    adapt_contig_core(p, local_counts, ap, &winner.code, &winner.stops, genes, prev_scores, rounds)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1915,7 +2020,7 @@ pub fn predict_with_bank(
     }
     let do_adapt = opts.adapt || opts.adapt_prior_genes.is_some();
     let max_codons = contigs.iter().map(|s| s.len() / 3).max().unwrap_or(0).max(2000);
-    let mut entries: Vec<BankEntry> = bank
+    let entries: Vec<BankEntry> = bank
         .models
         .iter()
         .map(|(name, m)| BankEntry::new(name, m))
@@ -1927,202 +2032,210 @@ pub fn predict_with_bank(
         ts
     };
 
-    let mut all_genes = Vec::with_capacity(contigs.len());
-    let mut choices = Vec::with_capacity(contigs.len());
-    let mut start_scores = Vec::new();
-    let mut bg_scratch = Box::new([0u32; crate::coding::N_HEXAMERS]);
+    let threads = opts.threads.max(1);
+    let weights: Vec<usize> = contigs.iter().map(|s| s.len()).collect();
+    let results: Vec<(Vec<Scored>, BankChoice)> = crate::parallel::map_weighted(&weights, threads, |i| {
+        predict_bank_contig(contigs[i], &entries, &tables, max_codons, opts, do_adapt)
+    });
+    Ok(results.into_iter().unzip())
+}
 
-    for &seq in contigs {
-        let enc_fwd = Encoded::new(seq);
-        let enc_rev = enc_fwd.reverse_complement();
-        let bg_counts = crate::coding::BgContigCounts::from_encoded(&enc_fwd, &enc_rev, &mut bg_scratch);
-        let (mut gc_n, mut acgt_n) = (0usize, 0usize);
-        for &b in &enc_fwd.bases {
-            if b != crate::code::NO_BASE {
-                acgt_n += 1;
-                if b == 1 || b == 2 {
-                    gc_n += 1;
-                }
+fn predict_bank_contig(
+    seq: &[u8],
+    entries: &[BankEntry],
+    tables: &[u8],
+    max_codons: usize,
+    opts: BankOptions,
+    do_adapt: bool,
+) -> (Vec<Scored>, BankChoice) {
+    let mut start_scores = Vec::new();
+    let mut bg_scratch = [0u32; crate::coding::N_HEXAMERS];
+    let enc_fwd = Encoded::new(seq);
+    let enc_rev = enc_fwd.reverse_complement();
+    let bg_counts = crate::coding::BgContigCounts::from_encoded(&enc_fwd, &enc_rev, &mut bg_scratch);
+    let (mut gc_n, mut acgt_n) = (0usize, 0usize);
+    for &b in &enc_fwd.bases {
+        if b != crate::code::NO_BASE {
+            acgt_n += 1;
+            if b == 1 || b == 2 {
+                gc_n += 1;
             }
         }
-        let contig_gc = if acgt_n == 0 { 0.5 } else { gc_n as f64 / acgt_n as f64 };
+    }
+    let contig_gc = if acgt_n == 0 { 0.5 } else { gc_n as f64 / acgt_n as f64 };
 
-        // Candidate bank indices after optional GC pre-filter (always keeping
-        // the closest model per translation table so no table is dropped).
-        let mut selected: Vec<usize> = match opts.gc_window {
-            None => (0..entries.len()).collect(),
-            Some(w) => {
-                let mut keep: Vec<usize> = entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| (e.gc - contig_gc).abs() <= w)
-                    .map(|(i, _)| i)
-                    .collect();
-                for &t in &tables {
-                    if !keep.iter().any(|&i| entries[i].trained.table == t)
-                        && let Some((best_i, _)) = entries
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, e)| e.trained.table == t)
-                            .min_by(|(_, a), (_, b)| (a.gc - contig_gc).abs().total_cmp(&(b.gc - contig_gc).abs()))
-                    {
-                        keep.push(best_i);
-                    }
+    // Candidate bank indices after optional GC pre-filter (always keeping
+    // the closest model per translation table so no table is dropped).
+    let mut selected: Vec<usize> = match opts.gc_window {
+        None => (0..entries.len()).collect(),
+        Some(w) => {
+            let mut keep: Vec<usize> = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| (e.gc - contig_gc).abs() <= w)
+                .map(|(i, _)| i)
+                .collect();
+            for &t in tables {
+                if !keep.iter().any(|&i| entries[i].trained.table == t)
+                    && let Some((best_i, _)) = entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| e.trained.table == t)
+                        .min_by(|(_, a), (_, b)| (a.gc - contig_gc).abs().total_cmp(&(b.gc - contig_gc).abs()))
+                {
+                    keep.push(best_i);
                 }
-                keep.sort_unstable();
-                keep
+            }
+            keep.sort_unstable();
+            keep
+        }
+    };
+    selected.dedup();
+
+    // Stage-1 screening: when `opts.screen_top = Some(m)` (with m >= 1),
+    // rank GC-eligible models within each translation table by exact
+    // null-model log-likelihood `ln P_null(contig | M_k)` and retain the
+    // top `m` per table for exact Stage-2 DP evaluation (caching `bg_ll` so
+    // it is never computed twice).
+    let mut stage2: Vec<(usize, Option<f64>)> = Vec::with_capacity(selected.len());
+    if let Some(top_m) = opts.screen_top.filter(|&m| m > 0) {
+        for &t in tables {
+            let mut tbl_scores: Vec<(f64, usize, f64)> = Vec::new();
+            for &idx in &selected {
+                if entries[idx].trained.table != t {
+                    continue;
+                }
+                let e = &entries[idx];
+                let (c_lp, t_lp) = e.ensure_bg();
+                let bg_ll = bg_counts.log_lik(c_lp, t_lp);
+                let null_ll = e.ln_pi_ig + seq.len() as f64 * e.ln_1m_q + bg_ll;
+                tbl_scores.push((null_ll, idx, bg_ll));
+            }
+            if tbl_scores.len() > top_m {
+                tbl_scores.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                tbl_scores.truncate(top_m);
+            }
+            stage2.extend(tbl_scores.into_iter().map(|(_, idx, bg_ll)| (idx, Some(bg_ll))));
+        }
+        stage2.sort_unstable_by_key(|&(idx, _)| idx);
+    } else {
+        stage2.extend(selected.iter().map(|&idx| (idx, None)));
+    }
+
+    // Prepare one `(table, Prepared, Vec<OrfLocalCounts>)` per distinct
+    // translation table needed for Stage 2 (at most 2-3 tables, so a small
+    // Vec avoids per-contig HashMap allocation/hashing and moves the
+    // encoded strands into the last table without an extra clone).
+    let mut needed_tables: Vec<(u8, usize, bool)> = Vec::with_capacity(tables.len());
+    for &(idx, _) in &stage2 {
+        let t = entries[idx].trained.table;
+        let need_sf = entries[idx].trained.features.stopfree;
+        if let Some(slot) = needed_tables.iter_mut().find(|(tbl, _, _)| *tbl == t) {
+            slot.2 |= need_sf;
+        } else {
+            needed_tables.push((t, idx, need_sf));
+        }
+    }
+    let mut by_table: Vec<(u8, Prepared, Vec<crate::coding::OrfLocalCounts>)> =
+        Vec::with_capacity(needed_tables.len());
+    let mut enc_pair = Some([enc_fwd, enc_rev]);
+    for (ti, &(t, rep_idx, need_sf)) in needed_tables.iter().enumerate() {
+        let enc = if ti + 1 == needed_tables.len() {
+            enc_pair.take().expect("encoded pair")
+        } else {
+            enc_pair.as_ref().expect("encoded pair").clone()
+        };
+        let p = prepare_one(seq, enc, &entries[rep_idx].code, opts.closed);
+        let local_counts = if need_sf && !p.orfs.is_empty() {
+            let dp = crate::coding::DinucPrefix::new(&p.enc[0]);
+            let fwd_bases = &p.enc[0].bases;
+            p.orfs
+                .iter()
+                .map(|o| {
+                    let s = p.strand_seq(o.strand);
+                    let be = body_end(o);
+                    let sc = (!o.open_3p).then(|| s.codon(o.end - 3)).flatten();
+                    match &dp {
+                        Some(prefix) => prefix.span_counts(fwd_bases, o.strand == Strand::Reverse, o.begin, be, sc),
+                        None => crate::coding::OrfLocalCounts::from_span(s, o.begin, be, sc),
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        by_table.push((t, p, local_counts));
+    }
+
+    let mut best_ll = f64::NEG_INFINITY;
+    let mut best_idx = stage2[0].0;
+    let mut best_genes = Vec::new();
+    let mut best_start_scores = Vec::new();
+
+    for &(idx, cached_bg_ll) in &stage2 {
+        let e = &entries[idx];
+        let table = e.trained.table;
+        let stopfree = e.trained.features.stopfree;
+        let stops = e.stops;
+        let bg_ll = match cached_bg_ll {
+            Some(v) => v,
+            None => {
+                let (c_lp, t_lp) = e.ensure_bg();
+                bg_counts.log_lik(c_lp, t_lp)
             }
         };
-        selected.dedup();
-
-        // Stage-1 screening: when `opts.screen_top = Some(m)` (with m >= 1),
-        // rank GC-eligible models within each translation table by exact
-        // null-model log-likelihood `ln P_null(contig | M_k)` and retain the
-        // top `m` per table for exact Stage-2 DP evaluation (caching `bg_ll` so
-        // it is never computed twice).
-        let mut stage2: Vec<(usize, Option<f64>)> = Vec::with_capacity(selected.len());
-        if let Some(top_m) = opts.screen_top.filter(|&m| m > 0) {
-            for &t in &tables {
-                let mut tbl_scores: Vec<(f64, usize, f64)> = Vec::new();
-                for &idx in &selected {
-                    if entries[idx].trained.table != t {
-                        continue;
-                    }
-                    let e = &mut entries[idx];
-                    let ln_pi_ig = e.ln_pi_ig;
-                    let ln_1m_q = e.ln_1m_q;
-                    let (c_lp, t_lp) = e.ensure_bg();
-                    let bg_ll = bg_counts.log_lik(c_lp, t_lp);
-                    let null_ll = ln_pi_ig + seq.len() as f64 * ln_1m_q + bg_ll;
-                    tbl_scores.push((null_ll, idx, bg_ll));
-                }
-                if tbl_scores.len() > top_m {
-                    tbl_scores.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                    tbl_scores.truncate(top_m);
-                }
-                stage2.extend(tbl_scores.into_iter().map(|(_, idx, bg_ll)| (idx, Some(bg_ll))));
-            }
-            stage2.sort_unstable_by_key(|&(idx, _)| idx);
+        let bm = e.ensure_model(max_codons);
+        let (_, p, local_counts) = by_table.iter_mut().find(|(t, _, _)| *t == table).expect("prepared table");
+        if stopfree {
+            p.sf_rates.clear();
+            p.sf_rates.extend(local_counts.iter().map(|lc| {
+                let (rate, p_loc) = bm.model.coding.local_stopfree_from_counts_fast(lc, &stops);
+                let adj = match lc.stop_codon() {
+                    Some(c) if p_loc > 0.0 && bm.bg_stops[c] > 0.0 => bm.ln_bg_stops[c] - crate::coding::fast_ln(p_loc),
+                    _ => 0.0,
+                };
+                (rate, adj)
+            }));
         } else {
-            stage2.extend(selected.iter().map(|&idx| (idx, None)));
+            p.sf_rates.clear();
         }
-
-        // Prepare one `(table, Prepared, Vec<OrfLocalCounts>)` per distinct
-        // translation table needed for Stage 2 (at most 2-3 tables, so a small
-        // Vec avoids per-contig HashMap allocation/hashing and moves the
-        // encoded strands into the last table without an extra clone).
-        let mut needed_tables: Vec<(u8, usize, bool)> = Vec::with_capacity(tables.len());
-        for &(idx, _) in &stage2 {
-            let t = entries[idx].trained.table;
-            let need_sf = entries[idx].trained.features.stopfree;
-            if let Some(slot) = needed_tables.iter_mut().find(|(tbl, _, _)| *tbl == t) {
-                slot.2 |= need_sf;
-            } else {
-                needed_tables.push((t, idx, need_sf));
+        start_scores.clear();
+        let (genes, dp_score) = predict_contig_with_score(p, &bm.model, &mut start_scores);
+        let ll = e.ln_pi_ig + seq.len() as f64 * e.ln_1m_q + bg_ll + dp_score;
+        if ll > best_ll {
+            best_ll = ll;
+            best_idx = idx;
+            best_genes = genes;
+            if do_adapt {
+                std::mem::swap(&mut best_start_scores, &mut start_scores);
             }
         }
-        let mut by_table: Vec<(u8, Prepared, Vec<crate::coding::OrfLocalCounts>)> =
-            Vec::with_capacity(needed_tables.len());
-        let mut enc_pair = Some([enc_fwd, enc_rev]);
-        for (ti, &(t, rep_idx, need_sf)) in needed_tables.iter().enumerate() {
-            let enc = if ti + 1 == needed_tables.len() {
-                enc_pair.take().expect("encoded pair")
-            } else {
-                enc_pair.as_ref().expect("encoded pair").clone()
-            };
-            let p = prepare_one(seq, enc, &entries[rep_idx].code, opts.closed);
-            let local_counts = if need_sf && !p.orfs.is_empty() {
-                let dp = crate::coding::DinucPrefix::new(&p.enc[0]);
-                let fwd_bases = &p.enc[0].bases;
-                p.orfs
-                    .iter()
-                    .map(|o| {
-                        let s = p.strand_seq(o.strand);
-                        let be = body_end(o);
-                        let sc = (!o.open_3p).then(|| s.codon(o.end - 3)).flatten();
-                        match &dp {
-                            Some(prefix) => prefix.span_counts(fwd_bases, o.strand == Strand::Reverse, o.begin, be, sc),
-                            None => crate::coding::OrfLocalCounts::from_span(s, o.begin, be, sc),
-                        }
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            by_table.push((t, p, local_counts));
-        }
+    }
 
-        let mut best_ll = f64::NEG_INFINITY;
-        let mut best_idx = stage2[0].0;
-        let mut best_genes = Vec::new();
-        let mut best_start_scores = Vec::new();
+    // Complete genes are the only observations counted by `adapt_contig`, so
+    // 0 complete genes is an exact no-op (no arbitrary gene-count threshold).
+    let has_complete = best_genes.iter().any(|s| !s.gene.partial_5p && !s.gene.partial_3p);
+    let winner = &entries[best_idx];
+    if do_adapt && has_complete {
+        let (_, p, local_counts) = by_table
+            .iter_mut()
+            .find(|(t, _, _)| *t == winner.trained.table)
+            .expect("prepared table");
+        let rounds = if opts.adapt_rounds == 0 { 3 } else { opts.adapt_rounds };
+        best_genes = adapt_contig(p, local_counts, winner, opts.adapt_prior_genes, best_genes, best_start_scores, rounds);
+    }
 
-        for &(idx, cached_bg_ll) in &stage2 {
-            let e = &mut entries[idx];
-            let table = e.trained.table;
-            let stopfree = e.trained.features.stopfree;
-            let stops = e.stops;
-            let ln_pi_ig = e.ln_pi_ig;
-            let ln_1m_q = e.ln_1m_q;
-            let bg_ll = match cached_bg_ll {
-                Some(v) => v,
-                None => {
-                    let (c_lp, t_lp) = e.ensure_bg();
-                    bg_counts.log_lik(c_lp, t_lp)
-                }
-            };
-            let bm = e.ensure_model(max_codons);
-            let (_, p, local_counts) = by_table.iter_mut().find(|(t, _, _)| *t == table).expect("prepared table");
-            if stopfree {
-                p.sf_rates.clear();
-                p.sf_rates.extend(local_counts.iter().map(|lc| {
-                    let (rate, p_loc) = bm.model.coding.local_stopfree_from_counts_fast(lc, &stops);
-                    let adj = match lc.stop_codon() {
-                        Some(c) if p_loc > 0.0 && bm.bg_stops[c] > 0.0 => bm.ln_bg_stops[c] - crate::coding::fast_ln(p_loc),
-                        _ => 0.0,
-                    };
-                    (rate, adj)
-                }));
-            } else {
-                p.sf_rates.clear();
-            }
-            start_scores.clear();
-            let (genes, dp_score) = predict_contig_with_score(p, &bm.model, &mut start_scores);
-            let ll = ln_pi_ig + seq.len() as f64 * ln_1m_q + bg_ll + dp_score;
-            if ll > best_ll {
-                best_ll = ll;
-                best_idx = idx;
-                best_genes = genes;
-                if do_adapt {
-                    std::mem::swap(&mut best_start_scores, &mut start_scores);
-                }
-            }
-        }
-
-        // Complete genes are the only observations counted by `adapt_contig`, so
-        // 0 complete genes is an exact no-op (no arbitrary gene-count threshold).
-        let has_complete = best_genes.iter().any(|s| !s.gene.partial_5p && !s.gene.partial_3p);
-        let winner = &mut entries[best_idx];
-        if do_adapt && has_complete {
-            let (_, p, local_counts) = by_table
-                .iter_mut()
-                .find(|(t, _, _)| *t == winner.trained.table)
-                .expect("prepared table");
-            let rounds = if opts.adapt_rounds == 0 { 3 } else { opts.adapt_rounds };
-            best_genes = adapt_contig(p, local_counts, winner, opts.adapt_prior_genes, best_genes, best_start_scores, rounds);
-        }
-
-        all_genes.push(best_genes);
-        choices.push(BankChoice {
+    (
+        best_genes,
+        BankChoice {
             model_idx: best_idx,
             model_name: winner.name.to_string(),
             table: winner.trained.table,
             contig_gc,
             model_gc: winner.gc,
             log_lik: best_ll,
-        });
-    }
-    Ok((all_genes, choices))
+        },
+    )
 }
 
 /// Predict genes on `contigs` using a pre-trained [`TrainedModel`] directly
@@ -2133,27 +2246,29 @@ pub fn predict_with_model(contigs: &[&[u8]], trained: &TrainedModel) -> anyhow::
 
 /// As [`predict_with_model`], optionally enforcing closed contig ends (`-c`).
 pub fn predict_with_model_closed(contigs: &[&[u8]], trained: &TrainedModel, closed: bool) -> anyhow::Result<Prediction> {
+    predict_with_model_options(contigs, trained, closed, 1)
+}
+
+/// As [`predict_with_model_closed`], parallelising across contigs with `threads`.
+pub fn predict_with_model_options(
+    contigs: &[&[u8]],
+    trained: &TrainedModel,
+    closed: bool,
+    threads: usize,
+) -> anyhow::Result<Prediction> {
+    let threads = threads.max(1);
     let code = GeneticCode::new(trained.table)?;
-    let mut prepared = prepare(contigs, &code, MIN_GENE_LEN);
-    if closed {
-        for p in &mut prepared {
-            orfs::close_ends(&mut p.orfs, MIN_GENE_LEN);
-            p.index();
-        }
-    }
+    let mut prepared = prepare_parallel(contigs, &code, MIN_GENE_LEN, closed, threads);
     if trained.features.stopfree {
-        populate_sf_rates(&mut prepared, &trained.hexamers, &code);
+        populate_sf_rates_parallel(&mut prepared, &trained.hexamers, &code, threads);
     }
     let max_codons = prepared.iter().flat_map(|p| p.orfs.iter().map(|o| (o.end - o.begin) / 3)).max().unwrap_or(0);
     let model = build_model(trained, &code, max_codons);
-    let mut start_scores = Vec::new();
-    let genes: Vec<Vec<Scored>> = prepared
-        .iter()
-        .map(|p| {
-            start_scores.clear();
-            predict_contig(p, &model, &mut start_scores)
-        })
-        .collect();
+    let weights: Vec<usize> = prepared.iter().map(|p| p.seq.len()).collect();
+    let genes: Vec<Vec<Scored>> = crate::parallel::map_weighted(&weights, threads, |i| {
+        let mut start_scores = Vec::new();
+        predict_contig(&prepared[i], &model, &mut start_scores)
+    });
     Ok(Prediction { genes, rounds: Vec::new(), model: Some(trained.clone()), heterogeneity: None, held_out_llr: None })
 }
 
@@ -2565,7 +2680,7 @@ mod tests {
         let (gs_ad, _) = predict_with_bank(
             &[&seq1],
             &loaded,
-            BankOptions { gc_window: Some(0.1), screen_top: Some(8), adapt: true, adapt_prior_genes: Some(50.0), adapt_rounds: 2, closed: false },
+            BankOptions { gc_window: Some(0.1), screen_top: Some(8), adapt: true, adapt_prior_genes: Some(50.0), adapt_rounds: 2, closed: false, threads: 1 },
         )
         .unwrap();
         assert!(!gs_ad[0].is_empty());
@@ -2576,6 +2691,48 @@ mod tests {
         assert!(eb.hexamer_transitions > 0.0 && eb.starts_genes > 0.0 && eb.context_genes > 0.0 && eb.structure_genes > 0.0);
         let (gs_eb, _) = predict_with_bank(&[&seq1], &loaded, BankOptions::meta_default()).unwrap();
         assert!(!gs_eb[0].is_empty());
+
+        // Multi-threaded bank prediction is bit-for-bit identical to single-threaded.
+        let (seq2, _) = synthetic_genome(&mut s1);
+        let contigs: Vec<&[u8]> = vec![&seq1, &rc1, &seq2, &seq1];
+        let (g1, c1) = predict_with_bank(&contigs, &loaded, BankOptions { threads: 1, ..BankOptions::meta_default() }).unwrap();
+        let (g4, c4) = predict_with_bank(&contigs, &loaded, BankOptions { threads: 4, ..BankOptions::meta_default() }).unwrap();
+        assert_eq!(g1.len(), g4.len());
+        for (a, b) in g1.iter().zip(&g4) {
+            assert_eq!(a.len(), b.len());
+            for (ga, gb) in a.iter().zip(b) {
+                assert_eq!(ga.gene, gb.gene);
+                assert_eq!(ga.score.to_bits(), gb.score.to_bits());
+            }
+        }
+        for (a, b) in c1.iter().zip(&c4) {
+            assert_eq!(a.model_idx, b.model_idx);
+            assert_eq!(a.table, b.table);
+            assert_eq!(a.log_lik.to_bits(), b.log_lik.to_bits());
+        }
+
+        // Multi-threaded multi-contig genomics mode is bit-for-bit identical to single-threaded.
+        let multi: Vec<&[u8]> = vec![&seq1, &seq2, &rc1];
+        let p1 = predict_with_options(&multi, &code, features, DEFAULT_MAX_ROUNDS, GenomicsOptions { threads: 1, ..Default::default() });
+        let p4 = predict_with_options(&multi, &code, features, DEFAULT_MAX_ROUNDS, GenomicsOptions { threads: 4, ..Default::default() });
+        assert_eq!(p1.rounds, p4.rounds);
+        assert_eq!(p1.genes.len(), p4.genes.len());
+        for (a, b) in p1.genes.iter().zip(&p4.genes) {
+            assert_eq!(a.len(), b.len());
+            for (ga, gb) in a.iter().zip(b) {
+                assert_eq!(ga.gene, gb.gene);
+                assert_eq!(ga.score.to_bits(), gb.score.to_bits());
+            }
+        }
+        let m1_rep = predict_with_model_options(&multi, &m1, false, 1).unwrap();
+        let m4_rep = predict_with_model_options(&multi, &m1, false, 4).unwrap();
+        for (a, b) in m1_rep.genes.iter().zip(&m4_rep.genes) {
+            assert_eq!(a.len(), b.len());
+            for (ga, gb) in a.iter().zip(b) {
+                assert_eq!(ga.gene, gb.gene);
+                assert_eq!(ga.score.to_bits(), gb.score.to_bits());
+            }
+        }
     }
 
     #[test]

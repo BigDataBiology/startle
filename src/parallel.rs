@@ -1,0 +1,224 @@
+//! Deterministic, zero-dependency parallel execution helpers.
+//!
+//! Uses `std::thread::scope` with an atomic work index (and optional
+//! largest-first scheduling for skewed contig/genome sizes) while assembling
+//! outputs in exact original index order. On `wasm32` or when `threads <= 1`,
+//! falls back directly to serial execution.
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// HPC scheduler environment variables that report the job's allocated CPUs
+/// when the cluster does not bind `sched_getaffinity` or cgroup CPU quotas.
+#[cfg(not(target_arch = "wasm32"))]
+const SCHEDULER_CPU_VARS: &[&str] = &[
+    "SLURM_CPUS_PER_TASK",
+    "SLURM_CPUS_ON_NODE",
+    "PBS_NP",
+    "PBS_NUM_PPN",
+    "NCPUS",
+    "NSLOTS",
+    "LSB_DJOB_NUMPROC",
+    "OMP_NUM_THREADS",
+];
+
+/// Return the number of worker threads available to this process.
+///
+/// On Linux, `std::thread::available_parallelism` already respects both
+/// `sched_getaffinity` (e.g. `taskset`, Slurm CPU binding) and cgroup v1/v2
+/// CPU quotas (Docker/Kubernetes/Slurm cgroups). As an extra safeguard on HPC
+/// clusters without cgroup enforcement, this also caps by common scheduler
+/// allocation environment variables (`SLURM_CPUS_PER_TASK`, `PBS_NP`, `NCPUS`,
+/// `NSLOTS`, `LSB_DJOB_NUMPROC`) when set.
+pub fn available_threads() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        1
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let os_avail = std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(1);
+        cap_by_scheduler_env(os_avail, |k| std::env::var(k).ok())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cap_by_scheduler_env<F>(os_avail: usize, get_env: F) -> usize
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut limit = os_avail.max(1);
+    for &var in SCHEDULER_CPU_VARS {
+        if let Some(val) = get_env(var)
+            && let Ok(n) = val.trim().parse::<usize>()
+            && n >= 1
+        {
+            limit = limit.min(n);
+        }
+    }
+    limit
+}
+
+/// Parse a CLI thread specification: a positive integer (`1`, `4`, ...),
+/// `auto`, or `0` (both resolved via [`available_threads`]).
+pub fn parse_threads_arg(s: &str) -> Result<usize, String> {
+    if s.eq_ignore_ascii_case("auto") {
+        return Ok(0);
+    }
+    s.parse::<usize>().map_err(|_| format!("expected a thread count or `auto`, not {s:?}"))
+}
+
+/// Resolve a CLI thread count (`0` = [`available_threads`], otherwise `n.max(1)`).
+pub fn resolve_threads(requested: usize) -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = requested;
+        1
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if requested == 0 { available_threads() } else { requested }
+    }
+}
+
+/// Evaluate `f(i)` for `i in 0..n` using up to `threads` workers, returning
+/// results in exact index order `0..n`.
+pub fn map_indexed<T, F>(n: usize, threads: usize, f: F) -> Vec<T>
+where
+    T: Send,
+    F: Fn(usize) -> T + Sync,
+{
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = threads;
+        (0..n).map(f).collect()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if n <= 1 || threads <= 1 {
+            return (0..n).map(f).collect();
+        }
+        let workers = threads.min(n);
+        let next = AtomicUsize::new(0);
+        let batches: Vec<Vec<(usize, T)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        local.push((i, f(i)));
+                    }
+                    local
+                }));
+            }
+            handles.into_iter().map(|h| h.join().expect("worker thread panicked")).collect()
+        });
+        reassemble(n, batches)
+    }
+}
+
+/// Evaluate `f(i)` for `i in 0..weights.len()` using up to `threads` workers,
+/// dispatching largest-weight items first to minimise straggler tail latency
+/// while still returning results in exact original index order.
+pub fn map_weighted<T, F>(weights: &[usize], threads: usize, f: F) -> Vec<T>
+where
+    T: Send,
+    F: Fn(usize) -> T + Sync,
+{
+    let n = weights.len();
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = threads;
+        (0..n).map(f).collect()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if n <= 1 || threads <= 1 {
+            return (0..n).map(f).collect();
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_unstable_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
+        let order = &order;
+        let workers = threads.min(n);
+        let next = AtomicUsize::new(0);
+        let batches: Vec<Vec<(usize, T)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let pos = next.fetch_add(1, Ordering::Relaxed);
+                        if pos >= n {
+                            break;
+                        }
+                        let idx = order[pos];
+                        local.push((idx, f(idx)));
+                    }
+                    local
+                }));
+            }
+            handles.into_iter().map(|h| h.join().expect("worker thread panicked")).collect()
+        });
+        reassemble(n, batches)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn reassemble<T>(n: usize, batches: Vec<Vec<(usize, T)>>) -> Vec<T> {
+    let mut slots: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    for batch in batches {
+        for (i, val) in batch {
+            slots[i] = Some(val);
+        }
+    }
+    slots.into_iter().map(|o| o.expect("every index computed")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_indexed_and_weighted_preserve_order() {
+        let weights = [5, 100, 1, 50, 20, 100, 3, 42];
+        let expected: Vec<usize> = (0..weights.len()).map(|i| i * 31 + weights[i]).collect();
+        for t in [1, 2, 4, 16] {
+            assert_eq!(map_indexed(weights.len(), t, |i| i * 31 + weights[i]), expected);
+            assert_eq!(map_weighted(&weights, t, |i| i * 31 + weights[i]), expected);
+        }
+        assert!(map_indexed(0, 4, |i| i).is_empty());
+        assert!(map_weighted(&[], 4, |i| i).is_empty());
+    }
+
+    #[test]
+    fn scheduler_env_caps_available_parallelism() {
+        assert_eq!(cap_by_scheduler_env(64, |_| None), 64);
+        assert_eq!(
+            cap_by_scheduler_env(64, |k| (k == "SLURM_CPUS_PER_TASK").then(|| "8".to_string())),
+            8
+        );
+        // Never exceeds OS/cgroup limit even if env var is larger.
+        assert_eq!(
+            cap_by_scheduler_env(4, |k| (k == "SLURM_CPUS_PER_TASK").then(|| "16".to_string())),
+            4
+        );
+        // Ignores empty / invalid / zero env values.
+        assert_eq!(
+            cap_by_scheduler_env(16, |k| (k == "NCPUS").then(|| "0".to_string())),
+            16
+        );
+        assert_eq!(
+            cap_by_scheduler_env(16, |k| (k == "PBS_NP").then(|| "bad".to_string())),
+            16
+        );
+        assert_eq!(parse_threads_arg("auto"), Ok(0));
+        assert_eq!(parse_threads_arg("AUTO"), Ok(0));
+        assert_eq!(parse_threads_arg("0"), Ok(0));
+        assert_eq!(parse_threads_arg("4"), Ok(4));
+        assert!(parse_threads_arg("abc").is_err());
+    }
+}

@@ -48,6 +48,7 @@ startle predict --meta contigs.fna.gz -o genes.gff -a proteins.faa
 | `--save-model` | Save trained model sufficient statistics (`startle-model v1`) |
 | `--model-comment` | Optional provenance comment stored in `--save-model` (defaults to `genome=<input>`) |
 | `--load-model` | Predict directly using a saved `startle-model v1` file (skips self-training) |
+| `-j`, `--threads`, `--jobs` | Number of worker threads (default `1`; `auto` or `0` uses available cores, respecting Linux cgroups, CPU affinity, and HPC scheduler variables such as `SLURM_CPUS_PER_TASK`, `PBS_NP`, `NCPUS`, `NSLOTS`, `LSB_DJOB_NUMPROC`, and `OMP_NUM_THREADS`). Parallelises across genomes in directory mode and across contigs in `--meta` and multi-contig genomics modes with bit-for-bit identical results. |
 | `--require-version` | Fail unless the binary matches the given version or git commit (see [Reproducibility](#reproducibility)) |
 | `--warnings-are-errors` | Fail before writing output if any warning flag is raised (all flags except `heterogeneous_contigs`) |
 | `-v`, `--verbose` / `-q`, `--quiet` | Print training/heterogeneity/bank diagnostics to stderr, or suppress warnings |

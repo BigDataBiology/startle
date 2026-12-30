@@ -21,6 +21,7 @@ pub mod model;
 pub mod orfs;
 pub mod output;
 pub mod overlap;
+pub mod parallel;
 pub mod predict;
 pub mod recoding;
 pub mod report;

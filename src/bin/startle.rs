@@ -3,6 +3,8 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
@@ -295,6 +297,20 @@ struct PredictArgs {
     #[arg(long, value_name = "FILE")]
     load_model: Option<PathBuf>,
 
+    /// Number of worker threads (default: 1; `auto` or `0` uses available cores,
+    /// respecting cgroup quotas and HPC scheduler environment variables such as
+    /// `SLURM_CPUS_PER_TASK`, `PBS_NP`, `NCPUS`, `NSLOTS`, `LSB_DJOB_NUMPROC`,
+    /// and `OMP_NUM_THREADS`).
+    #[arg(
+        short = 'j',
+        long = "threads",
+        visible_alias = "jobs",
+        default_value = "1",
+        value_parser = startle::parallel::parse_threads_arg,
+        value_name = "N|auto"
+    )]
+    threads: usize,
+
     /// Print training, heterogeneity, or bank selection diagnostics to stderr.
     #[arg(short, long)]
     verbose: bool,
@@ -372,9 +388,17 @@ struct ProdigalArgs {
     /// Write a training model file if it does not exist; otherwise read and use it.
     #[arg(short = 't', value_name = "TRAINING_FILE")]
     training_file: Option<PathBuf>,
-    /// Number of threads (accepted for pyrodigal compatibility).
-    #[arg(short = 'j', long = "jobs", value_name = "JOBS")]
-    jobs: Option<usize>,
+    /// Number of worker threads (default: 1; `auto` or `0` uses available cores,
+    /// respecting cgroup quotas and HPC scheduler environment variables).
+    #[arg(
+        short = 'j',
+        long = "jobs",
+        visible_alias = "threads",
+        default_value = "1",
+        value_parser = startle::parallel::parse_threads_arg,
+        value_name = "N|auto"
+    )]
+    jobs: usize,
     /// Metagenomic model bank for `-p meta` (defaults to `STARTLE_BANK`).
     #[arg(long = "load-bank", visible_alias = "bank", value_name = "FILE")]
     bank: Option<PathBuf>,
@@ -545,12 +569,13 @@ fn run_predict(args: PredictArgs, warnings_are_errors: bool) -> Result<()> {
         stops.as_mut().map(|s| contigs.iter().map(|c| s.remove(&c.id).unwrap_or_default()).collect());
     let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
 
+    let threads = startle::parallel::resolve_threads(args.threads);
     let bank = if bank_mode { Some(load_bank_for_meta(args.bank.as_deref())?) } else { None };
     let loaded_model = match &args.load_model {
         Some(path) => Some(startle::load_model(path)?),
         None => None,
     };
-    let calls = predict_one(&args, &contigs, &seqs, given.as_deref(), bank.as_ref(), loaded_model.as_ref())?;
+    let calls = predict_one(&args, &contigs, &seqs, given.as_deref(), bank.as_ref(), loaded_model.as_ref(), threads)?;
 
     if args.verbose {
         log_verbose_calls(&contigs, &calls);
@@ -628,6 +653,7 @@ fn run_predict(args: PredictArgs, warnings_are_errors: bool) -> Result<()> {
                 args.report.as_deref(),
                 args.report_md.as_deref(),
                 1,
+                threads,
             )?;
             write_log_entry(&mut log_out, 1, 1, &run_report.entries[0], elapsed)?;
             write_log_footer(&mut log_out, &run_report, elapsed)?;
@@ -720,13 +746,14 @@ fn predict_one(
     given: Option<&[Vec<StopSite>]>,
     bank: Option<&TrainedBank>,
     loaded_model: Option<&TrainedModel>,
+    threads: usize,
 ) -> Result<Calls> {
     if let Some(bank) = bank {
-        run_bank_mode(contigs, seqs, bank, args.meta, args.gc_window, args.adapt_prior, args.closed, args.verbose)
+        run_bank_mode(contigs, seqs, bank, args.meta, args.gc_window, args.adapt_prior, args.closed, threads, args.verbose)
     } else if let Some(loaded) = loaded_model {
         let table = loaded.table;
         let (prediction, missing) = match given {
-            None => (predict::predict_with_model_closed(seqs, loaded, args.closed)?, vec![]),
+            None => (predict::predict_with_model_options(seqs, loaded, args.closed, threads)?, vec![]),
             Some(given) => predict::predict_at_stops_with_model(seqs, given, loaded)?,
         };
         let (genes, scores) = split_scores(prediction.genes);
@@ -755,6 +782,7 @@ fn predict_one(
             check_contigs: !args.no_contig_adapt || args.contig_stats.is_some(),
             adapt_contigs: !args.no_contig_adapt,
             closed: args.closed,
+            threads,
         };
         run_genomics_mode(args.model, table, seqs, given, args.max_rounds as usize, gopts, args.verbose)
     }
@@ -910,24 +938,65 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create output directory {}", dir.display()))?;
     }
 
+    let threads = startle::parallel::resolve_threads(args.threads);
     let run_t0 = Instant::now();
-    let mut log_out = open_output_creating_parents(&log_path)?;
+    // Plain `.log` files stream live under a Mutex (`File` is `Send`);
+    // compressed `--log` files (e.g. `.log.zst`) buffer and finish on the main thread.
+    enum LogSink {
+        Direct(File),
+        Buffered(Vec<u8>),
+    }
+    impl Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match self {
+                LogSink::Direct(f) => f.write(buf),
+                LogSink::Buffered(v) => v.write(buf),
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            match self {
+                LogSink::Direct(f) => f.flush(),
+                LogSink::Buffered(v) => v.flush(),
+            }
+        }
+    }
+    let log_is_direct = log_path != Path::new("-") && startle::compress::Format::from_path(&log_path).is_none();
+    let mut log_sink = if log_is_direct {
+        if let Some(parent) = log_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| format!("cannot create directory {}", parent.display()))?;
+        }
+        let f = File::create(&log_path).with_context(|| format!("cannot create {}", log_path.display()))?;
+        LogSink::Direct(f)
+    } else {
+        LogSink::Buffered(Vec::new())
+    };
     write_log_header(
-        &mut log_out,
+        &mut log_sink,
         &started_utc,
         Some(input_dir),
         args.out_dir.as_deref(),
         Some(&report_path),
         Some(&report_md_path),
         entries.len(),
+        threads,
     )?;
-    log_out.flush()?;
+    log_sink.flush()?;
 
     let comp_suffix = args.output_compression.suffix();
-    let mut report_entries = Vec::with_capacity(entries.len());
     let total_files = entries.len();
+    let (outer_threads, inner_threads) = if total_files <= 1 { (1, threads) } else { (threads, 1) };
+    let file_weights: Vec<usize> = entries
+        .iter()
+        .map(|e| std::fs::metadata(&e.path).map_or(0, |m| m.len() as usize))
+        .collect();
+    let log_mutex = Mutex::new(log_sink);
+    let stderr_mutex = Mutex::new(());
+    let done_count = AtomicUsize::new(0);
 
-    for (idx, item) in entries.iter().enumerate() {
+    let per_file_results: Vec<Result<GenomeReport>> = startle::parallel::map_weighted(&file_weights, outer_threads, |idx| {
+        let item = &entries[idx];
         let t0 = Instant::now();
         let read_res: Result<Vec<Contig>> = match File::open(&item.path) {
             Ok(file) => startle::read_fasta_from(file, &item.file_name),
@@ -952,17 +1021,19 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
                     details: vec![err_msg.clone()],
                 };
                 if !args.quiet {
+                    let _g = stderr_mutex.lock().unwrap();
                     log!("startle: error: {}: {err_msg}", item.file_name);
                 }
-                write_log_entry(&mut log_out, idx + 1, total_files, &entry, t0.elapsed().as_secs_f64())?;
-                log_out.flush()?;
-                report_entries.push(entry);
-                continue;
+                let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                let mut l = log_mutex.lock().unwrap();
+                write_log_entry(&mut *l, done, total_files, &entry, t0.elapsed().as_secs_f64())?;
+                l.flush()?;
+                return Ok(entry);
             }
         };
 
         let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
-        let calls = match predict_one(args, &contigs, &seqs, None, bank.as_ref(), loaded_model.as_ref()) {
+        let calls = match predict_one(args, &contigs, &seqs, None, bank.as_ref(), loaded_model.as_ref(), inner_threads) {
             Ok(c) => c,
             Err(e) => {
                 let err_msg = format!("{}: {e:#}", item.file_name);
@@ -981,19 +1052,16 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
                     details: vec![err_msg.clone()],
                 };
                 if !args.quiet {
+                    let _g = stderr_mutex.lock().unwrap();
                     log!("startle: error: {err_msg}");
                 }
-                write_log_entry(&mut log_out, idx + 1, total_files, &entry, t0.elapsed().as_secs_f64())?;
-                log_out.flush()?;
-                report_entries.push(entry);
-                continue;
+                let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                let mut l = log_mutex.lock().unwrap();
+                write_log_entry(&mut *l, done, total_files, &entry, t0.elapsed().as_secs_f64())?;
+                l.flush()?;
+                return Ok(entry);
             }
         };
-
-        if args.verbose {
-            log!("startle: [{}] ({}/{})", item.file_name, idx + 1, total_files);
-            log_verbose_calls(&contigs, &calls);
-        }
 
         let flags = all_flags(&contigs, &calls);
         let has_warnings = flags.iter().any(|f| !is_note(f));
@@ -1003,12 +1071,19 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
             GenomeStatus::Ok
         };
 
-        if !args.quiet {
-            for f in &flags {
-                if is_note(f) {
-                    log!("startle: note: {}: flag {}: {}", item.file_name, f.0, f.1);
-                } else {
-                    log!("startle: warning: {}: flag {}: {}", item.file_name, f.0, f.1);
+        if args.verbose || (!args.quiet && !flags.is_empty()) {
+            let _g = stderr_mutex.lock().unwrap();
+            if args.verbose {
+                log!("startle: [{}] ({}/{})", item.file_name, idx + 1, total_files);
+                log_verbose_calls(&contigs, &calls);
+            }
+            if !args.quiet {
+                for f in &flags {
+                    if is_note(f) {
+                        log!("startle: note: {}: flag {}: {}", item.file_name, f.0, f.1);
+                    } else {
+                        log!("startle: warning: {}: flag {}: {}", item.file_name, f.0, f.1);
+                    }
                 }
             }
         }
@@ -1042,10 +1117,15 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
         }
 
         let entry = build_genome_report(item.stem.clone(), item.file_name.clone(), &contigs, &seqs, &calls, &flags, status);
-        write_log_entry(&mut log_out, idx + 1, total_files, &entry, t0.elapsed().as_secs_f64())?;
-        log_out.flush()?;
-        report_entries.push(entry);
-    }
+        let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut l = log_mutex.lock().unwrap();
+        write_log_entry(&mut *l, done, total_files, &entry, t0.elapsed().as_secs_f64())?;
+        l.flush()?;
+        Ok(entry)
+    });
+
+    let report_entries: Vec<GenomeReport> = per_file_results.into_iter().collect::<Result<_>>()?;
+    let mut log_sink = log_mutex.into_inner().unwrap();
 
     let run_report = RunReport {
         version: LONG_VERSION.to_string(),
@@ -1057,8 +1137,15 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
     write_report_md_file(&report_md_path, &run_report, Some(&report_path))?;
 
     let total_elapsed = run_t0.elapsed().as_secs_f64();
-    write_log_footer(&mut log_out, &run_report, total_elapsed)?;
-    log_out.finish()?;
+    write_log_footer(&mut log_sink, &run_report, total_elapsed)?;
+    match log_sink {
+        LogSink::Direct(mut f) => f.flush()?,
+        LogSink::Buffered(bytes) => {
+            let mut out = open_output_creating_parents(&log_path)?;
+            out.write_all(&bytes)?;
+            out.finish()?;
+        }
+    }
 
     let summary = run_report.summary();
     if summary.genomes_failed > 0 {
@@ -1096,6 +1183,7 @@ fn write_report_md_file(path: &Path, report: &RunReport, tsv_path: Option<&Path>
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_log_header<W: Write>(
     out: &mut W,
     started_utc: &str,
@@ -1104,12 +1192,14 @@ fn write_log_header<W: Write>(
     report_tsv: Option<&Path>,
     report_md: Option<&Path>,
     n_files: usize,
+    threads: usize,
 ) -> Result<()> {
     writeln!(out, "# startle runtime log (non-reproducible: contains timestamps, paths, and timings)")?;
     writeln!(out, "started_utc: {started_utc}")?;
     writeln!(out, "version: {LONG_VERSION}")?;
     let cmd: Vec<String> = std::env::args().collect();
     writeln!(out, "command: {}", cmd.join(" "))?;
+    writeln!(out, "threads: {threads}")?;
     writeln!(out, "input: {}", input.map_or_else(|| "stdin".to_string(), |p| p.display().to_string()))?;
     if let Some(d) = out_dir {
         writeln!(out, "out_dir: {}", d.display())?;
@@ -1178,16 +1268,11 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
     if args.bypass_sd && !args.quiet {
         log!("startle: note: -n is ignored (startle's upstream motif model is always data-driven)");
     }
-    if let Some(j) = args.jobs
-        && j > 1
-        && !args.quiet
-    {
-        log!("startle: note: -j {j} accepted; running single-threaded");
-    }
     if matches!(args.mode, ProdigalMode::Meta) && args.training_file.is_some() {
         bail!("-t cannot be combined with -p meta");
     }
 
+    let threads = startle::parallel::resolve_threads(args.jobs);
     let contigs = startle::read_fasta_or_stdin(args.input.as_deref())?;
     let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
 
@@ -1196,7 +1281,7 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
     let (calls, run_type) = match args.mode {
         ProdigalMode::Meta => {
             let bank = load_bank_for_meta(args.bank.as_deref())?;
-            let calls = run_bank_mode(&contigs, &seqs, &bank, true, None, None, args.closed, false)?;
+            let calls = run_bank_mode(&contigs, &seqs, &bank, true, None, None, args.closed, threads, false)?;
             (calls, "Metagenomic")
         }
         ProdigalMode::Single => {
@@ -1205,7 +1290,7 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
             {
                 let loaded = startle::load_model(tpath)?;
                 let table = loaded.table;
-                let pred = predict::predict_with_model_closed(&seqs, &loaded, args.closed)?;
+                let pred = predict::predict_with_model_options(&seqs, &loaded, args.closed, threads)?;
                 let (genes, scores) = split_scores(pred.genes);
                 let calls = Calls {
                     genes,
@@ -1224,6 +1309,7 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
                     check_contigs: true,
                     adapt_contigs: true,
                     closed: args.closed,
+                    threads,
                 };
                 let calls = run_genomics_mode(
                     Model::Default,
@@ -1547,6 +1633,7 @@ fn run_bank_mode(
     gc_window: Option<f64>,
     adapt_prior: Option<f64>,
     closed: bool,
+    threads: usize,
     verbose: bool,
 ) -> Result<Calls> {
     let defaults = if use_meta_defaults {
@@ -1566,6 +1653,7 @@ fn run_bank_mode(
         adapt_prior_genes,
         adapt_rounds: defaults.adapt_rounds,
         closed,
+        threads,
     };
     let (pred_genes, choices) = predict::predict_with_bank(seqs, bank, opts)?;
     if verbose {
@@ -1657,18 +1745,17 @@ fn call_genes(
         Model::Longest | Model::Atg => {
             let rule = if matches!(model, Model::Longest) { StartRule::Longest } else { StartRule::Atg };
             let (genes, missing) = match given {
-                None => (
-                    seqs.iter()
-                        .map(|s| {
-                            let mut gs = baseline::predict(s, code, rule);
-                            if gopts.closed {
-                                gs.retain(|g| !g.partial_5p && !g.partial_3p);
-                            }
-                            gs
-                        })
-                        .collect(),
-                    vec![],
-                ),
+                None => {
+                    let weights: Vec<usize> = seqs.iter().map(|s| s.len()).collect();
+                    let gs = startle::parallel::map_weighted(&weights, gopts.threads, |i| {
+                        let mut gs = baseline::predict(seqs[i], code, rule);
+                        if gopts.closed {
+                            gs.retain(|g| !g.partial_5p && !g.partial_3p);
+                        }
+                        gs
+                    });
+                    (gs, vec![])
+                }
                 Some(given) => {
                     seqs.iter().zip(given).map(|(s, g)| baseline::predict_at_stops(s, code, rule, g)).unzip()
                 }
