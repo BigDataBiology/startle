@@ -617,14 +617,14 @@ fn run_predict(args: PredictArgs, warnings_are_errors: bool) -> Result<()> {
         || args.report_md.is_some()
         || args.log.is_some();
     if args.gff.is_some() || !any_output {
-        write_predict_gff(args.gff.as_deref(), &contigs, &calls, &flags)?;
+        write_predict_gff(args.gff.as_deref(), &contigs, &calls, &flags, threads)?;
     }
 
     if let Some(faa_path) = &args.faa {
-        write_faa(faa_path, &contigs, &calls.genes, &calls.contig_tables, !args.no_stop_codon)?;
+        write_faa(faa_path, &contigs, &calls.genes, &calls.contig_tables, !args.no_stop_codon, threads)?;
     }
     if let Some(fna_path) = &args.fna {
-        write_fna(fna_path, &contigs, &calls.genes)?;
+        write_fna(fna_path, &contigs, &calls.genes, threads)?;
     }
 
     if args.report.is_some() || args.report_md.is_some() || args.log.is_some() {
@@ -818,7 +818,7 @@ fn log_verbose_calls(contigs: &[Contig], calls: &Calls) {
     }
 }
 
-fn write_predict_gff(path: Option<&Path>, contigs: &[Contig], calls: &Calls, flags: &[Flag]) -> Result<()> {
+fn write_predict_gff(path: Option<&Path>, contigs: &[Contig], calls: &Calls, flags: &[Flag], threads: usize) -> Result<()> {
     let mut out = startle::create_output(path)?;
     startle::write_gff_header(&mut out, contigs)?;
     for note in &calls.header_comments {
@@ -827,8 +827,27 @@ fn write_predict_gff(path: Option<&Path>, contigs: &[Contig], calls: &Calls, fla
     for (name, msg) in flags {
         writeln!(out, "# startle: flag {name}: {msg}")?;
     }
-    for (i, c) in contigs.iter().enumerate() {
-        startle::write_gff_genes(&mut out, &c.id, &calls.genes[i], calls.contig_scores(i))?;
+    if threads <= 1 || contigs.len() <= 1 {
+        for (i, c) in contigs.iter().enumerate() {
+            startle::write_gff_genes(&mut out, &c.id, &calls.genes[i], calls.contig_scores(i))?;
+        }
+    } else {
+        let n_chunks = (threads * 4).min(contigs.len());
+        let chunk_size = contigs.len().div_ceil(n_chunks);
+        let n_chunks = contigs.len().div_ceil(chunk_size);
+        let chunks: Vec<Result<Vec<u8>>> = startle::parallel::map_indexed(n_chunks, threads, |ci| {
+            let start = ci * chunk_size;
+            let end = (start + chunk_size).min(contigs.len());
+            let mut buf = Vec::new();
+            for (i, c) in contigs[start..end].iter().enumerate() {
+                let idx = start + i;
+                startle::write_gff_genes(&mut buf, &c.id, &calls.genes[idx], calls.contig_scores(idx))?;
+            }
+            Ok(buf)
+        });
+        for chunk in chunks {
+            out.write_all(&chunk?)?;
+        }
     }
     out.finish()?;
     Ok(())
@@ -1068,6 +1087,7 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
         }
 
         if status == GenomeStatus::Ok {
+            let fmt_threads = if total_files == 1 { threads } else { 1 };
             if let Some(dir) = &save_model_dir {
                 let mut trained = calls
                     .model
@@ -1083,15 +1103,15 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
             }
             if let Some(dir) = &gff_dir {
                 let path = dir.join(format!("{}.gff{comp_suffix}", item.stem));
-                write_predict_gff(Some(&path), contigs, calls, &flags)?;
+                write_predict_gff(Some(&path), contigs, calls, &flags, fmt_threads)?;
             }
             if let Some(dir) = &faa_dir {
                 let path = dir.join(format!("{}.faa{comp_suffix}", item.stem));
-                write_faa(&path, contigs, &calls.genes, &calls.contig_tables, !args.no_stop_codon)?;
+                write_faa(&path, contigs, &calls.genes, &calls.contig_tables, !args.no_stop_codon, fmt_threads)?;
             }
             if let Some(dir) = &fna_dir {
                 let path = dir.join(format!("{}.fna{comp_suffix}", item.stem));
-                write_fna(&path, contigs, &calls.genes)?;
+                write_fna(&path, contigs, &calls.genes, fmt_threads)?;
             }
         }
 
@@ -1611,40 +1631,54 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
     // Coordinate output: Prodigal always writes coordinates (to `-o` or stdout).
     let fmt: CoordFormat = args.format.into();
     let mut out = startle::create_output(args.output.as_deref())?;
-    match fmt {
-        CoordFormat::Gff => {
-            startle::write_gff_header(&mut out, &contigs)?;
-            for note in &calls.header_comments {
-                writeln!(out, "# startle: {note}")?;
-            }
-            for (name, msg) in &flags {
-                writeln!(out, "# startle: flag {name}: {msg}")?;
-            }
-            for (i, c) in contigs.iter().enumerate() {
-                let tbl = calls.contig_tables.get(i).copied().unwrap_or(11);
-                startle::write_prodigal_gff(&mut out, c, i + 1, &calls.genes[i], calls.contig_scores(i), tbl, run_type)?;
+    if matches!(fmt, CoordFormat::Gff) {
+        startle::write_gff_header(&mut out, &contigs)?;
+        for note in &calls.header_comments {
+            writeln!(out, "# startle: {note}")?;
+        }
+        for (name, msg) in &flags {
+            writeln!(out, "# startle: flag {name}: {msg}")?;
+        }
+    }
+    if threads <= 1 || contigs.len() <= 1 {
+        for (i, c) in contigs.iter().enumerate() {
+            let tbl = calls.contig_tables.get(i).copied().unwrap_or(11);
+            match fmt {
+                CoordFormat::Gff => startle::write_prodigal_gff(&mut out, c, i + 1, &calls.genes[i], calls.contig_scores(i), tbl, run_type)?,
+                CoordFormat::Sco => startle::write_sco(&mut out, c, i + 1, &calls.genes[i], tbl, run_type)?,
+                CoordFormat::Gbk => startle::write_gbk(&mut out, c, i + 1, &calls.genes[i], calls.contig_scores(i), tbl, run_type)?,
             }
         }
-        CoordFormat::Sco => {
-            for (i, c) in contigs.iter().enumerate() {
+    } else {
+        let n_chunks = (threads * 4).min(contigs.len());
+        let chunk_size = contigs.len().div_ceil(n_chunks);
+        let n_chunks = contigs.len().div_ceil(chunk_size);
+        let chunks: Vec<Result<Vec<u8>>> = startle::parallel::map_indexed(n_chunks, threads, |ci| {
+            let start = ci * chunk_size;
+            let end = (start + chunk_size).min(contigs.len());
+            let mut buf = Vec::new();
+            for (j, c) in contigs[start..end].iter().enumerate() {
+                let i = start + j;
                 let tbl = calls.contig_tables.get(i).copied().unwrap_or(11);
-                startle::write_sco(&mut out, c, i + 1, &calls.genes[i], tbl, run_type)?;
+                match fmt {
+                    CoordFormat::Gff => startle::write_prodigal_gff(&mut buf, c, i + 1, &calls.genes[i], calls.contig_scores(i), tbl, run_type)?,
+                    CoordFormat::Sco => startle::write_sco(&mut buf, c, i + 1, &calls.genes[i], tbl, run_type)?,
+                    CoordFormat::Gbk => startle::write_gbk(&mut buf, c, i + 1, &calls.genes[i], calls.contig_scores(i), tbl, run_type)?,
+                }
             }
-        }
-        CoordFormat::Gbk => {
-            for (i, c) in contigs.iter().enumerate() {
-                let tbl = calls.contig_tables.get(i).copied().unwrap_or(11);
-                startle::write_gbk(&mut out, c, i + 1, &calls.genes[i], calls.contig_scores(i), tbl, run_type)?;
-            }
+            Ok(buf)
+        });
+        for chunk in chunks {
+            out.write_all(&chunk?)?;
         }
     }
     out.finish()?;
 
     if let Some(faa_path) = &args.proteins {
-        write_faa(faa_path, &contigs, &calls.genes, &calls.contig_tables, true)?;
+        write_faa(faa_path, &contigs, &calls.genes, &calls.contig_tables, true, threads)?;
     }
     if let Some(fna_path) = &args.nucleotides {
-        write_fna(fna_path, &contigs, &calls.genes)?;
+        write_fna(fna_path, &contigs, &calls.genes, threads)?;
     }
     Ok(())
 }
@@ -2085,25 +2119,70 @@ fn write_faa(
     genes: &[Vec<Gene>],
     contig_tables: &[u8],
     include_stop: bool,
+    threads: usize,
 ) -> Result<()> {
     let mut out = startle::create_output(Some(path))?;
-    let mut codes: BTreeMap<u8, GeneticCode> = BTreeMap::new();
-    for (i, c) in contigs.iter().enumerate() {
-        let tbl = contig_tables.get(i).copied().unwrap_or(11);
-        let code = match codes.entry(tbl) {
-            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::btree_map::Entry::Vacant(e) => e.insert(GeneticCode::new(tbl)?),
-        };
-        startle::write_proteins(&mut out, c, i + 1, &genes[i], code, include_stop)?;
+    if threads <= 1 || contigs.len() <= 1 {
+        let mut codes: BTreeMap<u8, GeneticCode> = BTreeMap::new();
+        for (i, c) in contigs.iter().enumerate() {
+            let tbl = contig_tables.get(i).copied().unwrap_or(11);
+            let code = match codes.entry(tbl) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => e.insert(GeneticCode::new(tbl)?),
+            };
+            startle::write_proteins(&mut out, c, i + 1, &genes[i], code, include_stop)?;
+        }
+    } else {
+        let n_chunks = (threads * 4).min(contigs.len());
+        let chunk_size = contigs.len().div_ceil(n_chunks);
+        let n_chunks = contigs.len().div_ceil(chunk_size);
+        let chunks: Vec<Result<Vec<u8>>> = startle::parallel::map_indexed(n_chunks, threads, |ci| {
+            let start = ci * chunk_size;
+            let end = (start + chunk_size).min(contigs.len());
+            let mut codes: BTreeMap<u8, GeneticCode> = BTreeMap::new();
+            let mut buf = Vec::new();
+            for (j, c) in contigs[start..end].iter().enumerate() {
+                let i = start + j;
+                let tbl = contig_tables.get(i).copied().unwrap_or(11);
+                let code = match codes.entry(tbl) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => e.insert(GeneticCode::new(tbl)?),
+                };
+                startle::write_proteins(&mut buf, c, i + 1, &genes[i], code, include_stop)?;
+            }
+            Ok(buf)
+        });
+        for chunk in chunks {
+            out.write_all(&chunk?)?;
+        }
     }
     out.finish()?;
     Ok(())
 }
 
-fn write_fna(path: &Path, contigs: &[Contig], genes: &[Vec<Gene>]) -> Result<()> {
+fn write_fna(path: &Path, contigs: &[Contig], genes: &[Vec<Gene>], threads: usize) -> Result<()> {
     let mut out = startle::create_output(Some(path))?;
-    for (i, c) in contigs.iter().enumerate() {
-        startle::write_nucleotides(&mut out, c, i + 1, &genes[i])?;
+    if threads <= 1 || contigs.len() <= 1 {
+        for (i, c) in contigs.iter().enumerate() {
+            startle::write_nucleotides(&mut out, c, i + 1, &genes[i])?;
+        }
+    } else {
+        let n_chunks = (threads * 4).min(contigs.len());
+        let chunk_size = contigs.len().div_ceil(n_chunks);
+        let n_chunks = contigs.len().div_ceil(chunk_size);
+        let chunks: Vec<Result<Vec<u8>>> = startle::parallel::map_indexed(n_chunks, threads, |ci| {
+            let start = ci * chunk_size;
+            let end = (start + chunk_size).min(contigs.len());
+            let mut buf = Vec::new();
+            for (j, c) in contigs[start..end].iter().enumerate() {
+                let i = start + j;
+                startle::write_nucleotides(&mut buf, c, i + 1, &genes[i])?;
+            }
+            Ok(buf)
+        });
+        for chunk in chunks {
+            out.write_all(&chunk?)?;
+        }
     }
     out.finish()?;
     Ok(())

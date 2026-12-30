@@ -59,14 +59,21 @@ pub fn input_flags(contigs: &[Contig]) -> Vec<Flag> {
             format!("{} contigs repeat the name of an earlier one, e.g. {id}: the output does not tell them apart", repeated.len()),
         );
     }
-    let mut n_invalid = 0;
+    let mut n_invalid = 0usize;
     let mut example = None;
     for c in contigs {
-        let mut invalid = c.seq.iter().filter(|b| !is_dna_code(**b)).peekable();
-        if let (None, Some(&&b)) = (example, invalid.peek()) {
-            example = Some((b, &c.id));
+        let mut bad = 0usize;
+        for &b in &c.seq {
+            bad += usize::from(!IS_DNA_CODE[b as usize]);
         }
-        n_invalid += invalid.count();
+        if bad > 0 {
+            if example.is_none()
+                && let Some(&b) = c.seq.iter().find(|&&b| !IS_DNA_CODE[b as usize])
+            {
+                example = Some((b, &c.id));
+            }
+            n_invalid += bad;
+        }
     }
     if let Some((b, id)) = example {
         flag(
@@ -80,10 +87,17 @@ pub fn input_flags(contigs: &[Contig]) -> Vec<Flag> {
     flags
 }
 
-/// Whether an upper-case character is an IUPAC code for DNA (ambiguous or not).
-fn is_dna_code(b: u8) -> bool {
-    b"ACGTNRYSWKMBDHV".contains(&b)
-}
+/// Lookup table for upper-case IUPAC DNA codes (`ACGTNRYSWKMBDHV`).
+const IS_DNA_CODE: [bool; 256] = {
+    let mut t = [false; 256];
+    let codes = b"ACGTNRYSWKMBDHV";
+    let mut i = 0;
+    while i < codes.len() {
+        t[codes[i] as usize] = true;
+        i += 1;
+    }
+    t
+};
 
 #[cfg(test)]
 mod tests {

@@ -48,6 +48,10 @@ impl Format {
     }
 }
 
+/// Buffer size for file and decompression I/O (64 KiB reduces syscalls 8× vs
+/// the 8 KiB std default while keeping per-stream memory tiny).
+const IO_BUF_CAPACITY: usize = 64 * 1024;
+
 /// Read `input`, decompressing it if it starts with the magic bytes of a
 /// [`Format`]. Files of several concatenated streams (as written by `bgzip`,
 /// `pbzip2`, `pzstd` or `cat`) are read to the end.
@@ -55,16 +59,16 @@ pub fn reader<'a, R: Read + Send + 'a>(mut input: R) -> io::Result<Box<dyn BufRe
     let mut head = Vec::with_capacity(MAGIC_LEN);
     input.by_ref().take(MAGIC_LEN as u64).read_to_end(&mut head)?;
     let format = Format::from_magic(&head);
-    let input = BufReader::new(Cursor::new(head).chain(input));
+    let input = BufReader::with_capacity(IO_BUF_CAPACITY, Cursor::new(head).chain(input));
     let mut out: Box<dyn BufRead + Send + 'a> = match format {
         None => Box::new(input),
-        Some(Format::Gzip) => Box::new(BufReader::new(flate2::bufread::MultiGzDecoder::new(input))),
-        Some(Format::Bzip2) => Box::new(BufReader::new(bzip2::bufread::MultiBzDecoder::new(input))),
-        Some(Format::Xz) => Box::new(BufReader::new(lzma_rust2::XzReader::new(input, true))),
+        Some(Format::Gzip) => Box::new(BufReader::with_capacity(IO_BUF_CAPACITY, flate2::bufread::MultiGzDecoder::new(input))),
+        Some(Format::Bzip2) => Box::new(BufReader::with_capacity(IO_BUF_CAPACITY, bzip2::bufread::MultiBzDecoder::new(input))),
+        Some(Format::Xz) => Box::new(BufReader::with_capacity(IO_BUF_CAPACITY, lzma_rust2::XzReader::new(input, true))),
         Some(Format::Zstd) => {
             let mut decoder = FrameDecoder::new();
             decoder.set_content_checksum(ContentChecksum::Verify);
-            Box::new(BufReader::new(StreamingDecoder::new_with_decoder(input, decoder)))
+            Box::new(BufReader::with_capacity(IO_BUF_CAPACITY, StreamingDecoder::new_with_decoder(input, decoder)))
         }
     };
     // Report corrupt data here: FASTA parsers take an error in the first

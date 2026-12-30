@@ -66,16 +66,40 @@ pub fn write_gff_header<W: Write>(out: &mut W, contigs: &[Contig]) -> Result<()>
     Ok(())
 }
 
+/// Zero-allocation formatter for a GFF score column (`{:.2}` or `.`).
+struct GffScore(Option<f64>);
+
+impl std::fmt::Display for GffScore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(s) => write!(f, "{s:.2}"),
+            None => f.write_str("."),
+        }
+    }
+}
+
+/// Zero-allocation formatter for Prodigal's `score={:.2};` attribute.
+struct ScoreAttr(Option<f64>);
+
+impl std::fmt::Display for ScoreAttr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(s) => write!(f, "score={s:.2};"),
+            None => Ok(()),
+        }
+    }
+}
+
 /// The GFF score of gene `i`: its log-likelihood ratio
 /// ([`crate::predict::Scored`]), or `.` if the genes have no scores.
-fn gff_score(scores: Option<&[f64]>, i: usize) -> String {
-    scores.map_or_else(|| ".".to_string(), |s| format!("{:.2}", s[i]))
+fn gff_score(scores: Option<&[f64]>, i: usize) -> GffScore {
+    GffScore(scores.map(|s| s[i]))
 }
 
 /// The `score=` attribute of gene `i` in Prodigal's formats, or nothing if the
 /// genes have no scores.
-fn score_attribute(scores: Option<&[f64]>, i: usize) -> String {
-    scores.map_or_else(String::new, |s| format!("score={:.2};", s[i]))
+fn score_attribute(scores: Option<&[f64]>, i: usize) -> ScoreAttr {
+    ScoreAttr(scores.map(|s| s[i]))
 }
 
 /// Write the genes of one contig as GFF3 `CDS` lines: 1-based inclusive

@@ -89,8 +89,7 @@ pub fn read_fasta(path: &Path) -> Result<Vec<Contig>> {
 /// in error messages. An empty input has no records, and a header may have no
 /// sequence: these are for the caller to flag ([`flags::input_flags`]).
 pub fn read_fasta_from<R: Read + Send>(input: R, name: &str) -> Result<Vec<Contig>> {
-    let mut input = BufReader::new(compress::reader(input).with_context(|| format!("cannot read {name}"))?);
-    // needletail rejects blank lines at the start, and an empty input.
+    let mut input = compress::reader(input).with_context(|| format!("cannot read {name}"))?;
     let first = loop {
         let buffer = input.fill_buf().with_context(|| format!("cannot read {name}"))?;
         if buffer.is_empty() {
@@ -103,9 +102,11 @@ pub fn read_fasta_from<R: Read + Send>(input: R, name: &str) -> Result<Vec<Conti
             break b;
         }
     };
-    // It also rejects a last header without sequence, but not with a blank line.
-    let end: &[u8] = if first == b'>' { b"\n\n" } else { b"" };
-    let mut reader = needletail::parse_fastx_reader(input.chain(end)).with_context(|| format!("cannot read FASTA from {name}"))?;
+    if first == b'>' {
+        return parse_fasta_bufread(&mut *input, name);
+    }
+    // FASTQ (and any other non-FASTA formats/errors) delegate to needletail.
+    let mut reader = needletail::parse_fastx_reader(input).with_context(|| format!("cannot read FASTA from {name}"))?;
     let mut contigs = Vec::new();
     while let Some(record) = reader.next() {
         let record = record.with_context(|| format!("invalid record in {name}"))?;
@@ -116,6 +117,119 @@ pub fn read_fasta_from<R: Read + Send>(input: R, name: &str) -> Result<Vec<Conti
         }
         let seq = record.seq().to_ascii_uppercase();
         contigs.push(Contig { id, seq });
+    }
+    Ok(contigs)
+}
+
+/// Fast 8-byte SWAR search for the first `\n` or `\r` byte in `s`.
+#[inline]
+fn find_nl_or_cr(s: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const NL: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+    const CR: u64 = 0x0d0d_0d0d_0d0d_0d0d;
+
+    let (chunks, rem) = s.as_chunks::<8>();
+    for (ci, &chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(chunk);
+        let x1 = w ^ NL;
+        let m1 = x1.wrapping_sub(LO) & !x1 & HI;
+        let x2 = w ^ CR;
+        let m2 = x2.wrapping_sub(LO) & !x2 & HI;
+        let m = m1 | m2;
+        if m != 0 {
+            return Some(ci * 8 + (m.trailing_zeros() as usize >> 3));
+        }
+    }
+    let rem_start = chunks.len() * 8;
+    for (j, &b) in rem.iter().enumerate() {
+        if b == b'\n' || b == b'\r' {
+            return Some(rem_start + j);
+        }
+    }
+    None
+}
+
+/// Fast single-pass FASTA parser operating directly on a `BufRead` buffer:
+/// avoids double-buffering and double-copying while using 8-byte SWAR newline
+/// scanning and in-place ASCII uppercasing.
+fn parse_fasta_bufread(input: &mut dyn BufRead, name: &str) -> Result<Vec<Contig>> {
+    let mut contigs: Vec<Contig> = Vec::new();
+    let mut in_header = false;
+    let mut at_line_start = true;
+    let mut header_buf: Vec<u8> = Vec::new();
+    let mut cur_id: Option<String> = None;
+    let mut cur_seq: Vec<u8> = Vec::new();
+
+    let finish_header = |header_buf: &mut Vec<u8>| -> Result<String> {
+        let trimmed = header_buf.strip_suffix(b"\r").unwrap_or(header_buf);
+        let s = String::from_utf8_lossy(trimmed);
+        let id = s.split_whitespace().next().unwrap_or("").to_string();
+        header_buf.clear();
+        if id.is_empty() {
+            bail!("record with an empty identifier in {name}");
+        }
+        Ok(id)
+    };
+
+    loop {
+        let buf = input.fill_buf().with_context(|| format!("cannot read {name}"))?;
+        if buf.is_empty() {
+            break;
+        }
+        let len = buf.len();
+        let mut pos = 0usize;
+        while pos < len {
+            if in_header {
+                if let Some(rel) = buf[pos..].iter().position(|&b| b == b'\n') {
+                    header_buf.extend_from_slice(&buf[pos..pos + rel]);
+                    cur_id = Some(finish_header(&mut header_buf)?);
+                    in_header = false;
+                    at_line_start = true;
+                    pos += rel + 1;
+                } else {
+                    header_buf.extend_from_slice(&buf[pos..]);
+                    pos = len;
+                }
+            } else {
+                if at_line_start && buf[pos] == b'>' {
+                    if let Some(id) = cur_id.take() {
+                        contigs.push(Contig { id, seq: std::mem::take(&mut cur_seq) });
+                    }
+                    in_header = true;
+                    at_line_start = false;
+                    pos += 1;
+                    continue;
+                }
+                match find_nl_or_cr(&buf[pos..]) {
+                    Some(rel) => {
+                        if rel > 0 {
+                            let old = cur_seq.len();
+                            cur_seq.extend_from_slice(&buf[pos..pos + rel]);
+                            cur_seq[old..].make_ascii_uppercase();
+                        }
+                        let hit = buf[pos + rel];
+                        at_line_start = hit == b'\n';
+                        pos += rel + 1;
+                    }
+                    None => {
+                        let old = cur_seq.len();
+                        cur_seq.extend_from_slice(&buf[pos..]);
+                        cur_seq[old..].make_ascii_uppercase();
+                        at_line_start = false;
+                        pos = len;
+                    }
+                }
+            }
+        }
+        input.consume(len);
+    }
+
+    if in_header {
+        let id = finish_header(&mut header_buf)?;
+        contigs.push(Contig { id, seq: Vec::new() });
+    } else if let Some(id) = cur_id.take() {
+        contigs.push(Contig { id, seq: cur_seq });
     }
     Ok(contigs)
 }
@@ -217,7 +331,7 @@ pub fn create_output(path: Option<&Path>) -> Result<Output> {
         _ => (Box::new(std::io::stdout()), None),
     };
     let out: Box<dyn Write> = Box::new(UntilClosed { out, closed: false });
-    Ok(Output(BufWriter::new(compress::Writer::new(out, format)?)))
+    Ok(Output(BufWriter::with_capacity(64 * 1024, compress::Writer::new(out, format)?)))
 }
 
 /// Write a model bank to `path`, compressed (deterministically) according to
@@ -349,5 +463,40 @@ mod tests {
         write_gff_header(&mut buf, &contigs).unwrap();
         let text = String::from_utf8(buf).unwrap();
         assert_eq!(text, "##gff-version 3\n##sequence-region a 1 4\n##sequence-region b 1 2\n");
+    }
+
+    #[test]
+    fn fast_fasta_parser_handles_edge_cases() {
+        // Leading whitespace, CRLF, multi-line lowercase, blank lines, empty last contig.
+        let raw = b"\n \r\n>c1 extra desc\r\nacgt\r\n\r\nTTgg\n>c2\r\n>c3";
+        let contigs = read_fasta_from(&raw[..], "edge").unwrap();
+        assert_eq!(contigs.len(), 3);
+        assert_eq!((contigs[0].id.as_str(), contigs[0].seq.as_slice()), ("c1", b"ACGTTTGG".as_slice()));
+        assert_eq!((contigs[1].id.as_str(), contigs[1].seq.as_slice()), ("c2", b"".as_slice()));
+        assert_eq!((contigs[2].id.as_str(), contigs[2].seq.as_slice()), ("c3", b"".as_slice()));
+
+        // Tiny chunk reader (3 bytes at a time) splitting headers and CRLFs across buffers.
+        struct Chunked<'a>(&'a [u8]);
+        impl std::io::Read for Chunked<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.len().min(3).min(buf.len());
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let chunked = read_fasta_from(Chunked(raw), "chunked").unwrap();
+        assert_eq!(chunked.len(), contigs.len());
+        for (a, b) in chunked.iter().zip(&contigs) {
+            assert_eq!((&a.id, &a.seq), (&b.id, &b.seq));
+        }
+
+        // Empty input, empty identifier, FASTQ fallback, and garbage input.
+        assert!(read_fasta_from(&b"  \n\r\n"[..], "empty").unwrap().is_empty());
+        assert!(read_fasta_from(&b">  \nACGT\n"[..], "no_id").is_err());
+        assert!(read_fasta_from(&b"not a fasta"[..], "bad").is_err());
+        let fq = read_fasta_from(&b"@r1 desc\nacgt\n+\nIIII\n"[..], "fq").unwrap();
+        assert_eq!(fq.len(), 1);
+        assert_eq!((fq[0].id.as_str(), fq[0].seq.as_slice()), ("r1", b"ACGT".as_slice()));
     }
 }
