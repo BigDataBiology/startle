@@ -10,6 +10,9 @@ first release is in `docs/model-history.md`.
   screening lists, context weights, suffix-score arena, DP arrays, and start
   scores) while keeping outputs bit-for-bit identical (~19% faster on the
   23-genome 500 bp benchmark, single-threaded, with slightly lower peak RSS).
+- Faster overlap concentration fitting during adaptation: fold counts `<= 1`
+  out of the leave-one-out grid search in `OverlapDist::fit` (~7.7% faster
+  on the 23-genome 5 kb `--meta` benchmark, single-threaded).
 - Multithreading (`-j`/`--threads` / `--jobs`, default `1`; `-j auto` or `-j 0`
   respects CPU affinity, Linux cgroup quotas, and HPC scheduler variables such as
   `SLURM_CPUS_PER_TASK`, `PBS_NP`, `NCPUS`, `NSLOTS`, `LSB_DJOB_NUMPROC`, and

@@ -270,32 +270,36 @@ fn best_concentration(counts: &[f64], total: f64, shape: &Geometrics, seen_mass:
     }
     let ln_seen = seen_mass.ln();
     let (ln_c0, ln_c1, ln_s0, ln_s1) = shape.ln_params();
-    let g: Vec<(f64, f64, f64)> = counts
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| **n > 0.0)
-        .map(|(i, &n)| {
-            let n_loo = (n - 1.0).max(0.0);
-            let ln_n_loo = if n_loo > 0.0 { n_loo.ln() } else { f64::NEG_INFINITY };
+    // Bins with 0 < n <= 1 have (n - 1).max(0) == 0, so their term reduces to
+    // n * (ln_c + ln_g - ln_den). Fold them into scalar `tail_n` and drop the
+    // c-independent sum(n * ln_g) constant; hoist -total * ln_den outside the loop.
+    let mut g = Vec::new();
+    let mut tail_n = 0.0;
+    for (i, &n) in counts.iter().enumerate() {
+        if n <= 0.0 {
+            continue;
+        }
+        if n > 1.0 {
+            let ln_n_loo = (n - 1.0).ln();
             let om1 = i as f64;
             let ln_p = log_sum_exp2(ln_c0 + om1 * ln_s0, ln_c1 + om1 * ln_s1);
-            (n, ln_n_loo, ln_p - ln_seen)
-        })
-        .collect();
+            g.push((n, ln_n_loo, ln_p - ln_seen));
+        } else {
+            tail_n += n;
+        }
+    }
     let total_m1 = (total - 1.0).max(0.0);
     let mut best = (f64::NEG_INFINITY, (200.0f64 * 0.1).exp());
     for i in -40..=200 {
         let ln_c = i as f64 * 0.1;
         let c = ln_c.exp();
         let ln_den = (total_m1 + c).ln();
-        let v: f64 = g
-            .iter()
-            .map(|&(n, ln_n_loo, ln_g)| {
-                let ln_cg = ln_c + ln_g;
-                let ln_num = log_sum_exp2(ln_n_loo, ln_cg);
-                n * (ln_num - ln_den)
-            })
-            .sum();
+        let mut v = tail_n * ln_c - total * ln_den;
+        for &(n, ln_n_loo, ln_g) in &g {
+            let ln_cg = ln_c + ln_g;
+            let ln_num = log_sum_exp2(ln_n_loo, ln_cg);
+            v += n * ln_num;
+        }
         if v > best.0 {
             best = (v, c);
         }
@@ -455,6 +459,75 @@ mod tests {
         for o in [1, 4, 197, 2500, 10_000] {
             let lp = dist.ln_p(o);
             assert!(lp.is_finite(), "o={o}: lp={lp}");
+        }
+    }
+
+    fn best_concentration_naive(counts: &[f64], total: f64, shape: &Geometrics, seen_mass: f64) -> f64 {
+        if total < 2.0 {
+            return (200.0f64 * 0.1).exp();
+        }
+        let ln_seen = seen_mass.ln();
+        let (ln_c0, ln_c1, ln_s0, ln_s1) = shape.ln_params();
+        let g: Vec<(f64, f64, f64)> = counts
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| **n > 0.0)
+            .map(|(i, &n)| {
+                let n_loo = (n - 1.0).max(0.0);
+                let ln_n_loo = if n_loo > 0.0 { n_loo.ln() } else { f64::NEG_INFINITY };
+                let om1 = i as f64;
+                let ln_p = log_sum_exp2(ln_c0 + om1 * ln_s0, ln_c1 + om1 * ln_s1);
+                (n, ln_n_loo, ln_p - ln_seen)
+            })
+            .collect();
+        let total_m1 = (total - 1.0).max(0.0);
+        let mut best = (f64::NEG_INFINITY, (200.0f64 * 0.1).exp());
+        for i in -40..=200 {
+            let ln_c = i as f64 * 0.1;
+            let c = ln_c.exp();
+            let ln_den = (total_m1 + c).ln();
+            let v: f64 = g
+                .iter()
+                .map(|&(n, ln_n_loo, ln_g)| {
+                    let ln_cg = ln_c + ln_g;
+                    let ln_num = log_sum_exp2(ln_n_loo, ln_cg);
+                    n * (ln_num - ln_den)
+                })
+                .sum();
+            if v > best.0 {
+                best = (v, c);
+            }
+        }
+        best.1
+    }
+
+    #[test]
+    fn best_concentration_matches_naive_grid_search() {
+        let shape = Geometrics { pi: [0.7, 0.3], s: [0.75, 0.96] };
+        let cases: &[(&str, Vec<f64>, Option<usize>)] = &[
+            ("all_le_one_total_ge_two", vec![0.4, 0.6, 1.0, 0.8, 0.25, 0.0, 0.95], None),
+            ("all_le_one_truncated", vec![1.0, 1.0, 0.5, 0.5], Some(60)),
+            ("boundary_around_one", vec![1.0 - 1e-12, 1.0, 1.0 + 1e-12, 0.0, 1.0 + 1e-6, 1.0 - 1e-6], None),
+            ("mixed_fractional_and_integer", vec![0.25, 0.5, 0.0, 42.0, 1.0, 1.5, 0.0, 12.75, 0.15, 3.0], None),
+            ("mixed_spiky_long_tail", {
+                let mut h = vec![0.0; 400];
+                h[0] = 15.0;
+                h[3] = 80.5;
+                h[10] = 1.0;
+                h[11] = 1.0 + 1e-12;
+                h[12] = 1.0 - 1e-12;
+                h[196] = 0.45;
+                h[399] = 0.25;
+                h
+            }, None),
+            ("total_below_two", vec![0.6, 0.9], None),
+        ];
+        for (name, counts, limit) in cases {
+            let total: f64 = counts.iter().sum();
+            let seen_mass = shape.mass_up_to(*limit);
+            let got = best_concentration(counts, total, &shape, seen_mass);
+            let expected = best_concentration_naive(counts, total, &shape, seen_mass);
+            assert_eq!(got.to_bits(), expected.to_bits(), "{name}: got={got} expected={expected}");
         }
     }
 }
