@@ -852,6 +852,11 @@ impl SuffixArena {
         Self::default()
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.data.clear();
+        self.meta.clear();
+    }
+
     pub fn push(&mut self, scores: &OrfSuffixScores) -> usize {
         let idx = self.meta.len();
         let offset = self.data.len();
@@ -896,7 +901,7 @@ impl SuffixArena {
 /// Precomputed 6-frame background codon/hexamer counts of a contig, so
 /// [`Self::log_lik`] can score many bank models in `O(unique_hexamers)` time
 /// instead of re-scanning all 6 reading frames per model.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct BgContigCounts {
     /// Non-zero `(codon_idx, count)` pairs for run-start codons across all 6 frames.
     first_codons: Vec<(u8, f64)>,
@@ -910,8 +915,24 @@ impl BgContigCounts {
     /// Count 6-frame codons and transitions from `(fwd, rev)` using a caller-owned
     /// 4096-entry scratch buffer (zeroed on return).
     pub fn from_encoded(fwd: &Encoded, rev: &Encoded, scratch: &mut [u32; N_HEXAMERS]) -> Self {
+        let mut out = Self::default();
+        let mut touched = Vec::new();
+        out.fill_from_encoded(fwd, rev, scratch, &mut touched);
+        out
+    }
+
+    /// As [`Self::from_encoded`], reusing `self` and `touched` buffers.
+    pub(crate) fn fill_from_encoded(
+        &mut self,
+        fwd: &Encoded,
+        rev: &Encoded,
+        scratch: &mut [u32; N_HEXAMERS],
+        touched: &mut Vec<u16>,
+    ) {
+        self.first_codons.clear();
+        self.transitions.clear();
+        touched.clear();
         let mut fc_arr = [0u32; 64];
-        let mut touched: Vec<u16> = Vec::new();
         let n = fwd.len();
         if !fwd.has_ambig && n >= 6 {
             // Clean sequence: every position 0..n-5 is a transition in exactly
@@ -938,21 +959,20 @@ impl BgContigCounts {
                 }
                 scratch[rc] += 1;
             }
-            let first_codons: Vec<(u8, f64)> = fc_arr
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| **c > 0)
-                .map(|(c, &cnt)| (c as u8, cnt as f64))
-                .collect();
-            let mut transitions = Vec::with_capacity(touched.len());
-            for h in touched {
+            for (c, &cnt) in fc_arr.iter().enumerate() {
+                if cnt > 0 {
+                    self.first_codons.push((c as u8, cnt as f64));
+                }
+            }
+            self.transitions.reserve(touched.len());
+            for &h in touched.iter() {
                 let cnt = scratch[h as usize];
                 scratch[h as usize] = 0;
-                transitions.push((h, cnt as f64));
+                self.transitions.push((h, cnt as f64));
             }
             let codons_scored = 2 * (n - 2);
-            let scale = n as f64 / (3.0 * codons_scored as f64);
-            return BgContigCounts { first_codons, transitions, scale };
+            self.scale = n as f64 / (3.0 * codons_scored as f64);
+            return;
         }
         let mut codons_scored = 0usize;
         for seq in [fwd, rev] {
@@ -986,20 +1006,18 @@ impl BgContigCounts {
                 }
             }
         }
-        let first_codons: Vec<(u8, f64)> = fc_arr
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| **c > 0)
-            .map(|(c, &cnt)| (c as u8, cnt as f64))
-            .collect();
-        let mut transitions = Vec::with_capacity(touched.len());
-        for h in touched {
+        for (c, &cnt) in fc_arr.iter().enumerate() {
+            if cnt > 0 {
+                self.first_codons.push((c as u8, cnt as f64));
+            }
+        }
+        self.transitions.reserve(touched.len());
+        for &h in touched.iter() {
             let cnt = scratch[h as usize];
             scratch[h as usize] = 0;
-            transitions.push((h, cnt as f64));
+            self.transitions.push((h, cnt as f64));
         }
-        let scale = if codons_scored == 0 { 0.0 } else { n as f64 / (3.0 * codons_scored as f64) };
-        BgContigCounts { first_codons, transitions, scale }
+        self.scale = if codons_scored == 0 { 0.0 } else { n as f64 / (3.0 * codons_scored as f64) };
     }
 
     /// Exact background codon-chain log-likelihood (matching
@@ -1775,5 +1793,35 @@ mod tests {
             assert!((stops_ad[k] - stops_base[k]).abs() < 1e-12);
         }
         assert!((sm_ad - sm_base).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bg_contig_counts_reuse_matches_fresh() {
+        let mut h = HexamerCounts::new();
+        h.add_background(b"ATGGCTGCTAAAGCTTTTTGGCCACCGGTTAACCGATG");
+        let (codon_lp, trans_lp) = h.bg_chain();
+        let seqs: &[&[u8]] = &[
+            b"ATGGCTGCTAAAGCTGCTTTTTGGCCACCGGTTAACCGGTTAAAGCT",
+            b"ATGNNNGCTTAANNNATGCCCGGGTTT",
+            b"ATGAA",
+            b"",
+            b"CCCCCCCCCCCCGGGGGGGGGGGG",
+            b"ATGGCTAAAGCTTTT",
+        ];
+        let mut scratch = [0u32; N_HEXAMERS];
+        let mut touched = Vec::new();
+        let mut reused = BgContigCounts::default();
+        for seq in seqs {
+            let fwd = Encoded::new(seq);
+            let rev = fwd.reverse_complement();
+            let fresh = BgContigCounts::from_encoded(&fwd, &rev, &mut scratch);
+            assert!(scratch.iter().all(|&v| v == 0));
+            reused.fill_from_encoded(&fwd, &rev, &mut scratch, &mut touched);
+            assert!(scratch.iter().all(|&v| v == 0));
+            assert_eq!(reused.scale.to_bits(), fresh.scale.to_bits());
+            assert_eq!(reused.first_codons, fresh.first_codons);
+            assert_eq!(reused.transitions, fresh.transitions);
+            assert_eq!(reused.log_lik(&codon_lp, &trans_lp).to_bits(), fresh.log_lik(&codon_lp, &trans_lp).to_bits());
+        }
     }
 }

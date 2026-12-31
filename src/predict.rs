@@ -449,6 +449,13 @@ impl Prepared<'_> {
         out
     }
 
+    /// As [`Self::context_weights`], reusing caller-owned `out`.
+    fn context_weights_into(&self, model: &Model, out: &mut Vec<f64>) {
+        out.clear();
+        out.reserve(self.start_windows.len());
+        model.context.window_weights(&self.start_windows, out);
+    }
+
     /// The windows of ORF `k`'s candidate starts.
     fn orf_start_windows(&self, k: usize) -> &[Window] {
         &self.start_windows[self.start_offsets[k]..self.start_offsets[k + 1]]
@@ -1081,18 +1088,27 @@ fn predict_contig(p: &Prepared, model: &Model, start_scores: &mut StartScores) -
 /// As [`predict_contig`], also returning the optimal parse score (total DP
 /// log-likelihood ratio against the all-intergenic null).
 fn predict_contig_with_score(p: &Prepared, model: &Model, start_scores: &mut StartScores) -> (Vec<Scored>, f64) {
+    let mut scratch = ScoringScratch::default();
+    predict_contig_with_score_scratch(p, model, start_scores, &mut scratch)
+}
+
+fn predict_contig_with_score_scratch(
+    p: &Prepared,
+    model: &Model,
+    start_scores: &mut StartScores,
+    scratch: &mut ScoringScratch,
+) -> (Vec<Scored>, f64) {
     let n = p.seq.len();
-    let context = p.context_weights(model);
+    p.context_weights_into(model, &mut scratch.context);
     match &model.adjacency {
         // No overlap limit: overlapping genes count their shared bases once,
         // which needs each candidate's coding evidence.
         Some(beta) if beta.limit().is_none() => {
             // Flat arena holding suffix scores only for ORFs with positive candidates.
-            let mut arena = SuffixArena::new();
-            let mut cands = Vec::new();
-            let mut evidence = Vec::new();
-            let mut buf = Vec::new();
-            let mut spare = Vec::new();
+            scratch.arena.clear();
+            scratch.cands.clear();
+            scratch.evidence.clear();
+            let mut evidence = std::mem::take(&mut scratch.evidence);
             for (k, o) in p.orfs.iter().enumerate() {
                 let Some(sb) = score_begin(o) else { continue };
                 let suffix = match p.sf_rates.get(k) {
@@ -1102,40 +1118,39 @@ fn predict_contig_with_score(p: &Prepared, model: &Model, start_scores: &mut Sta
                         body_end(o),
                         r,
                         if model.generative_active { adj } else { 0.0 },
-                        std::mem::take(&mut spare),
+                        std::mem::take(&mut scratch.spare),
                     ),
-                    None => model.coding.orf_suffix_scores_in(p.strand_seq(o.strand), sb, body_end(o), std::mem::take(&mut spare)),
+                    None => model.coding.orf_suffix_scores_in(p.strand_seq(o.strand), sb, body_end(o), std::mem::take(&mut scratch.spare)),
                 };
-                let ctx = &context[p.start_offsets[k]..p.start_offsets[k + 1]];
-                buf.clear();
-                orf_candidates_scored(o, p.strand_seq(o.strand), model, n, MIN_GENE_LEN, sb, &suffix, ctx, start_scores, &mut buf);
-                if buf.iter().any(|c| c.score > 0.0) {
-                    let slot = arena.push(&suffix);
+                let ctx = &scratch.context[p.start_offsets[k]..p.start_offsets[k + 1]];
+                scratch.buf.clear();
+                orf_candidates_scored(o, p.strand_seq(o.strand), model, n, MIN_GENE_LEN, sb, &suffix, ctx, start_scores, &mut scratch.buf);
+                if scratch.buf.iter().any(|c| c.score > 0.0) {
+                    let slot = scratch.arena.push(&suffix);
                     let has_sf = suffix.has_stopfree();
-                    for c in buf.drain(..).filter(|c| c.score > 0.0) {
+                    for c in scratch.buf.drain(..).filter(|c| c.score > 0.0) {
                         let (begin, _) = strand_span(&c.gene, n);
                         let first = (begin - sb) / 3;
                         let mix_all = if has_sf { suffix.score_at(first) } else { 0.0 };
                         evidence.push(adjacency::Evidence { orf: slot, first, stop: !o.open_3p, mix_all });
-                        cands.push(c);
+                        scratch.cands.push(c);
                     }
                 }
-                spare = suffix.typical;
+                scratch.spare = suffix.typical;
             }
-            adjacency::decode_counting_once_with_score(
-                cands,
-                &adjacency::SharedBases {
-                    scores: &arena,
-                    evidence,
-                    nonneg: model.nonneg_shared,
-                    saved_ig_per_bp: model.saved_ig_per_bp,
-                },
-                beta,
-            )
+            let shared = adjacency::SharedBases {
+                scores: &scratch.arena,
+                evidence,
+                nonneg: model.nonneg_shared,
+                saved_ig_per_bp: model.saved_ig_per_bp,
+            };
+            let res = adjacency::decode_counting_once_with_score_into(&scratch.cands, &shared, beta, &mut scratch.dp);
+            scratch.evidence = shared.evidence;
+            res
         }
-        Some(beta) => adjacency::decode_with_score(candidates(p, model, &context, start_scores), beta),
+        Some(beta) => adjacency::decode_with_score(candidates(p, model, &scratch.context, start_scores), beta),
         None => {
-            let gs = decode(candidates(p, model, &context, start_scores));
+            let gs = decode(candidates(p, model, &scratch.context, start_scores));
             let s = gs.iter().map(|c| c.score).sum();
             (gs, s)
         }
@@ -2024,10 +2039,32 @@ pub struct PreparedBank<'a> {
     adapt_prior_genes: Option<f64>,
 }
 
+/// Reusable per-worker buffers for contig scoring and DP decoding (kept
+/// separate from [`BankScratch`] so non-meta callers never allocate the
+/// 16 KiB background hexamer table).
+#[derive(Default)]
+struct ScoringScratch {
+    context: Vec<f64>,
+    arena: SuffixArena,
+    cands: Vec<Scored>,
+    evidence: Vec<adjacency::Evidence>,
+    buf: Vec<Scored>,
+    spare: Vec<f64>,
+    dp: adjacency::DpScratch,
+}
+
 /// Reusable per-worker scratch buffers for [`PreparedBank::predict_contig`].
 pub struct BankScratch {
     bg: Box<[u32; crate::coding::N_HEXAMERS]>,
+    bg_touched: Vec<u16>,
+    bg_counts: crate::coding::BgContigCounts,
+    selected: Vec<usize>,
+    stage2: Vec<(usize, Option<f64>)>,
+    tbl_scores: Vec<(f64, usize, f64)>,
+    needed_tables: Vec<(u8, usize, bool)>,
     start_scores: StartScores,
+    best_start_scores: StartScores,
+    scoring: ScoringScratch,
 }
 
 impl Default for BankScratch {
@@ -2041,7 +2078,15 @@ impl BankScratch {
     pub fn new() -> Self {
         BankScratch {
             bg: Box::new([0u32; crate::coding::N_HEXAMERS]),
+            bg_touched: Vec::new(),
+            bg_counts: crate::coding::BgContigCounts::default(),
+            selected: Vec::new(),
+            stage2: Vec::new(),
+            tbl_scores: Vec::new(),
+            needed_tables: Vec::new(),
             start_scores: Vec::new(),
+            best_start_scores: Vec::new(),
+            scoring: ScoringScratch::default(),
         }
     }
 }
@@ -2084,7 +2129,7 @@ impl<'a> PreparedBank<'a> {
         scratch: &mut BankScratch,
     ) -> (Vec<Scored>, BankChoice) {
         let do_adapt = opts.adapt || opts.adapt_prior_genes.is_some();
-        predict_bank_contig(seq, self, opts, do_adapt, &mut scratch.bg, &mut scratch.start_scores)
+        predict_bank_contig(seq, self, opts, do_adapt, scratch)
     }
 }
 
@@ -2131,14 +2176,13 @@ fn predict_bank_contig(
     prepared: &PreparedBank,
     opts: BankOptions,
     do_adapt: bool,
-    bg_scratch: &mut [u32; crate::coding::N_HEXAMERS],
-    start_scores: &mut StartScores,
+    scratch: &mut BankScratch,
 ) -> (Vec<Scored>, BankChoice) {
     let entries = &prepared.entries;
     let tables = &prepared.tables;
     let enc_fwd = Encoded::new(seq);
     let enc_rev = enc_fwd.reverse_complement();
-    let bg_counts = crate::coding::BgContigCounts::from_encoded(&enc_fwd, &enc_rev, bg_scratch);
+    scratch.bg_counts.fill_from_encoded(&enc_fwd, &enc_rev, &mut scratch.bg, &mut scratch.bg_touched);
     let (mut gc_n, mut acgt_n) = (0usize, 0usize);
     for &b in &enc_fwd.bases {
         if b != crate::code::NO_BASE {
@@ -2152,81 +2196,80 @@ fn predict_bank_contig(
 
     // Candidate bank indices after optional GC pre-filter (always keeping
     // the closest model per translation table so no table is dropped).
-    let mut selected: Vec<usize> = match opts.gc_window {
-        None => (0..entries.len()).collect(),
+    scratch.selected.clear();
+    match opts.gc_window {
+        None => scratch.selected.extend(0..entries.len()),
         Some(w) => {
-            let mut keep: Vec<usize> = entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| (e.gc - contig_gc).abs() <= w)
-                .map(|(i, _)| i)
-                .collect();
+            for (i, e) in entries.iter().enumerate() {
+                if (e.gc - contig_gc).abs() <= w {
+                    scratch.selected.push(i);
+                }
+            }
             for &t in tables {
-                if !keep.iter().any(|&i| entries[i].trained.table == t)
+                if !scratch.selected.iter().any(|&i| entries[i].trained.table == t)
                     && let Some((best_i, _)) = entries
                         .iter()
                         .enumerate()
                         .filter(|(_, e)| e.trained.table == t)
                         .min_by(|(_, a), (_, b)| (a.gc - contig_gc).abs().total_cmp(&(b.gc - contig_gc).abs()))
                 {
-                    keep.push(best_i);
+                    scratch.selected.push(best_i);
                 }
             }
-            keep.sort_unstable();
-            keep
+            scratch.selected.sort_unstable();
         }
-    };
-    selected.dedup();
+    }
+    scratch.selected.dedup();
 
     // Stage-1 screening: when `opts.screen_top = Some(m)` (with m >= 1),
     // rank GC-eligible models within each translation table by exact
     // null-model log-likelihood `ln P_null(contig | M_k)` and retain the
     // top `m` per table for exact Stage-2 DP evaluation (caching `bg_ll` so
     // it is never computed twice).
-    let mut stage2: Vec<(usize, Option<f64>)> = Vec::with_capacity(selected.len());
+    scratch.stage2.clear();
     if let Some(top_m) = opts.screen_top.filter(|&m| m > 0) {
         for &t in tables {
-            let mut tbl_scores: Vec<(f64, usize, f64)> = Vec::new();
-            for &idx in &selected {
+            scratch.tbl_scores.clear();
+            for &idx in &scratch.selected {
                 if entries[idx].trained.table != t {
                     continue;
                 }
                 let e = &entries[idx];
                 let (c_lp, t_lp) = e.ensure_bg();
-                let bg_ll = bg_counts.log_lik(c_lp, t_lp);
+                let bg_ll = scratch.bg_counts.log_lik(c_lp, t_lp);
                 let null_ll = e.ln_pi_ig + seq.len() as f64 * e.ln_1m_q + bg_ll;
-                tbl_scores.push((null_ll, idx, bg_ll));
+                scratch.tbl_scores.push((null_ll, idx, bg_ll));
             }
-            if tbl_scores.len() > top_m {
-                tbl_scores.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                tbl_scores.truncate(top_m);
+            if scratch.tbl_scores.len() > top_m {
+                scratch.tbl_scores.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                scratch.tbl_scores.truncate(top_m);
             }
-            stage2.extend(tbl_scores.into_iter().map(|(_, idx, bg_ll)| (idx, Some(bg_ll))));
+            scratch.stage2.extend(scratch.tbl_scores.iter().map(|&(_, idx, bg_ll)| (idx, Some(bg_ll))));
         }
-        stage2.sort_unstable_by_key(|&(idx, _)| idx);
+        scratch.stage2.sort_unstable_by_key(|&(idx, _)| idx);
     } else {
-        stage2.extend(selected.iter().map(|&idx| (idx, None)));
+        scratch.stage2.extend(scratch.selected.iter().map(|&idx| (idx, None)));
     }
 
     // Prepare one `(table, Prepared, Vec<OrfLocalCounts>)` per distinct
     // translation table needed for Stage 2 (at most 2-3 tables, so a small
     // Vec avoids per-contig HashMap allocation/hashing and moves the
     // encoded strands into the last table without an extra clone).
-    let mut needed_tables: Vec<(u8, usize, bool)> = Vec::with_capacity(tables.len());
-    for &(idx, _) in &stage2 {
+    scratch.needed_tables.clear();
+    for &(idx, _) in &scratch.stage2 {
         let t = entries[idx].trained.table;
         let need_sf = entries[idx].trained.features.stopfree;
-        if let Some(slot) = needed_tables.iter_mut().find(|(tbl, _, _)| *tbl == t) {
+        if let Some(slot) = scratch.needed_tables.iter_mut().find(|(tbl, _, _)| *tbl == t) {
             slot.2 |= need_sf;
         } else {
-            needed_tables.push((t, idx, need_sf));
+            scratch.needed_tables.push((t, idx, need_sf));
         }
     }
     let mut by_table: Vec<(u8, Prepared, Vec<crate::coding::OrfLocalCounts>)> =
-        Vec::with_capacity(needed_tables.len());
+        Vec::with_capacity(scratch.needed_tables.len());
     let mut enc_pair = Some([enc_fwd, enc_rev]);
-    for (ti, &(t, rep_idx, need_sf)) in needed_tables.iter().enumerate() {
-        let enc = if ti + 1 == needed_tables.len() {
+    for (ti, &(t, rep_idx, need_sf)) in scratch.needed_tables.iter().enumerate() {
+        let enc = if ti + 1 == scratch.needed_tables.len() {
             enc_pair.take().expect("encoded pair")
         } else {
             enc_pair.as_ref().expect("encoded pair").clone()
@@ -2254,9 +2297,13 @@ fn predict_bank_contig(
     }
 
     let mut best_ll = f64::NEG_INFINITY;
-    let mut best_idx = stage2[0].0;
+    let mut best_idx = scratch.stage2[0].0;
     let mut best_genes = Vec::new();
-    let mut best_start_scores = Vec::new();
+    scratch.best_start_scores.clear();
+    let stage2 = std::mem::take(&mut scratch.stage2);
+    let bg_counts = std::mem::take(&mut scratch.bg_counts);
+    let mut start_scores = std::mem::take(&mut scratch.start_scores);
+    let mut best_start_scores = std::mem::take(&mut scratch.best_start_scores);
 
     for &(idx, cached_bg_ll) in &stage2 {
         let e = &entries[idx];
@@ -2286,17 +2333,20 @@ fn predict_bank_contig(
             p.sf_rates.clear();
         }
         start_scores.clear();
-        let (genes, dp_score) = predict_contig_with_score(p, &bm.model, start_scores);
+        let (genes, dp_score) = predict_contig_with_score_scratch(p, &bm.model, &mut start_scores, &mut scratch.scoring);
         let ll = e.ln_pi_ig + seq.len() as f64 * e.ln_1m_q + bg_ll + dp_score;
         if ll > best_ll {
             best_ll = ll;
             best_idx = idx;
             best_genes = genes;
             if do_adapt {
-                std::mem::swap(&mut best_start_scores, start_scores);
+                std::mem::swap(&mut best_start_scores, &mut start_scores);
             }
         }
     }
+    scratch.stage2 = stage2;
+    scratch.bg_counts = bg_counts;
+    scratch.start_scores = start_scores;
 
     // Complete genes are the only observations counted by `adapt_contig`, so
     // 0 complete genes is an exact no-op (no arbitrary gene-count threshold).
@@ -2320,6 +2370,9 @@ fn predict_bank_contig(
             let ap = AdaptPrior::new(winner.trained, opts.adapt_prior_genes, shape_init);
             adapt_contig_core(p, local_counts, &ap, &winner.code, &winner.stops, best_genes, best_start_scores, rounds)
         };
+        scratch.best_start_scores = Vec::new();
+    } else {
+        scratch.best_start_scores = best_start_scores;
     }
 
     (
@@ -2945,5 +2998,41 @@ mod tests {
         );
         let r = round_stats(&p, &[vec![gene(9, Gtg)]], &[vec![gene(9, Gtg)]], &model([0.0; 3]));
         assert_eq!((r.new, r.start_codons, r.upstream_starts, r.trimmed_bp), (0, [0, 1, 0], 1, 6));
+    }
+
+    #[test]
+    fn bank_scratch_reuse_matches_fresh() {
+        let code = GeneticCode::new(11).unwrap();
+        let mut s1 = 19;
+        let (seq1, _) = synthetic_genome(&mut s1);
+        let rc1 = reverse_complement(&seq1);
+        let m1 = predict(&[&seq1], &code, Features::full(), DEFAULT_MAX_ROUNDS).model.expect("trained m1");
+        let bank = TrainedBank { comment: None, gc_window: None, models: vec![("t11".into(), m1)] };
+        let prepared = PreparedBank::new(&bank, None).unwrap();
+
+        let short = &seq1[..seq1.len().min(600)];
+        let mut ambig = short.to_vec();
+        if ambig.len() > 100 {
+            ambig[40..50].fill(b'N');
+        }
+        let contigs: &[&[u8]] = &[&seq1, short, b"", &ambig, &rc1, short, &seq1];
+
+        for adapt in [false, true] {
+            let opts = BankOptions { adapt, ..BankOptions::meta_default() };
+            let mut reused = BankScratch::new();
+            for seq in contigs {
+                let mut fresh = BankScratch::new();
+                let (got_g, got_c) = prepared.predict_contig(seq, opts, &mut reused);
+                let (want_g, want_c) = prepared.predict_contig(seq, opts, &mut fresh);
+                assert_eq!(got_g.len(), want_g.len());
+                for (a, b) in got_g.iter().zip(&want_g) {
+                    assert_eq!(a.gene, b.gene);
+                    assert_eq!(a.score.to_bits(), b.score.to_bits());
+                }
+                assert_eq!(got_c.model_idx, want_c.model_idx);
+                assert_eq!(got_c.table, want_c.table);
+                assert_eq!(got_c.log_lik.to_bits(), want_c.log_lik.to_bits());
+            }
+        }
     }
 }

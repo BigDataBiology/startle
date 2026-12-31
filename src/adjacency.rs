@@ -395,11 +395,38 @@ pub fn decode_counting_once(cands: Vec<Scored>, shared: &SharedBases, beta: &Adj
     decode_counting_once_with_score(cands, shared, beta).0
 }
 
+/// Reusable scratch buffers for chain decoding.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DpScratch {
+    ends: Vec<usize>,
+    lefts: Vec<usize>,
+    strands: Vec<u8>,
+    scores: Vec<f64>,
+    orig_idx: Vec<usize>,
+    keyed_packed: Vec<(u64, u32)>,
+    ev: Vec<Evidence>,
+    f: Vec<f64>,
+    back: Vec<usize>,
+    run_val: [Vec<f64>; 2],
+    run_idx: [Vec<usize>; 2],
+}
+
 /// As [`decode_counting_once`], also returning the optimal chain score.
 pub fn decode_counting_once_with_score(cands: Vec<Scored>, shared: &SharedBases, beta: &Adjacency) -> (Vec<Scored>, f64) {
+    let mut scratch = DpScratch::default();
+    decode_counting_once_with_score_into(&cands, shared, beta, &mut scratch)
+}
+
+/// As [`decode_counting_once_with_score`], reusing caller-owned `scratch` buffers.
+pub(crate) fn decode_counting_once_with_score_into(
+    cands: &[Scored],
+    shared: &SharedBases,
+    beta: &Adjacency,
+    scratch: &mut DpScratch,
+) -> (Vec<Scored>, f64) {
     assert_eq!(cands.len(), shared.evidence.len());
     assert!(beta.limit().is_none(), "counting shared bases once is for β without an overlap limit");
-    decode_impl(cands, Some(shared), beta)
+    decode_impl_into(cands, Some(shared), beta, scratch)
 }
 
 const NO_PRED: usize = usize::MAX;
@@ -413,9 +440,19 @@ fn prune_thresh(best: f64, max_w: f64, min_sg: f64) -> f64 {
 }
 
 fn decode_impl(cands: Vec<Scored>, shared: Option<&SharedBases>, beta: &Adjacency) -> (Vec<Scored>, f64) {
+    let mut scratch = DpScratch::default();
+    decode_impl_into(&cands, shared, beta, &mut scratch)
+}
+
+fn decode_impl_into(
+    cands: &[Scored],
+    shared: Option<&SharedBases>,
+    beta: &Adjacency,
+    scratch: &mut DpScratch,
+) -> (Vec<Scored>, f64) {
     let limit = beta.limit();
     if let Some(l) = limit {
-        for c in &cands {
+        for c in cands {
             assert!(c.gene.len() > l, "gene shorter than the overlap limit");
         }
     }
@@ -423,14 +460,20 @@ fn decode_impl(cands: Vec<Scored>, shared: Option<&SharedBases>, beta: &Adjacenc
     // Sort compact keys using stable driftsort: `cands` arrives in 6 monotonic
     // reading-frame runs (3 ascending forward, 3 descending reverse), which
     // driftsort detects and merges in O(n) instead of O(n log n) quicksort.
-    let mut ends = Vec::with_capacity(n);
-    let mut lefts = Vec::with_capacity(n);
-    let mut strands = Vec::with_capacity(n);
-    let mut scores = Vec::with_capacity(n);
-    let mut orig_idx = Vec::with_capacity(n);
+    scratch.ends.clear();
+    scratch.lefts.clear();
+    scratch.strands.clear();
+    scratch.scores.clear();
+    scratch.orig_idx.clear();
+    scratch.ends.reserve(n);
+    scratch.lefts.reserve(n);
+    scratch.strands.reserve(n);
+    scratch.scores.reserve(n);
+    scratch.orig_idx.reserve(n);
     let mut packed_ok = false;
     if n < (1usize << 31) {
-        let mut keyed: Vec<(u64, u32)> = Vec::with_capacity(n);
+        scratch.keyed_packed.clear();
+        scratch.keyed_packed.reserve(n);
         let mut overflow = false;
         for (i, c) in cands.iter().enumerate() {
             if c.gene.right > u32::MAX as usize {
@@ -439,17 +482,17 @@ fn decode_impl(cands: Vec<Scored>, shared: Option<&SharedBases>, beta: &Adjacenc
             }
             let hi = ((c.gene.right as u64) << 32) | (c.gene.left as u64);
             let lo = (u32::from(c.gene.strand == Strand::Reverse) << 31) | (i as u32);
-            keyed.push((hi, lo));
+            scratch.keyed_packed.push((hi, lo));
         }
         if !overflow {
-            keyed.sort_unstable();
-            for &(hi, lo) in &keyed {
+            scratch.keyed_packed.sort_unstable();
+            for &(hi, lo) in &scratch.keyed_packed {
                 let i = (lo & 0x7fff_ffff) as usize;
-                ends.push((hi >> 32) as usize);
-                lefts.push((hi & 0xffff_ffff) as usize);
-                strands.push((lo >> 31) as u8);
-                scores.push(cands[i].score);
-                orig_idx.push(i);
+                scratch.ends.push((hi >> 32) as usize);
+                scratch.lefts.push((hi & 0xffff_ffff) as usize);
+                scratch.strands.push((lo >> 31) as u8);
+                scratch.scores.push(cands[i].score);
+                scratch.orig_idx.push(i);
             }
             packed_ok = true;
         }
@@ -462,25 +505,44 @@ fn decode_impl(cands: Vec<Scored>, shared: Option<&SharedBases>, beta: &Adjacenc
             .collect();
         keyed.sort_unstable();
         for &(r, l, s, i) in &keyed {
-            ends.push(r);
-            lefts.push(l);
-            strands.push(s);
-            scores.push(cands[i].score);
-            orig_idx.push(i);
+            scratch.ends.push(r);
+            scratch.lefts.push(l);
+            scratch.strands.push(s);
+            scratch.scores.push(cands[i].score);
+            scratch.orig_idx.push(i);
         }
     }
 
-    let (f, back) = if let (Some(sh), Some(ov)) = (shared, &beta.overlap) {
-        let ev: Vec<Evidence> = orig_idx.iter().map(|&i| sh.evidence[i]).collect();
-        decode_dp_counting_once(&ends, &lefts, &strands, &scores, &ev, sh, beta, ov)
+    if let (Some(sh), Some(ov)) = (shared, &beta.overlap) {
+        scratch.ev.clear();
+        scratch.ev.reserve(n);
+        for &i in &scratch.orig_idx {
+            scratch.ev.push(sh.evidence[i]);
+        }
+        decode_dp_counting_once_into(
+            &scratch.ends,
+            &scratch.lefts,
+            &scratch.strands,
+            &scratch.scores,
+            &scratch.ev,
+            sh,
+            beta,
+            ov,
+            &mut scratch.f,
+            &mut scratch.back,
+            &mut scratch.run_val,
+            &mut scratch.run_idx,
+        );
     } else {
-        decode_dp_simple(&ends, &lefts, &strands, &scores, beta, limit)
-    };
+        let (f, back) = decode_dp_simple(&scratch.ends, &scratch.lefts, &scratch.strands, &scratch.scores, beta, limit);
+        scratch.f = f;
+        scratch.back = back;
+    }
 
     // The best call ends in the candidate with the largest F, if positive.
     let mut last = NO_PRED;
     let mut top = 0.0;
-    for (i, &v) in f.iter().enumerate() {
+    for (i, &v) in scratch.f.iter().enumerate() {
         if v > top {
             top = v;
             last = i;
@@ -488,8 +550,8 @@ fn decode_impl(cands: Vec<Scored>, shared: Option<&SharedBases>, beta: &Adjacenc
     }
     let mut out = Vec::new();
     while last != NO_PRED {
-        out.push(cands[orig_idx[last]].clone());
-        last = back[last];
+        out.push(cands[scratch.orig_idx[last]].clone());
+        last = scratch.back[last];
     }
     out.sort_by_key(|c| (c.gene.left, c.gene.right, c.gene.strand == Strand::Reverse));
     (out, top)
@@ -518,7 +580,7 @@ fn eval_overlap_cand(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn decode_dp_counting_once(
+fn decode_dp_counting_once_into(
     ends: &[usize],
     lefts: &[usize],
     strands: &[u8],
@@ -527,12 +589,22 @@ fn decode_dp_counting_once(
     sh: &SharedBases,
     beta: &Adjacency,
     ov: &[OverlapWeights; 3],
-) -> (Vec<f64>, Vec<usize>) {
+    f: &mut Vec<f64>,
+    back: &mut Vec<usize>,
+    run_val: &mut [Vec<f64>; 2],
+    run_idx: &mut [Vec<usize>; 2],
+) {
     let n = ends.len();
-    let mut f = vec![0.0f64; n];
-    let mut back = vec![NO_PRED; n];
-    let mut run_val: [Vec<f64>; 2] = [vec![f64::NEG_INFINITY; n + 1], vec![f64::NEG_INFINITY; n + 1]];
-    let mut run_idx: [Vec<usize>; 2] = [vec![0usize; n + 1], vec![0usize; n + 1]];
+    f.clear();
+    f.resize(n, 0.0f64);
+    back.clear();
+    back.resize(n, NO_PRED);
+    for s in 0..2 {
+        run_val[s].clear();
+        run_val[s].resize(n + 1, f64::NEG_INFINITY);
+        run_idx[s].clear();
+        run_idx[s].resize(n + 1, 0usize);
+    }
     let far_w = [
         [beta.far(Arrangement::Tandem), beta.far(Arrangement::Divergent)],
         [beta.far(Arrangement::Convergent), beta.far(Arrangement::Tandem)],
@@ -736,7 +808,6 @@ fn decode_dp_counting_once(
             run_idx[g_s][i + 1] = i;
         }
     }
-    (f, back)
 }
 
 #[inline(never)]
@@ -1637,6 +1708,50 @@ mod tests {
                     assert_eq!(count_at_most(&ends, hi, x), want, "{ends:?} {hi} {x}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn decode_counting_once_scratch_reuse_matches_fresh() {
+        let mut rng = Rng(73);
+        let planted = planted_overlaps(&mut rng, 4000);
+        let mut counts = AdjacencyCounts::new();
+        counts.add_contig(&planted);
+        let beta = counts.model_any_overlap(None);
+        assert_eq!(beta.limit(), None);
+
+        let cases: &[Vec<Scored>] = &[
+            vec![
+                scored(Strand::Forward, 0, 180, 12.0),
+                scored(Strand::Forward, 150, 360, 14.0),
+                scored(Strand::Reverse, 320, 560, 15.0),
+                scored(Strand::Reverse, 540, 780, 11.0),
+                scored(Strand::Forward, 700, 940, 13.0),
+            ],
+            vec![scored(Strand::Forward, 10, 190, 8.0)],
+            vec![],
+            vec![
+                scored(Strand::Reverse, 0, 210, 9.5),
+                scored(Strand::Forward, 180, 420, 16.0),
+                scored(Strand::Forward, 390, 600, 12.5),
+            ],
+        ];
+        let mut dp = DpScratch::default();
+        let mut arena = SuffixArena::new();
+        for cands in cases {
+            arena.clear();
+            let mut evidence = Vec::with_capacity(cands.len());
+            for (i, c) in cands.iter().enumerate() {
+                let codons = (c.gene.len() / 3).max(1);
+                let typical: Vec<f64> = (0..=codons).map(|k| (codons - k) as f64 * 0.25 + (i as f64) * 0.01).collect();
+                let slot = arena.push(&crate::coding::OrfSuffixScores::plain(typical));
+                evidence.push(Evidence { orf: slot, first: 0, stop: true, mix_all: 0.0 });
+            }
+            let shared = SharedBases { scores: &arena, evidence, nonneg: true, saved_ig_per_bp: 0.02 };
+            let (got_g, got_s) = decode_counting_once_with_score_into(cands, &shared, &beta, &mut dp);
+            let (want_g, want_s) = decode_counting_once_with_score(cands.clone(), &shared, &beta);
+            assert_eq!(got_g, want_g);
+            assert_eq!(got_s.to_bits(), want_s.to_bits());
         }
     }
 }
