@@ -10,6 +10,10 @@ first release is in `docs/model-history.md`.
   screening lists, context weights, suffix-score arena, DP arrays, and start
   scores) while keeping outputs bit-for-bit identical (~19% faster on the
   23-genome 500 bp benchmark, single-threaded, with slightly lower peak RSS).
+- Faster model bank loading: replace the hand-rolled byte-by-byte CRC32 table
+  with `flate2::Crc` and hash complete lines directly from input slices without
+  per-byte buffering (~36% faster bank load single-threaded and ~29% faster on
+  4 threads; ~5–8% faster end-to-end on *E. coli* `--meta` benchmarks).
 - Faster overlap concentration fitting during adaptation: fold counts `<= 1`
   out of the leave-one-out grid search in `OverlapDist::fit` (~7.7% faster
   on the 23-genome 5 kb `--meta` benchmark, single-threaded).

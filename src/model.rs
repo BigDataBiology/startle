@@ -1094,42 +1094,21 @@ fn estimate_empirical_prior(models: &[TrainedModel]) -> Option<EmpiricalPrior> {
     })
 }
 
-/// Pure-Rust IEEE 802.3 CRC32 (polynomial `0xEDB8_8320`, same as gzip/zlib).
-struct Crc32 {
-    state: u32,
-}
+/// Pure-Rust IEEE 802.3 CRC32 (polynomial `0xEDB8_8320`, same as gzip/zlib),
+/// backed by the already-present `flate2` dependency.
+struct Crc32(flate2::Crc);
 
 impl Crc32 {
-    const TABLE: [u32; 256] = {
-        let mut t = [0u32; 256];
-        let mut i = 0usize;
-        while i < 256 {
-            let mut c = i as u32;
-            let mut k = 0;
-            while k < 8 {
-                c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
-                k += 1;
-            }
-            t[i] = c;
-            i += 1;
-        }
-        t
-    };
-
     fn new() -> Self {
-        Crc32 { state: 0xffff_ffff }
+        Crc32(flate2::Crc::new())
     }
 
     fn update(&mut self, bytes: &[u8]) {
-        let mut c = self.state;
-        for &b in bytes {
-            c = Self::TABLE[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
-        }
-        self.state = c;
+        self.0.update(bytes);
     }
 
     fn finish(&self) -> u32 {
-        !self.state
+        self.0.sum()
     }
 }
 
@@ -1153,6 +1132,23 @@ fn hash_line(crc: &mut Crc32, raw: &[u8]) {
     crc.update(b"\n");
 }
 
+fn feed_crc_lines(crc: &mut Crc32, line_buf: &mut Vec<u8>, mut data: &[u8]) {
+    while let Some(nl) = data.iter().position(|&b| b == b'\n') {
+        let raw = &data[..nl];
+        if line_buf.is_empty() {
+            hash_line(crc, raw);
+        } else {
+            line_buf.extend_from_slice(raw);
+            hash_line(crc, line_buf);
+            line_buf.clear();
+        }
+        data = &data[nl + 1..];
+    }
+    if !data.is_empty() {
+        line_buf.extend_from_slice(data);
+    }
+}
+
 struct CrcWriter<W> {
     inner: W,
     crc: Crc32,
@@ -1165,14 +1161,7 @@ impl<W> CrcWriter<W> {
     }
 
     fn feed(&mut self, data: &[u8]) {
-        for &b in data {
-            if b == b'\n' {
-                hash_line(&mut self.crc, &self.line_buf);
-                self.line_buf.clear();
-            } else {
-                self.line_buf.push(b);
-            }
-        }
+        feed_crc_lines(&mut self.crc, &mut self.line_buf, data);
     }
 
     fn finish_crc(&mut self) -> u32 {
@@ -1212,14 +1201,7 @@ impl<R> CrcBufRead<R> {
     }
 
     fn feed(&mut self, data: &[u8]) {
-        for &b in data {
-            if b == b'\n' {
-                hash_line(&mut self.crc, &self.line_buf);
-                self.line_buf.clear();
-            } else {
-                self.line_buf.push(b);
-            }
-        }
+        feed_crc_lines(&mut self.crc, &mut self.line_buf, data);
     }
 
     fn finish_crc(&mut self) -> u32 {
@@ -1248,18 +1230,7 @@ impl<R: BufRead> BufRead for CrcBufRead<R> {
         if amt > 0 {
             if let Ok(avail) = self.inner.fill_buf() {
                 let n = amt.min(avail.len());
-                // Copy slice out of `avail` into `line_buf` without holding borrow across consume.
-                let mut i = 0;
-                while i < n {
-                    let b = avail[i];
-                    if b == b'\n' {
-                        hash_line(&mut self.crc, &self.line_buf);
-                        self.line_buf.clear();
-                    } else {
-                        self.line_buf.push(b);
-                    }
-                    i += 1;
-                }
+                feed_crc_lines(&mut self.crc, &mut self.line_buf, &avail[..n]);
             }
             self.inner.consume(amt);
         }
@@ -1559,5 +1530,119 @@ mod tests {
         let mut c = Crc32::new();
         c.update(b"123456789");
         assert_eq!(c.finish(), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn bank_and_model_deserialize_edge_cases() {
+        use std::io::Read;
+        let mut seq = Vec::new();
+        for _ in 0..30 {
+            seq.extend_from_slice(b"TTAATTAATTAAATG");
+            seq.extend_from_slice(&b"GCCGCTGCG".repeat(25));
+            seq.extend_from_slice(b"TAA");
+        }
+        let code = GeneticCode::new(11).unwrap();
+        let m = predict::predict(&[&seq], &code, Features::full(), 3).model.unwrap();
+        let bank = TrainedBank {
+            comment: Some("edge-cases".to_string()),
+            gc_window: Some(0.08),
+            models: vec![("c0".to_string(), m.clone()), ("c1".to_string(), m)],
+        };
+        let mut lf_bytes = Vec::new();
+        bank.to_writer(&mut lf_bytes).unwrap();
+        let lf_txt = String::from_utf8(lf_bytes.clone()).unwrap();
+        let base_crc = bank.crc32();
+
+        // 1. Chunked CrcBufRead / CrcWriter across arbitrary byte boundaries matches whole-slice feed.
+        let sample = b"startle-model v1\r\ncomment skip me\r\n# skip too\n  table 11  \r\nno_trailing_nl";
+        let mut whole_w = CrcWriter::new(Vec::new());
+        whole_w.write_all(sample).unwrap();
+        let whole_crc = whole_w.finish_crc();
+        for chunk in [1usize, 2, 3, 5, 7, 13, 64] {
+            let mut cw = CrcWriter::new(Vec::new());
+            for part in sample.chunks(chunk) {
+                cw.write_all(part).unwrap();
+            }
+            assert_eq!(cw.finish_crc(), whole_crc, "CrcWriter chunk={chunk}");
+
+            let mut cr = CrcBufRead::new(std::io::Cursor::new(sample));
+            let mut buf = vec![0u8; chunk];
+            while cr.read(&mut buf).unwrap() > 0 {}
+            assert_eq!(cr.finish_crc(), whole_crc, "CrcBufRead chunk={chunk}");
+        }
+
+        // 2. CRLF line endings parse identically in serial and parallel modes.
+        let crlf_txt = lf_txt.replace('\n', "\r\n");
+        let crlf_serial = TrainedBank::from_bytes(crlf_txt.as_bytes()).unwrap();
+        let crlf_par = TrainedBank::from_bytes_threads(crlf_txt.as_bytes(), 4).unwrap();
+        assert_eq!(crlf_serial.crc32(), base_crc);
+        assert_eq!(crlf_par.crc32(), base_crc);
+
+        // 3. Missing trailing newline parses identically in serial and parallel modes.
+        let no_nl = lf_txt.trim_end_matches('\n');
+        let no_nl_serial = TrainedBank::from_bytes(no_nl.as_bytes()).unwrap();
+        let no_nl_par = TrainedBank::from_bytes_threads(no_nl.as_bytes(), 4).unwrap();
+        assert_eq!(no_nl_serial.crc32(), base_crc);
+        assert_eq!(no_nl_par.crc32(), base_crc);
+
+        // 4. Missing trailing newline without trailing checksum exercises finish_crc path on model.
+        let mut mbuf = Vec::new();
+        bank.models[0].1.to_writer(&mut mbuf).unwrap();
+        let mtxt = String::from_utf8(mbuf).unwrap();
+        let m_no_nl = mtxt.trim_end_matches('\n');
+        assert_eq!(TrainedModel::from_reader(std::io::Cursor::new(m_no_nl.as_bytes())).unwrap().crc32(), bank.models[0].1.crc32());
+
+        // 5. Corrupt checksum (model & bank) rejected in serial and parallel modes.
+        let bad_model_cs = lf_txt.replacen("table 11", "table 4", 1);
+        assert!(TrainedBank::from_bytes(bad_model_cs.as_bytes()).is_err());
+        assert!(TrainedBank::from_bytes_threads(bad_model_cs.as_bytes(), 4).is_err());
+        let bad_bank_cs = lf_txt.replacen("member c0", "member cx", 1);
+        assert!(TrainedBank::from_bytes(bad_bank_cs.as_bytes()).unwrap_err().to_string().contains("bank checksum mismatch"));
+        assert!(TrainedBank::from_bytes_threads(bad_bank_cs.as_bytes(), 4).unwrap_err().to_string().contains("bank checksum mismatch"));
+
+        // 6. Truncated input rejected cleanly in serial and parallel modes.
+        let trunc = &lf_bytes[..lf_bytes.len() / 2];
+        assert!(TrainedBank::from_bytes(trunc).is_err());
+        assert!(TrainedBank::from_bytes_threads(trunc, 4).is_err());
+        let trunc_mid_line = &lf_bytes[..lf_bytes.len() - 5];
+        assert!(TrainedBank::from_bytes(trunc_mid_line).is_err());
+        assert!(TrainedBank::from_bytes_threads(trunc_mid_line, 4).is_err());
+
+        // 7. Unicode whitespace (NBSP / ideographic space) retains exact str::trim / split_whitespace semantics.
+        let unicode_bank = lf_txt.replacen("startle-bank v1 2", "\u{00a0}startle-bank v1 2\u{3000}", 1);
+        let unicode_bank = unicode_bank.replacen("bg_bases ", "bg_bases \u{00a0}", 1);
+        // Updating Unicode whitespace outside the CRC-checked value requires stripping checksum or matching trimmed hash.
+        let unicode_no_cs: String = unicode_bank.lines().filter(|l| !l.starts_with("checksum ")).collect::<Vec<_>>().join("\n") + "\n";
+        assert_eq!(TrainedBank::from_bytes(unicode_no_cs.as_bytes()).unwrap().models.len(), 2);
+        assert_eq!(TrainedBank::from_bytes_threads(unicode_no_cs.as_bytes(), 4).unwrap().models.len(), 2);
+        // Inside `bg_bases`, NBSP is trimmed only at line ends, not treated as key separator, and split_whitespace accepts it.
+        let mut model_no_cs: String = mtxt.lines().filter(|l| !l.starts_with("checksum ")).collect::<Vec<_>>().join("\n") + "\n";
+        model_no_cs = model_no_cs.replacen("bg_bases ", "bg_bases \u{3000}", 1);
+        assert!(TrainedModel::from_reader(std::io::Cursor::new(model_no_cs.as_bytes())).is_ok());
+
+        // 8. Integer overflow / MAX_TOTAL overflow rejected cleanly (exact arity preserved).
+        let replace_first_bg_base = |val: &str| -> String {
+            mtxt.lines()
+                .filter(|l| !l.starts_with("checksum "))
+                .map(|l| {
+                    if let Some(rest) = l.strip_prefix("bg_bases ") {
+                        let mut parts = rest.split_whitespace();
+                        let _ = parts.next();
+                        let tail: Vec<&str> = parts.collect();
+                        format!("bg_bases {val} {}", tail.join(" "))
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n"
+        };
+        let ovf_u64 = replace_first_bg_base("18446744073709551616");
+        let err_u64 = TrainedModel::from_reader(std::io::Cursor::new(ovf_u64.as_bytes())).unwrap_err();
+        assert!(err_u64.to_string().contains("number too large"), "{err_u64}");
+        let ovf_max = replace_first_bg_base("9007199254740993");
+        let err_max = TrainedModel::from_reader(std::io::Cursor::new(ovf_max.as_bytes())).unwrap_err();
+        assert!(err_max.to_string().contains("out of range"), "{err_max}");
     }
 }
