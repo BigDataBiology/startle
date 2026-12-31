@@ -5,6 +5,13 @@ first release is in `docs/model-history.md`.
 
 ## 0.2.0 (unreleased)
 
+- Faster metagenomic (`--meta`) overlap-shape fitting during adaptation:
+  accelerate untruncated `Geometrics::fit_with_init` calls with
+  Varadhan–Roland SQUAREM (S3), domain checks, and a monotone log-likelihood
+  safeguard falling back to plain EM (~13% faster single-threaded and ~10–17%
+  faster on 4 threads on the 23-genome 5 kb `--meta` benchmark, with
+  byte-identical outputs on the 23-genome × 9-length fragment suite and
+  whole-genome prediction kept on plain EM).
 - `--circular` (`startle predict`, `startle prodigal`) treats all inputs as
   circular and calls genes across the origin, independent of cut point. Follows
   NCBI/PGAP conventions (`end > length` in GFF3, `join` in GenBank). Adds

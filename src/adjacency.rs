@@ -1744,6 +1744,28 @@ impl AdjacencyCounts {
         cached_overlaps: Option<&[OverlapDist; 3]>,
         shape_init: Option<Geometrics>,
     ) -> Adjacency {
+        self.model_any_overlap_inner(limit, cached_overlaps, shape_init, false)
+    }
+
+    /// As [`Self::model_any_overlap_with`], using
+    /// [`Geometrics::fit_with_init_squarem`] for untruncated fits
+    /// (`limit.is_none()`).
+    pub(crate) fn model_any_overlap_with_squarem(
+        &self,
+        limit: Option<usize>,
+        cached_overlaps: Option<&[OverlapDist; 3]>,
+        shape_init: Option<Geometrics>,
+    ) -> Adjacency {
+        self.model_any_overlap_inner(limit, cached_overlaps, shape_init, true)
+    }
+
+    fn model_any_overlap_inner(
+        &self,
+        limit: Option<usize>,
+        cached_overlaps: Option<&[OverlapDist; 3]>,
+        shape_init: Option<Geometrics>,
+        use_squarem: bool,
+    ) -> Adjacency {
         if self.all_pairs < MIN_PAIRS {
             return Adjacency::zero();
         }
@@ -1775,7 +1797,11 @@ impl AdjacencyCounts {
         let dists = match cached_overlaps {
             Some(cached) => cached.clone(),
             None => {
-                let shape = Geometrics::fit_with_init(&pooled, limit, shape_init);
+                let shape = if use_squarem && limit.is_none() {
+                    Geometrics::fit_with_init_squarem(&pooled, None, shape_init)
+                } else {
+                    Geometrics::fit_with_init(&pooled, limit, shape_init)
+                };
                 Arrangement::ALL.map(|a| OverlapDist::fit(&self.overlaps[a.index()], shape.clone(), limit))
             }
         };
