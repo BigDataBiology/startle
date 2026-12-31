@@ -2185,12 +2185,8 @@ fn predict_bank_contig(
     scratch.bg_counts.fill_from_encoded(&enc_fwd, &enc_rev, &mut scratch.bg, &mut scratch.bg_touched);
     let (mut gc_n, mut acgt_n) = (0usize, 0usize);
     for &b in &enc_fwd.bases {
-        if b != crate::code::NO_BASE {
-            acgt_n += 1;
-            if b == 1 || b == 2 {
-                gc_n += 1;
-            }
-        }
+        acgt_n += usize::from(b < 4);
+        gc_n += usize::from(b == 1 || b == 2);
     }
     let contig_gc = if acgt_n == 0 { 0.5 } else { gc_n as f64 / acgt_n as f64 };
 

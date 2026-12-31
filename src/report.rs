@@ -154,21 +154,57 @@ fn strip_suffix_dot<'a>(s: &'a str, ext: &str) -> Option<&'a str> {
     rest.strip_suffix('.')
 }
 
+const GC_UPPER: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'G' as usize] = 1;
+    t[b'C' as usize] = 1;
+    t
+};
+
+const ACGT_UPPER: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'A' as usize] = 1;
+    t[b'C' as usize] = 1;
+    t[b'G' as usize] = 1;
+    t[b'T' as usize] = 1;
+    t
+};
+
+fn slice_gc_counts(seq: &[u8]) -> (usize, usize) {
+    let (mut gc, mut acgt) = (0usize, 0usize);
+    for &b in seq {
+        gc += GC_UPPER[b as usize] as usize;
+        acgt += ACGT_UPPER[b as usize] as usize;
+    }
+    (gc, acgt)
+}
+
 /// Fraction of `G` and `C` among `A`, `C`, `G`, `T` bases across `contigs`.
 pub fn gc_fraction(contigs: &[Contig]) -> f64 {
-    let (mut gc, mut acgt) = (0usize, 0usize);
-    for c in contigs {
-        for &b in &c.seq {
-            match b {
-                b'G' | b'C' => {
-                    gc += 1;
-                    acgt += 1;
-                }
-                b'A' | b'T' => acgt += 1,
-                _ => {}
-            }
-        }
-    }
+    gc_fraction_threads(contigs, 1)
+}
+
+/// As [`gc_fraction`], summing across contigs in parallel when `threads > 1`.
+pub fn gc_fraction_threads(contigs: &[Contig], threads: usize) -> f64 {
+    let (gc, acgt) = if threads <= 1 || contigs.len() <= 1 {
+        contigs.iter().fold((0usize, 0usize), |(g, a), c| {
+            let (cg, ca) = slice_gc_counts(&c.seq);
+            (g + cg, a + ca)
+        })
+    } else {
+        let n_chunks = (threads * 4).min(contigs.len());
+        let chunk_size = contigs.len().div_ceil(n_chunks);
+        let n_chunks = contigs.len().div_ceil(chunk_size);
+        let sums = crate::parallel::map_indexed(n_chunks, threads, |ci| {
+            let start = ci * chunk_size;
+            let end = (start + chunk_size).min(contigs.len());
+            contigs[start..end].iter().fold((0usize, 0usize), |(g, a), c| {
+                let (cg, ca) = slice_gc_counts(&c.seq);
+                (g + cg, a + ca)
+            })
+        });
+        sums.into_iter().fold((0usize, 0usize), |(g, a), (cg, ca)| (g + cg, a + ca))
+    };
     if acgt == 0 { 0.0 } else { gc as f64 / acgt as f64 }
 }
 

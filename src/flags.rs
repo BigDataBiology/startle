@@ -38,6 +38,12 @@ pub fn describe(name: &str) -> Option<&'static str> {
 
 /// Flags for the sequences of one input.
 pub fn input_flags(contigs: &[Contig]) -> Vec<Flag> {
+    input_flags_threads(contigs, 1)
+}
+
+/// As [`input_flags`], parallelising the per-base DNA code scan across
+/// `threads` workers while preserving the exact first-example diagnostic.
+pub fn input_flags_threads(contigs: &[Contig], threads: usize) -> Vec<Flag> {
     let mut flags = Vec::new();
     let mut flag = |name: &str, msg: String| flags.push((name.to_string(), msg));
     if contigs.iter().all(|c| c.seq.is_empty()) {
@@ -51,7 +57,7 @@ pub fn input_flags(contigs: &[Contig]) -> Vec<Flag> {
             format!("{} of {} contigs have no sequence, e.g. {id}: the file may be incomplete", empty.len(), contigs.len()),
         );
     }
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(contigs.len());
     let repeated: Vec<&str> = contigs.iter().map(|c| c.id.as_str()).filter(|id| !seen.insert(*id)).collect();
     if let Some(id) = repeated.first() {
         flag(
@@ -59,22 +65,48 @@ pub fn input_flags(contigs: &[Contig]) -> Vec<Flag> {
             format!("{} contigs repeat the name of an earlier one, e.g. {id}: the output does not tell them apart", repeated.len()),
         );
     }
-    let mut n_invalid = 0usize;
-    let mut example = None;
-    for c in contigs {
-        let mut bad = 0usize;
-        for &b in &c.seq {
-            bad += usize::from(!IS_DNA_CODE[b as usize]);
-        }
-        if bad > 0 {
-            if example.is_none()
-                && let Some(&b) = c.seq.iter().find(|&&b| !IS_DNA_CODE[b as usize])
-            {
-                example = Some((b, &c.id));
+    let scan_slice = |slice: &[Contig]| -> (usize, Option<(u8, usize)>) {
+        let mut n_invalid = 0usize;
+        let mut first: Option<(u8, usize)> = None;
+        for (idx, c) in slice.iter().enumerate() {
+            let mut bad = 0usize;
+            for &b in &c.seq {
+                bad += usize::from(!IS_DNA_CODE[b as usize]);
             }
-            n_invalid += bad;
+            if bad > 0 {
+                if first.is_none()
+                    && let Some(&b) = c.seq.iter().find(|&&b| !IS_DNA_CODE[b as usize])
+                {
+                    first = Some((b, idx));
+                }
+                n_invalid += bad;
+            }
         }
-    }
+        (n_invalid, first)
+    };
+    let (n_invalid, example) = if threads <= 1 || contigs.len() <= 1 {
+        let (n, first) = scan_slice(contigs);
+        (n, first.map(|(b, idx)| (b, &contigs[idx].id)))
+    } else {
+        let n_chunks = (threads * 4).min(contigs.len());
+        let chunk_size = contigs.len().div_ceil(n_chunks);
+        let n_chunks = contigs.len().div_ceil(chunk_size);
+        let parts = crate::parallel::map_indexed(n_chunks, threads, |ci| {
+            let start = ci * chunk_size;
+            let end = (start + chunk_size).min(contigs.len());
+            let (n, first) = scan_slice(&contigs[start..end]);
+            (n, first.map(|(b, rel)| (b, start + rel)))
+        });
+        let mut total = 0usize;
+        let mut first = None;
+        for (n, f) in parts {
+            total += n;
+            if first.is_none() {
+                first = f;
+            }
+        }
+        (total, first.map(|(b, idx)| (b, &contigs[idx].id)))
+    };
     if let Some((b, id)) = example {
         flag(
             "invalid_bases",

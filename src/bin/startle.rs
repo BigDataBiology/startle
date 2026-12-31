@@ -12,11 +12,11 @@ use std::time::{Instant, SystemTime};
 use anyhow::{Context, Result, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use startle::baseline::{self, Gene, StartRule};
-use startle::flags::{Flag, input_flags, is_note};
+use startle::flags::{Flag, input_flags_threads, is_note};
 use startle::output::CoordFormat;
 use startle::report::{
     GenomeReport, GenomeStatus, RunReport, discover_fasta_files, format_utc_filename_timestamp,
-    format_utc_timestamp, gc_fraction, stem_from_filename,
+    format_utc_timestamp, gc_fraction, gc_fraction_threads, stem_from_filename,
 };
 use startle::version::LONG_VERSION;
 use startle::{Contig, GeneticCode, StopSite, TrainedBank, TrainedModel, predict};
@@ -566,12 +566,12 @@ fn run_predict(args: PredictArgs, warnings_are_errors: bool) -> Result<()> {
         }
         None => None,
     };
-    let contigs = startle::read_fasta_or_stdin(input_path)?;
+    let threads = startle::parallel::resolve_threads(args.threads);
+    let contigs = startle::read_fasta_or_stdin_threads(input_path, threads)?;
     let given: Option<Vec<Vec<StopSite>>> =
         stops.as_mut().map(|s| contigs.iter().map(|c| s.remove(&c.id).unwrap_or_default()).collect());
     let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
 
-    let threads = startle::parallel::resolve_threads(args.threads);
     let bank = if bank_mode { Some(load_bank_for_meta(args.bank.as_deref(), threads)?) } else { None };
     let prepared_bank = bank
         .as_ref()
@@ -587,7 +587,7 @@ fn run_predict(args: PredictArgs, warnings_are_errors: bool) -> Result<()> {
         log_verbose_calls(&contigs, &calls);
     }
 
-    let mut flags = all_flags(&contigs, &calls);
+    let mut flags = all_flags(&contigs, &calls, threads);
     if stops.is_some() {
         // The genes to call were given: there are warnings for stops without one.
         flags.retain(|(name, _)| name != "no_genes");
@@ -635,7 +635,7 @@ fn run_predict(args: PredictArgs, warnings_are_errors: bool) -> Result<()> {
             _ => "stdin".to_string(),
         };
         let genome = if file_name == "stdin" { "stdin".to_string() } else { stem_from_filename(&file_name) };
-        let entry = build_genome_report(genome, file_name, &contigs, &seqs, &calls, &flags, GenomeStatus::Ok);
+        let entry = build_genome_report(genome, file_name, &contigs, &seqs, &calls, &flags, GenomeStatus::Ok, threads);
         let run_report = RunReport {
             version: LONG_VERSION.to_string(),
             mode: predict_mode_label(&args, bank_mode),
@@ -853,6 +853,7 @@ fn write_predict_gff(path: Option<&Path>, contigs: &[Contig], calls: &Calls, fla
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_genome_report(
     genome: String,
     file: String,
@@ -861,6 +862,7 @@ fn build_genome_report(
     calls: &Calls,
     flags: &[Flag],
     status: GenomeStatus,
+    threads: usize,
 ) -> GenomeReport {
     let bp: usize = contigs.iter().map(|c| c.seq.len()).sum();
     let genes: usize = calls.genes.iter().map(Vec::len).sum();
@@ -876,10 +878,10 @@ fn build_genome_report(
         status,
         contigs: contigs.len(),
         bp,
-        gc: gc_fraction(contigs),
+        gc: gc_fraction_threads(contigs, threads),
         tables,
         genes,
-        coding_density: startle::coding_density(seqs, &calls.genes),
+        coding_density: startle::coding_density_threads(seqs, &calls.genes, threads),
         warnings,
         notes,
         details,
@@ -1050,15 +1052,17 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
         Ok(entry)
     };
 
+    let per_file_io_threads = (threads / total_files.max(1)).max(1);
     let finalize_file = |idx: usize,
                          item: &startle::report::InputEntry,
                          contigs: &[Contig],
                          calls: &Calls,
                          bank_choices: Option<&[predict::BankChoice]>,
-                         elapsed_s: f64|
+                         elapsed_s: f64,
+                         io_threads: usize|
      -> Result<GenomeReport> {
         let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
-        let flags = all_flags(contigs, calls);
+        let flags = all_flags(contigs, calls, io_threads);
         let has_warnings = flags.iter().any(|f| !is_note(f));
         let status = if warnings_are_errors && has_warnings {
             GenomeStatus::Error
@@ -1087,7 +1091,6 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
         }
 
         if status == GenomeStatus::Ok {
-            let fmt_threads = if total_files == 1 { threads } else { 1 };
             if let Some(dir) = &save_model_dir {
                 let mut trained = calls
                     .model
@@ -1103,19 +1106,19 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
             }
             if let Some(dir) = &gff_dir {
                 let path = dir.join(format!("{}.gff{comp_suffix}", item.stem));
-                write_predict_gff(Some(&path), contigs, calls, &flags, fmt_threads)?;
+                write_predict_gff(Some(&path), contigs, calls, &flags, io_threads)?;
             }
             if let Some(dir) = &faa_dir {
                 let path = dir.join(format!("{}.faa{comp_suffix}", item.stem));
-                write_faa(&path, contigs, &calls.genes, &calls.contig_tables, !args.no_stop_codon, fmt_threads)?;
+                write_faa(&path, contigs, &calls.genes, &calls.contig_tables, !args.no_stop_codon, io_threads)?;
             }
             if let Some(dir) = &fna_dir {
                 let path = dir.join(format!("{}.fna{comp_suffix}", item.stem));
-                write_fna(&path, contigs, &calls.genes, fmt_threads)?;
+                write_fna(&path, contigs, &calls.genes, io_threads)?;
             }
         }
 
-        let entry = build_genome_report(item.stem.clone(), item.file_name.clone(), contigs, &seqs, calls, &flags, status);
+        let entry = build_genome_report(item.stem.clone(), item.file_name.clone(), contigs, &seqs, calls, &flags, status, io_threads);
         let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
         let mut l = log_mutex.lock().unwrap();
         write_log_entry(&mut *l, done, total_files, &entry, elapsed_s)?;
@@ -1220,10 +1223,7 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
                             MetaWork::OpenFile(file_idx) => {
                                 let item = &entries[file_idx];
                                 let t0 = Instant::now();
-                                let read_res: Result<Vec<Contig>> = match File::open(&item.path) {
-                                    Ok(file) => startle::read_fasta_from(file, &item.file_name),
-                                    Err(e) => Err(anyhow::anyhow!("{}: cannot open file ({})", item.file_name, e.kind())),
-                                };
+                                let read_res = startle::read_fasta_named_threads(&item.path, &item.file_name, per_file_io_threads);
                                 match read_res {
                                     Err(e) => {
                                         let res = record_read_error(item, e, t0.elapsed().as_secs_f64());
@@ -1235,7 +1235,7 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
                                     }
                                     Ok(contigs) if contigs.is_empty() => {
                                         let calls = calls_from_bank_results(vec![], &[]);
-                                        let res = finalize_file(file_idx, item, &contigs, &calls, Some(&[]), t0.elapsed().as_secs_f64());
+                                        let res = finalize_file(file_idx, item, &contigs, &calls, Some(&[]), t0.elapsed().as_secs_f64(), per_file_io_threads);
                                         let mut st = pool_state.lock().unwrap();
                                         st.reading -= 1;
                                         st.in_flight -= 1;
@@ -1288,6 +1288,7 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
                                         &calls,
                                         Some(&choices),
                                         finished.t0.elapsed().as_secs_f64(),
+                                        per_file_io_threads,
                                     );
                                     drop(finished.contigs);
                                     let mut st = pool_state.lock().unwrap();
@@ -1317,10 +1318,7 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
         startle::parallel::map_weighted(&file_weights, outer_threads, |idx| {
             let item = &entries[idx];
             let t0 = Instant::now();
-            let read_res: Result<Vec<Contig>> = match File::open(&item.path) {
-                Ok(file) => startle::read_fasta_from(file, &item.file_name),
-                Err(e) => Err(anyhow::anyhow!("{}: cannot open file ({})", item.file_name, e.kind())),
-            };
+            let read_res = startle::read_fasta_named_threads(&item.path, &item.file_name, inner_threads[idx]);
             let contigs = match read_res {
                 Ok(c) => c,
                 Err(e) => return record_read_error(item, e, t0.elapsed().as_secs_f64()),
@@ -1356,7 +1354,7 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
                     return Ok(entry);
                 }
             };
-            finalize_file(idx, item, &contigs, &calls, None, t0.elapsed().as_secs_f64())
+            finalize_file(idx, item, &contigs, &calls, None, t0.elapsed().as_secs_f64(), inner_threads[idx])
         })
     };
 
@@ -1404,7 +1402,7 @@ fn run_predict_dir(input_dir: &Path, args: &PredictArgs, bank_mode: bool, warnin
                     return Ok(entry);
                 }
             };
-            finalize_file(idx, item, &contigs, &calls, None, t0.elapsed().as_secs_f64())
+            finalize_file(idx, item, &contigs, &calls, None, t0.elapsed().as_secs_f64(), inner_threads[idx])
         })
     };
 
@@ -1557,7 +1555,7 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
     }
 
     let threads = startle::parallel::resolve_threads(args.jobs);
-    let contigs = startle::read_fasta_or_stdin(args.input.as_deref())?;
+    let contigs = startle::read_fasta_or_stdin_threads(args.input.as_deref(), threads)?;
     let seqs: Vec<&[u8]> = contigs.iter().map(|c| c.seq.as_slice()).collect();
 
     // `-t` with a new file: the model to save there.
@@ -1618,7 +1616,7 @@ fn run_prodigal(args: ProdigalArgs, warnings_are_errors: bool) -> Result<()> {
         }
     };
 
-    let flags = all_flags(&contigs, &calls);
+    let flags = all_flags(&contigs, &calls, threads);
     report_warnings(&flags, Vec::new(), args.quiet, warnings_are_errors)?;
 
     if let Some((path, trained)) = &to_save {
@@ -1692,8 +1690,8 @@ impl Calls {
 
 /// The flags of a run: what is unusual about the input or its calls (see
 /// [`startle::flags`]).
-fn all_flags(contigs: &[Contig], calls: &Calls) -> Vec<Flag> {
-    let mut flags = input_flags(contigs);
+fn all_flags(contigs: &[Contig], calls: &Calls, threads: usize) -> Vec<Flag> {
+    let mut flags = input_flags_threads(contigs, threads);
     flags.extend(calls.flags.iter().cloned());
     let no_sequence = contigs.iter().all(|c| c.seq.is_empty());
     let mut flag = |name: &str, msg: String| flags.push((name.to_string(), msg));

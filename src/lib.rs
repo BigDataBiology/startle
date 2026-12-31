@@ -58,9 +58,29 @@ pub struct Contig {
 /// calls, with their short overlaps). `genes` and `seqs` are per contig; 0
 /// if there is no sequence.
 pub fn coding_density(seqs: &[&[u8]], genes: &[Vec<Gene>]) -> f64 {
+    coding_density_threads(seqs, genes, 1)
+}
+
+/// As [`coding_density`], parallelising across contigs when `threads > 1`.
+pub fn coding_density_threads(seqs: &[&[u8]], genes: &[Vec<Gene>], threads: usize) -> f64 {
     let total: usize = seqs.iter().map(|s| s.len()).sum();
-    let coding: usize = genes.iter().map(|g| covered_bases(g)).sum();
-    if total == 0 { 0.0 } else { coding as f64 / total as f64 }
+    if total == 0 {
+        return 0.0;
+    }
+    let coding: usize = if threads <= 1 || genes.len() <= 1 {
+        genes.iter().map(|g| covered_bases(g)).sum()
+    } else {
+        let n_chunks = (threads * 4).min(genes.len());
+        let chunk_size = genes.len().div_ceil(n_chunks);
+        let n_chunks = genes.len().div_ceil(chunk_size);
+        let parts = crate::parallel::map_indexed(n_chunks, threads, |ci| {
+            let start = ci * chunk_size;
+            let end = (start + chunk_size).min(genes.len());
+            genes[start..end].iter().map(|g| covered_bases(g)).sum::<usize>()
+        });
+        parts.into_iter().sum()
+    };
+    coding as f64 / total as f64
 }
 
 /// Bases of one contig covered by at least one of `genes` (in any order).
@@ -79,10 +99,227 @@ fn covered_bases(genes: &[Gene]) -> usize {
     covered
 }
 
+/// Minimum uncompressed FASTA file size (4 MiB) before enabling parallel
+/// record-boundary chunk parsing in [`read_fasta_threads`].
+#[cfg(unix)]
+const PARALLEL_FASTA_MIN_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Read all records of a FASTA file, optionally compressed (see [`compress`]).
 pub fn read_fasta(path: &Path) -> Result<Vec<Contig>> {
-    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-    read_fasta_from(file, &path.display().to_string())
+    read_fasta_threads(path, 1)
+}
+
+/// As [`read_fasta`], parsing large uncompressed FASTA files on Unix in
+/// parallel across up to `threads` workers split on `\n>` record boundaries
+/// (producing the exact same contigs in the exact same order).
+pub fn read_fasta_threads(path: &Path, threads: usize) -> Result<Vec<Contig>> {
+    read_fasta_named_threads(path, &path.display().to_string(), threads)
+}
+
+/// As [`read_fasta_threads`], using `name` instead of `path` in error messages
+/// (so reproducible directory reports never leak host paths).
+pub fn read_fasta_named_threads(path: &Path, name: &str, threads: usize) -> Result<Vec<Contig>> {
+    #[cfg(unix)]
+    if threads > 1 {
+        return read_fasta_unix_parallel(path, name, threads, PARALLEL_FASTA_MIN_BYTES);
+    }
+    let _ = threads;
+    let file = File::open(path).map_err(|e| anyhow::anyhow!("{name}: cannot open file ({})", e.kind()))?;
+    read_fasta_from(file, name)
+}
+
+#[cfg(unix)]
+fn read_fasta_unix_parallel(path: &Path, name: &str, threads: usize, min_bytes: u64) -> Result<Vec<Contig>> {
+    use std::os::unix::fs::FileExt;
+
+    let file = File::open(path).map_err(|e| anyhow::anyhow!("{name}: cannot open file ({})", e.kind()))?;
+    let meta = file.metadata().with_context(|| format!("cannot stat {name}"))?;
+    let file_len = meta.len();
+    if !meta.is_file() || file_len < min_bytes {
+        return read_fasta_from(file, name);
+    }
+
+    // Check magic bytes: compressed inputs fall back to streaming decompression.
+    let mut head = [0u8; 6];
+    let n_head = read_at_exact_or_eof(&file, &mut head, 0).with_context(|| format!("cannot read {name}"))?;
+    if compress::Format::from_magic(&head[..n_head]).is_some() {
+        return read_fasta_from(file, name);
+    }
+
+    // Locate first non-whitespace byte; only FASTA (`>`) uses the parallel path.
+    let mut first_pos = 0u64;
+    let mut probe = [0u8; 4096];
+    let first_byte = 'find_first: loop {
+        if first_pos >= file_len {
+            return Ok(Vec::new());
+        }
+        let n = file.read_at(&mut probe, first_pos).with_context(|| format!("cannot read {name}"))?;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        for (i, &b) in probe[..n].iter().enumerate() {
+            if !b.is_ascii_whitespace() {
+                first_pos += i as u64;
+                break 'find_first b;
+            }
+        }
+        first_pos += n as u64;
+    };
+    if first_byte != b'>' {
+        return read_fasta_from(file, name);
+    }
+
+    // Partition `[first_pos, file_len)` into record-aligned chunks at `\n>` boundaries.
+    let span = file_len - first_pos;
+    let max_chunks = if min_bytes >= 2 * 1024 * 1024 {
+        ((span / (2 * 1024 * 1024)) as usize).max(1)
+    } else {
+        threads
+    };
+    let n_chunks = threads.min(max_chunks);
+    if n_chunks <= 1 {
+        return read_fasta_from(file, name);
+    }
+
+    let mut boundaries: Vec<u64> = Vec::with_capacity(n_chunks + 1);
+    boundaries.push(first_pos);
+    let mut prev = first_pos;
+    for k in 1..n_chunks {
+        let target = first_pos + (span * k as u64) / n_chunks as u64;
+        if target <= prev {
+            continue;
+        }
+        let split = find_next_record_start(&file, target, file_len).with_context(|| format!("cannot read {name}"))?;
+        if split >= file_len {
+            break;
+        }
+        if split > prev {
+            boundaries.push(split);
+            prev = split;
+        }
+    }
+    boundaries.push(file_len);
+
+    if boundaries.len() <= 2 {
+        return read_fasta_from(file, name);
+    }
+
+    struct SliceReader<'a> {
+        file: &'a File,
+        pos: u64,
+        end: u64,
+    }
+    impl Read for SliceReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.end {
+                return Ok(0);
+            }
+            let max_len = (self.end - self.pos).min(buf.len() as u64) as usize;
+            let n = self.file.read_at(&mut buf[..max_len], self.pos)?;
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+
+    let num_parts = boundaries.len() - 1;
+    let parts: Vec<Result<Vec<Contig>>> = crate::parallel::map_indexed(num_parts, threads, |i| {
+        let start = boundaries[i];
+        let end = boundaries[i + 1];
+        let mut reader = BufReader::with_capacity(64 * 1024, SliceReader { file: &file, pos: start, end });
+        parse_fasta_bufread(&mut reader, name)
+    });
+
+    let mut parsed_parts = Vec::with_capacity(num_parts);
+    let mut total_contigs = 0usize;
+    for part in parts {
+        let v = part?;
+        total_contigs += v.len();
+        parsed_parts.push(v);
+    }
+    let mut out = Vec::with_capacity(total_contigs);
+    for mut v in parsed_parts {
+        out.append(&mut v);
+    }
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn read_at_exact_or_eof(file: &File, buf: &mut [u8], mut offset: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    let mut total = 0usize;
+    while total < buf.len() {
+        let n = file.read_at(&mut buf[total..], offset)?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        offset += n as u64;
+    }
+    Ok(total)
+}
+
+/// Find the byte offset of the first `>` immediately preceded by `\n` at or
+/// after `from` (returns `file_len` if none exists).
+#[cfg(unix)]
+fn find_next_record_start(file: &File, from: u64, file_len: u64) -> std::io::Result<u64> {
+    use std::os::unix::fs::FileExt;
+    if from >= file_len {
+        return Ok(file_len);
+    }
+    let mut pos = from.saturating_sub(1);
+    let mut prev_nl = false;
+    let mut buf = [0u8; 64 * 1024];
+    while pos < file_len {
+        let to_read = (file_len - pos).min(buf.len() as u64) as usize;
+        let n = file.read_at(&mut buf[..to_read], pos)?;
+        if n == 0 {
+            break;
+        }
+        let slice = &buf[..n];
+        if prev_nl && slice[0] == b'>' && pos >= from {
+            return Ok(pos);
+        }
+        let mut i = 0usize;
+        while i < n {
+            let Some(rel) = find_nl(&slice[i..]) else {
+                break;
+            };
+            let nl_idx = i + rel;
+            let next_off = pos + nl_idx as u64 + 1;
+            if nl_idx + 1 < n && slice[nl_idx + 1] == b'>' && next_off >= from {
+                return Ok(next_off);
+            }
+            i = nl_idx + 1;
+        }
+        prev_nl = slice[n - 1] == b'\n';
+        pos += n as u64;
+    }
+    Ok(file_len)
+}
+
+/// Fast 8-byte SWAR search for the first `\n` byte in `s`.
+#[cfg(unix)]
+#[inline]
+fn find_nl(s: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const NL: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+
+    let (chunks, rem) = s.as_chunks::<8>();
+    for (ci, &chunk) in chunks.iter().enumerate() {
+        let x = u64::from_le_bytes(chunk) ^ NL;
+        let m = x.wrapping_sub(LO) & !x & HI;
+        if m != 0 {
+            return Some(ci * 8 + (m.trailing_zeros() as usize >> 3));
+        }
+    }
+    let rem_start = chunks.len() * 8;
+    for (j, &b) in rem.iter().enumerate() {
+        if b == b'\n' {
+            return Some(rem_start + j);
+        }
+    }
+    None
 }
 
 /// Read all FASTA records of `input` (optionally compressed), called `name`
@@ -252,8 +489,14 @@ pub fn load_model(path: &Path) -> Result<TrainedModel> {
 /// Read all records of a FASTA file, or of stdin when `path` is `None` or
 /// `"-"`; either can be compressed (see [`compress`]).
 pub fn read_fasta_or_stdin(path: Option<&Path>) -> Result<Vec<Contig>> {
+    read_fasta_or_stdin_threads(path, 1)
+}
+
+/// As [`read_fasta_or_stdin`], using up to `threads` workers for large
+/// uncompressed FASTA files on Unix.
+pub fn read_fasta_or_stdin_threads(path: Option<&Path>, threads: usize) -> Result<Vec<Contig>> {
     match path {
-        Some(p) if p != Path::new("-") => read_fasta(p),
+        Some(p) if p != Path::new("-") => read_fasta_threads(p, threads),
         _ => read_fasta_from(std::io::stdin(), "stdin"),
     }
 }
@@ -498,5 +741,55 @@ mod tests {
         let fq = read_fasta_from(&b"@r1 desc\nacgt\n+\nIIII\n"[..], "fq").unwrap();
         assert_eq!(fq.len(), 1);
         assert_eq!((fq[0].id.as_str(), fq[0].seq.as_slice()), ("r1", b"ACGT".as_slice()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parallel_fasta_reader_matches_serial_exactly() {
+        let dir = std::env::temp_dir().join(format!("startle-test-par-fasta-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("multi.fna");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"\n \r\n");
+        for i in 0..80 {
+            raw.extend_from_slice(format!(">contig_{i} some desc\r\n").as_bytes());
+            if i % 11 == 0 {
+                // Empty contig (header followed directly by next header)
+                continue;
+            }
+            let pat = match i % 3 {
+                0 => b"acgtACGTnn" as &[u8],
+                1 => b"GGCCttaa" as &[u8],
+                _ => b"TTAAggccACGT" as &[u8],
+            };
+            for line in 0..(i % 7 + 1) {
+                let _ = line;
+                raw.extend_from_slice(&pat.repeat(5));
+                raw.extend_from_slice(if i % 2 == 0 { b"\r\n" } else { b"\n" });
+            }
+            if i % 5 == 0 {
+                raw.extend_from_slice(b"\n");
+            }
+        }
+        raw.extend_from_slice(b">last_empty");
+        std::fs::write(&path, &raw).unwrap();
+
+        let serial = read_fasta(&path).unwrap();
+        assert_eq!(serial.len(), 81);
+        for t in [1, 2, 4, 8, 16] {
+            let par = read_fasta_unix_parallel(&path, "multi.fna", t, 1).unwrap();
+            assert_eq!(par.len(), serial.len(), "t={t}");
+            for (a, b) in par.iter().zip(&serial) {
+                assert_eq!((&a.id, &a.seq), (&b.id, &b.seq), "t={t}");
+            }
+        }
+        // Single giant contig with no internal `\n>` falls back cleanly.
+        let one = dir.join("one.fna");
+        std::fs::write(&one, format!(">only\n{}\n", "acgt".repeat(5000))).unwrap();
+        let s1 = read_fasta(&one).unwrap();
+        let p1 = read_fasta_unix_parallel(&one, "one.fna", 8, 1).unwrap();
+        assert_eq!(p1.len(), 1);
+        assert_eq!((&p1[0].id, &p1[0].seq), (&s1[0].id, &s1[0].seq));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -32,18 +32,34 @@ pub fn gene_dna(contig_seq: &[u8], g: &Gene) -> Vec<u8> {
     }
 }
 
+const GC_ANY_CASE: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'G' as usize] = 1;
+    t[b'C' as usize] = 1;
+    t[b'g' as usize] = 1;
+    t[b'c' as usize] = 1;
+    t
+};
+
+const ACGT_ANY_CASE: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'A' as usize] = 1;
+    t[b'C' as usize] = 1;
+    t[b'G' as usize] = 1;
+    t[b'T' as usize] = 1;
+    t[b'a' as usize] = 1;
+    t[b'c' as usize] = 1;
+    t[b'g' as usize] = 1;
+    t[b't' as usize] = 1;
+    t
+};
+
 /// GC fraction of a nucleotide slice (ignoring non-ACGT bases).
 pub fn seq_gc(seq: &[u8]) -> f64 {
     let (mut gc, mut tot) = (0usize, 0usize);
     for &b in seq {
-        match b {
-            b'G' | b'C' | b'g' | b'c' => {
-                gc += 1;
-                tot += 1;
-            }
-            b'A' | b'T' | b'a' | b't' => tot += 1,
-            _ => {}
-        }
+        gc += GC_ANY_CASE[b as usize] as usize;
+        tot += ACGT_ANY_CASE[b as usize] as usize;
     }
     if tot == 0 { 0.0 } else { gc as f64 / tot as f64 }
 }
