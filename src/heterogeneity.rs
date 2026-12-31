@@ -20,8 +20,10 @@
 //!
 //! Integrating out the discordant contig fraction `π ∈ (0, 1)` on a uniform
 //! grid (as in [`crate::recoding`]) yields a genome-level log-Bayes-factor and
-//! per-contig posterior discordance probability `p_discordant` with no magic
-//! thresholds.
+//! per-contig posterior discordance probability `p_discordant`. The model has no
+//! tuned threshold, but estimating the dispersion takes some fixed settings (the
+//! constants below), and a contig is treated as discordant if that is the more
+//! likely ([`ContigFit::is_discordant`]).
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -41,6 +43,45 @@ pub const N_CANON_4MERS: usize = 136;
 
 /// Grid resolution for integrating out the discordant share `π ∈ (0, 1)`.
 const PI_GRID: usize = 100;
+
+// The settings below go into the estimate of the host's own dispersion. On
+// simulated MAGs (clean and contaminated) none changes the gene calls much; those
+// of the block sizes move how many contigs count as discordant (larger blocks for
+// short contigs: more contaminants found, and more host contigs flagged). See
+// `docs/model-history.md`, "How much the fixed settings matter".
+
+/// Most rounds of re-estimating the host from the contigs' posteriors.
+const HOST_ITERATIONS: usize = 6;
+
+/// Contigs less likely than this to be the host do not count towards the
+/// host's dispersion within contigs (the others count by that probability).
+const MIN_HOST_WEIGHT: f64 = 0.05;
+
+/// Contigs at least this likely to be the host set the block size (its longest
+/// contig, and how many are long enough to halve).
+const BLOCK_HOST_WEIGHT: f64 = 0.25;
+
+/// Contigs at least this likely to be the host are compared with each other when
+/// none is long enough to be cut into blocks.
+const FALLBACK_HOST_WEIGHT: f64 = 0.5;
+
+/// Smallest length bucket (bp): shorter contigs share it.
+const MIN_BUCKET: usize = 2048;
+
+/// Smallest block (bp) that host contigs are cut into.
+const MIN_BLOCK: usize = 1024;
+
+/// Host contigs long enough to halve needed to use half-length blocks
+/// (otherwise quarters).
+const MIN_HALVED_CONTIGS: usize = 4;
+
+/// Dirichlet concentrations used when neither blocks nor contigs give a
+/// dispersion to estimate (fewer than two with data): of the 4-mers, of the
+/// codons, and of the start codons and start context. For tiny inputs only: no
+/// test set reaches them.
+const FALLBACK_ALPHA_4MERS: f64 = 10_000.0;
+const FALLBACK_ALPHA_CODONS: f64 = 2_000.0;
+const FALLBACK_ALPHA_STARTS: f64 = 500.0;
 
 /// Per-contig fit diagnostics against the bulk (host) genome model.
 #[derive(Clone, Debug)]
@@ -65,6 +106,13 @@ pub struct ContigFit {
     pub p_discordant: f64,
     /// Whether per-contig Empirical Bayes adaptation changed this contig's calls.
     pub adapted: bool,
+}
+
+impl ContigFit {
+    /// Whether the contig more likely does not match the host than does.
+    pub fn is_discordant(&self) -> bool {
+        self.p_discordant > 0.5
+    }
 }
 
 /// Genome-wide contig heterogeneity summary.
@@ -305,7 +353,7 @@ pub(crate) fn dm_log_bf(x: &[f64], pbar: &[f64], alpha: f64) -> f64 {
 }
 
 fn length_bucket(len: usize) -> usize {
-    let mut b = 2048usize;
+    let mut b = MIN_BUCKET;
     while b.saturating_mul(2) <= len {
         b *= 2;
     }
@@ -319,21 +367,21 @@ fn block_size_for(lens: &[usize], w_host: &[f64], bucket: usize) -> usize {
     let max_host_len = lens
         .iter()
         .zip(w_host)
-        .filter(|(_, w)| **w > 0.25)
+        .filter(|(_, w)| **w > BLOCK_HOST_WEIGHT)
         .map(|(&l, _)| l)
         .max()
         .or_else(|| lens.iter().copied().max())
         .unwrap_or(0);
-    let blk_half = bucket.min(max_host_len / 2).max(1024);
+    let blk_half = bucket.min(max_host_len / 2).max(MIN_BLOCK);
     let n_qual = lens
         .iter()
         .zip(w_host)
-        .filter(|&(l, w)| *w > 0.25 && *l >= 2 * blk_half)
+        .filter(|&(l, w)| *w > BLOCK_HOST_WEIGHT && *l >= 2 * blk_half)
         .count();
-    if n_qual >= 4 {
+    if n_qual >= MIN_HALVED_CONTIGS {
         blk_half
     } else {
-        bucket.min(max_host_len / 4).max(1024)
+        bucket.min(max_host_len / 4).max(MIN_BLOCK)
     }
 }
 
@@ -342,7 +390,7 @@ fn scale_matched_4mer_alpha(obs: &[ContigObs], counts: &[[f64; N_CANON_4MERS]], 
     let blk = block_size_for(&lens, w_host, bucket);
     let mut acc = KleinmanAcc::new();
     for (o, &w) in obs.iter().zip(w_host) {
-        if w < 0.05 || o.enc_fwd.bases.len() < 2 * blk {
+        if w < MIN_HOST_WEIGHT || o.enc_fwd.bases.len() < 2 * blk {
             continue;
         }
         let n_blk = o.enc_fwd.bases.len() / blk;
@@ -358,12 +406,12 @@ fn scale_matched_4mer_alpha(obs: &[ContigObs], counts: &[[f64; N_CANON_4MERS]], 
     let host_rows: Vec<Vec<f64>> = counts
         .iter()
         .zip(w_host)
-        .filter(|(_, w)| **w > 0.5)
+        .filter(|(_, w)| **w > FALLBACK_HOST_WEIGHT)
         .map(|(c, _)| c.to_vec())
         .collect();
     let mut fb = KleinmanAcc::new();
     fb.add_group(&host_rows, 1.0);
-    fb.finish().unwrap_or(10_000.0)
+    fb.finish().unwrap_or(FALLBACK_ALPHA_4MERS)
 }
 
 fn scale_matched_coding_alpha(
@@ -378,7 +426,7 @@ fn scale_matched_coding_alpha(
     let mut acc = KleinmanAcc::new();
     for (o, &w) in obs.iter().zip(w_host) {
         let len = o.enc_fwd.bases.len();
-        if w < 0.05 || len < 2 * blk {
+        if w < MIN_HOST_WEIGHT || len < 2 * blk {
             continue;
         }
         let n_blk = len / blk;
@@ -399,12 +447,12 @@ fn scale_matched_coding_alpha(
     let host_rows: Vec<Vec<f64>> = counts
         .iter()
         .zip(w_host)
-        .filter(|(_, w)| **w > 0.5)
+        .filter(|(_, w)| **w > FALLBACK_HOST_WEIGHT)
         .map(|(c, _)| sense.iter().map(|&idx| c[idx]).collect())
         .collect();
     let mut fb = KleinmanAcc::new();
     fb.add_group(&host_rows, 1.0);
-    fb.finish().unwrap_or(2_000.0)
+    fb.finish().unwrap_or(FALLBACK_ALPHA_CODONS)
 }
 
 fn scale_matched_start_alphas(
@@ -420,7 +468,7 @@ fn scale_matched_start_alphas(
     let mut acc_ctx = KleinmanAcc::new();
     for (o, &w) in obs.iter().zip(w_host) {
         let len = o.enc_fwd.bases.len();
-        if w < 0.05 || len < 2 * blk {
+        if w < MIN_HOST_WEIGHT || len < 2 * blk {
             continue;
         }
         let n_blk = len / blk;
@@ -451,12 +499,12 @@ fn scale_matched_start_alphas(
         let rows: Vec<Vec<f64>> = start_counts
             .iter()
             .zip(w_host)
-            .filter(|(_, w)| **w > 0.5)
+            .filter(|(_, w)| **w > FALLBACK_HOST_WEIGHT)
             .map(|(c, _)| c.to_vec())
             .collect();
         let mut fb = KleinmanAcc::new();
         fb.add_group(&rows, 1.0);
-        fb.finish().unwrap_or(500.0)
+        fb.finish().unwrap_or(FALLBACK_ALPHA_STARTS)
     });
     let a_ctx = acc_ctx.finish().unwrap_or_else(|| {
         let mut fb = KleinmanAcc::new();
@@ -464,12 +512,12 @@ fn scale_matched_start_alphas(
             let rows: Vec<Vec<f64>> = ctx_counts
                 .iter()
                 .zip(w_host)
-                .filter(|(_, w)| **w > 0.5)
+                .filter(|(_, w)| **w > FALLBACK_HOST_WEIGHT)
                 .map(|(c, _)| c[pos].to_vec())
                 .collect();
             fb.add_group(&rows, 1.0);
         }
-        fb.finish().unwrap_or(500.0)
+        fb.finish().unwrap_or(FALLBACK_ALPHA_STARTS)
     });
     (a_st, a_ctx)
 }
@@ -516,8 +564,7 @@ pub(crate) fn analyze(obs: &[ContigObs], code: &GeneticCode) -> Heterogeneity {
     let mut genome_log_bf = 0.0f64;
     let mut disc_share = 0.0f64;
 
-    let max_em = 6usize;
-    for iter in 0..max_em {
+    for iter in 0..HOST_ITERATIONS {
         // Weighted host distributions (with +1 Laplace smoothing).
         let mut p_comp = [1.0f64; N_CANON_4MERS];
         let mut tot_comp = N_CANON_4MERS as f64;
@@ -698,7 +745,7 @@ pub(crate) fn analyze(obs: &[ContigObs], code: &GeneticCode) -> Heterogeneity {
             max_delta = max_delta.max((next_w[i] - w_host[i]).abs());
         }
         if host_bases < 0.5 * total_bases {
-            if iter + 1 == max_em {
+            if iter + 1 == HOST_ITERATIONS {
                 break;
             }
             let mut order: Vec<usize> = (0..m).collect();

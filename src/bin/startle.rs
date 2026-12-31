@@ -799,7 +799,7 @@ fn log_verbose_calls(contigs: &[Contig], calls: &Calls) {
         log!("startle: {}", describe_round(i + 1, r));
     }
     if let Some(het) = &calls.heterogeneity {
-        let n_disc = het.contigs.iter().filter(|c| c.p_discordant > 0.5).count();
+        let n_disc = het.contigs.iter().filter(|c| c.is_discordant()).count();
         let n_adapt = het.contigs.iter().filter(|c| c.adapted).count();
         log!(
             "startle: heterogeneity: genome_log_bf={:+.1} discordant={n_disc}/{} ({:.1}% of bases, {n_adapt} adapted)",
@@ -808,7 +808,7 @@ fn log_verbose_calls(contigs: &[Contig], calls: &Calls) {
             100.0 * het.discordant_base_share,
         );
         for (c, f) in contigs.iter().zip(&het.contigs) {
-            if f.p_discordant > 0.5 {
+            if f.is_discordant() {
                 log!(
                     "startle: discordant contig={} len={} gc={:.3} genes={} bf_comp={:+.1} bf_coding={:+.1} bf_start={:+.1} log_bf={:+.1} p={:.3} adapted={}",
                     c.id, f.len, f.gc, f.genes, f.bf_comp, f.bf_coding, f.bf_start, f.log_bf, f.p_discordant, f.adapted
@@ -1699,7 +1699,7 @@ fn all_flags(contigs: &[Contig], calls: &Calls, threads: usize) -> Vec<Flag> {
         flag("no_genes", "no genes were found".to_string());
     }
     if let Some(het) = &calls.heterogeneity {
-        let n_disc = het.contigs.iter().filter(|c| c.p_discordant > 0.5).count();
+        let n_disc = het.contigs.iter().filter(|c| c.is_discordant()).count();
         let n_adapt = het.contigs.iter().filter(|c| c.adapted).count();
         if het.genome_log_bf > 0.0 && n_disc > 0 {
             flag(
@@ -1932,7 +1932,11 @@ fn bank_options_for_run(
     let defaults = if use_meta_defaults {
         predict::BankOptions::meta_default()
     } else {
-        predict::BankOptions { screen_top: Some(8), adapt_rounds: 3, ..Default::default() }
+        predict::BankOptions {
+            screen_top: Some(predict::META_SCREEN_TOP),
+            adapt_rounds: predict::META_ADAPT_ROUNDS,
+            ..Default::default()
+        }
     };
     let (adapt, adapt_prior_genes) = match adapt_prior {
         Some(p) if p <= 0.0 => (false, None),

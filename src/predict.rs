@@ -43,6 +43,7 @@ use crate::coding::{CodingModel, HexamerCounts, OrfSuffixScores, SuffixArena};
 use crate::orfs::{self, Orf, StopSite, Strand};
 use crate::adjacency::{self, Adjacency, AdjacencyCounts};
 use crate::context::{self, ContextCounts, ContextModel, UPSTREAM_CLASSES, Window};
+use crate::heterogeneity::ContigFit;
 use crate::length::{LengthCounts, LengthModel};
 use crate::model::{TrainedBank, TrainedModel};
 use crate::starts::{self, StartCounts, StartPrior};
@@ -72,6 +73,47 @@ pub const MIN_SEED_LEN: usize = 300;
 /// look better than the rest's: that trades 3′ sensitivity for precision,
 /// which is not this setting's job.
 pub const CONFIDENT_MARGIN: f64 = 2.0;
+
+/// The typical-coding share π used when there are fewer than
+/// [`crate::length::MIN_GENES`] complete genes to estimate it from. Only such
+/// tiny inputs feel it: self-trained on single 10 and 20 kb contigs, 0.99 did as
+/// well, 0.9999 slightly worse and 0.9 much worse (many more false genes).
+const DEFAULT_TYPICAL_SHARE: f64 = 0.999;
+
+/// Where the EM for π starts. The components are fixed, so the likelihood is
+/// concave in π and the start decides only how fast it converges (0.6 to
+/// 0.9999 gave the same calls on the benchmark genomes).
+const INITIAL_TYPICAL_SHARE: f64 = 0.98;
+
+/// Smallest π: the typical class stays the majority. A safeguard, which the
+/// benchmark genomes do not reach.
+const MIN_TYPICAL_SHARE: f64 = 0.5;
+
+/// Most EM iterations for π.
+const TYPICAL_SHARE_ITERATIONS: usize = 50;
+
+/// Most rounds of refitting the host model without the discordant contigs
+/// (it stops earlier if the calls no longer change). 1 to 10 differ by at most
+/// 20 errors in about 4,000 on simulated MAGs, in either direction.
+const HOST_REFIT_ROUNDS: usize = 3;
+
+/// Most MAP-EM rounds when adapting the host model to a discordant contig. 20
+/// give nearly the same calls; one is sometimes too few.
+const DISCORDANT_ADAPT_ROUNDS: usize = 5;
+
+/// Metagenomic mode: only bank models whose GC fraction is within this of the
+/// contig's are tried, unless the bank or the user sets another window. For
+/// speed: 0.5 gives nearly the same calls, 0.05 worse starts on short contigs.
+pub const META_GC_WINDOW: f64 = 0.12;
+
+/// Metagenomic mode: models per translation table kept by the null-model
+/// screen for full decoding. For speed: keeping all gives nearly the same calls,
+/// keeping 2 slightly worse ones.
+pub const META_SCREEN_TOP: usize = 8;
+
+/// Metagenomic mode: most MAP-EM rounds when adapting the chosen bank model to
+/// a contig (10 give nearly the same calls).
+pub const META_ADAPT_ROUNDS: usize = 3;
 
 /// Which features score a candidate, besides coding potential (always on).
 /// Each is a separate `--model` variant, so an ablation can show what it adds.
@@ -704,7 +746,7 @@ fn estimate_typical_share_refs(coding: &CodingModel, code: &GeneticCode, prepare
         .map(|g| g.len().saturating_sub(3) / 3)
         .collect();
     if lens.len() < crate::length::MIN_GENES {
-        return 0.999;
+        return DEFAULT_TYPICAL_SHARE;
     }
     lens.sort_unstable();
     let median_codons = lens[lens.len() / 2];
@@ -728,18 +770,17 @@ fn estimate_typical_share_refs(coding: &CodingModel, code: &GeneticCode, prepare
             pairs.push((typ, sf));
         }
     }
-    if pairs.len() < 10 {
-        return 0.999;
-    }
+    // At least half of the ≥ MIN_GENES complete genes reach the median.
+    debug_assert!(pairs.len() >= crate::length::MIN_GENES / 2);
     let m = pairs.len() as f64;
-    let mut pi = 0.98f64;
-    for _ in 0..50 {
+    let mut pi = INITIAL_TYPICAL_SHARE;
+    for _ in 0..TYPICAL_SHARE_ITERATIONS {
         let logit_pi = (pi / (1.0 - pi)).ln();
         let mut sum_typ = 0.0;
         for &(typ, sf) in &pairs {
             sum_typ += crate::coding::sigmoid_fast(logit_pi + (typ - sf));
         }
-        let next = ((sum_typ + 0.5) / (m + 1.0)).clamp(0.5, 1.0 - 1e-6);
+        let next = ((sum_typ + 0.5) / (m + 1.0)).clamp(MIN_TYPICAL_SHARE, 1.0 - 1e-6);
         let diff = (next - pi).abs();
         pi = next;
         if diff < 1e-8 {
@@ -1429,8 +1470,8 @@ pub fn predict_with_options(
         .collect();
     let mut het = crate::heterogeneity::analyze(&obs, code);
 
-    if opts.adapt_contigs && host_trained.learned && het.contigs.iter().any(|c| c.p_discordant > 0.5) {
-        let is_host: Vec<bool> = het.contigs.iter().map(|c| c.p_discordant <= 0.5).collect();
+    if opts.adapt_contigs && host_trained.learned && het.contigs.iter().any(ContigFit::is_discordant) {
+        let is_host: Vec<bool> = het.contigs.iter().map(|c| !c.is_discordant()).collect();
         let total_bases: usize = prepared.iter().map(|p| p.seq.len()).sum();
         let host_bases: usize = prepared
             .iter()
@@ -1509,7 +1550,7 @@ pub fn predict_with_options(
             let mut cur_model = build_model(&host_trained, code, max_codons);
             let host_indices: Vec<usize> = (0..prepared.len()).filter(|&i| is_host[i]).collect();
             let host_weights: Vec<usize> = host_indices.iter().map(|&i| prepared[i].seq.len()).collect();
-            for _ in 0..3 {
+            for _ in 0..HOST_REFIT_ROUNDS {
                 let previous = Some(Previous { model: &cur_model, start_scores: &prev_scores });
                 let (model, trained) = train_masked(
                     &host_bg,
@@ -1665,7 +1706,7 @@ fn adapt_discordant_contig(
         Vec::new()
     };
     let adapt_prior = AdaptPrior::new(&prior_model, None, None);
-    let new_genes = adapt_contig_core(p, &local_counts, &adapt_prior, code, stops, old_genes.clone(), old_scores, 5);
+    let new_genes = adapt_contig_core(p, &local_counts, &adapt_prior, code, stops, old_genes.clone(), old_scores, DISCORDANT_ADAPT_ROUNDS);
     let changed = new_genes.len() != old_genes.len()
         || new_genes.iter().zip(&old_genes).any(|(a, b)| a.gene != b.gene);
     let raw_genes: Vec<Gene> = new_genes.iter().map(|s| s.gene.clone()).collect();
@@ -1723,11 +1764,11 @@ impl BankOptions {
     /// rounds on any contig with at least one complete gene.
     pub fn meta_default() -> Self {
         BankOptions {
-            gc_window: Some(0.12),
-            screen_top: Some(8),
+            gc_window: Some(META_GC_WINDOW),
+            screen_top: Some(META_SCREEN_TOP),
             adapt: true,
             adapt_prior_genes: None,
-            adapt_rounds: 3,
+            adapt_rounds: META_ADAPT_ROUNDS,
             closed: false,
             threads: 1,
         }

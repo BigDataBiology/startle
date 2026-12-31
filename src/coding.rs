@@ -86,6 +86,12 @@ fn fast_neg_ln_1m(p: f64) -> f64 {
 /// background for the stop-free atypical coding class.
 const LOCAL_PRIOR: f64 = 4.0;
 
+/// Strength of the prior on a contig's background base composition when
+/// adapting a model, relative to that on its background hexamers. Not derived:
+/// both are counted once per position and strand, which would give about 1. It
+/// hardly matters (0.5 to 5 change the errors by at most one per test set).
+const BASE_PRIOR_FACTOR: f64 = 1.5;
+
 /// Index (0..4096) of the hexamer at `seq[i..i + 6]`, or None if it contains a
 /// base other than A/C/G/T. Panics if fewer than six bases remain.
 #[inline]
@@ -488,7 +494,7 @@ impl HexamerCounts {
             base_hex_llr[h] = (cp / bp).ln();
         }
         let bt_p = self.bg_bases.iter().sum::<u64>() as f64 + 4.0;
-        let alpha_bases = (alpha_b * 1.5).max(4.0);
+        let alpha_bases = (alpha_b * BASE_PRIOR_FACTOR).max(4.0);
         let bg_bases_prior = std::array::from_fn(|b| alpha_bases * ((self.bg_bases[b] as f64 + 1.0) / bt_p));
         let bg_dinucs_prior = std::array::from_fn(|a| {
             let rp = self.bg_dinucs[a].iter().sum::<u64>() as f64 + 4.0;

@@ -1098,6 +1098,56 @@ Benchmarked across three suites:
   **+4.78 F1** on divergent contaminant contigs (`mtb_h37rv + saur_502a`, 50 kb)
   and **+0.17–0.26 F1** on the cleaned host.
 
+### How much the fixed settings matter
+
+*31 December 2026, on `99dc3a6`.* The unexplained fixed values of the typical share,
+the contig adaptation and the metagenomic mode were given names, and each was set
+to values well below and above its default, one at a time. Test sets, all from the
+23 benchmark genomes, scored against the reference 3′ ends (errors: missed plus
+false genes):
+
+- the complete genomes (3,718 errors);
+- simulated MAGs: every genome cut into contigs of 20 kb, or of random lengths
+  (1.5 kb plus an exponential of mean 9 kb), and 13 pairs of genomes with 15%
+  contamination, cut into 20 kb, 50 kb or random lengths (3,729–4,238 errors per
+  set);
+- single contigs of 10 and 20 kb, self-trained (up to 8 of each per genome);
+- metagenomic mode on a sample of 2, 10 and 50 kb contigs, with a held-out bank of
+  100 models from SPIRE MAGs.
+
+| Setting | Default | Tried | Change in errors |
+|---|---|---|---|
+| Typical share without enough genes | 0.999 | 0.9, 0.99, 0.9999 | 10 kb contigs +168, −11, +45 of 716; 20 kb +306, −3, +24 of 982; complete genomes 0 |
+| Typical share: start, minimum, iterations | 0.98, 0.5, 50 | 0.6–0.9999, 0.01–0.9, 1,000 | 0 |
+| Host refit rounds | 3 | 1, 10 | −5 to +20; −5 to +5 |
+| Discordant contig rounds | 5 | 1, 20 | −9 to +23; −1 to +2 |
+| Host iterations | 6 | 2 | −4 to 0 |
+| Host weights (minimum, blocks, fallback) | 0.05, 0.25, 0.5 | 0–0.5, 0.01–0.9, 0.1–0.9 | 0 |
+| Fallback concentrations | 10,000, 2,000, 500 | × 0.1, × 10 | 0 (never reached) |
+| Smallest bucket | 2,048 bp | 1,024, 8,192 | −1 to +1 |
+| Smallest block | 1,024 bp | 512, 4,096 | −1 to +2 |
+| Contigs needed for half-length blocks | 4 | 1, 16, never | −6 to +7 |
+| Prior on base composition over that on hexamers | 1.5 | 0.5, 1, 5 | 0 to +1 |
+| Metagenomic GC window | 0.12 | 0.05, 0.5 | −3 to +11; 0 |
+| Metagenomic models kept per table | 8 | 2, all | +5 to +18; −2 to +2 |
+| Metagenomic adaptation rounds | 3 | 1, 10 | 0 to +2; 0 |
+
+(Of 814, 1,053 and 1,822 errors at 2, 10 and 50 kb in metagenomic mode.) So no
+default is badly chosen, and no result depends on one, but for the typical share of
+inputs too small to learn it from. The changes of a few errors go both ways between
+sets: they are no reason to tune.
+
+What the block sizes do change is the detection. With random contig lengths and
+contamination, 641 of 872 foreign contigs and 213 of 4,633 host contigs count as
+discordant; a smallest bucket of 8,192 bp makes it 698 and 259, and always using
+quarter-length blocks 633 and 195.
+
+The factor 1.5 is not derived from anything: bases and hexamers of the background
+are both counted once per position and strand, so the ratio of the counts, about 1,
+would be the principled value. A minimum of 10 genes for the typical share could
+never apply (20 complete genes are already required, and at least half reach the
+median length), and was removed.
+
 ## Speed, 20 December 2026
 
 *Superseded: startle has since become several times faster (`f9c162e`, and the
