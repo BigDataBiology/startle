@@ -85,6 +85,36 @@ impl Geometrics {
     /// [`Geometrics`] estimate (e.g. a prior model's shape during MAP
     /// adaptation, converging in a few iterations instead of hundreds).
     pub(crate) fn fit_with_init(hist: &[f64], limit: Option<usize>, init: Option<Geometrics>) -> Self {
+        Self::fit_with_init_inner(hist, limit, init, false).0
+    }
+
+    /// As [`Self::fit_with_init`], accelerating untruncated fits with
+    /// Varadhan–Roland SQUAREM (S3), domain checks, and a monotone
+    /// log-likelihood safeguard. Truncated fits (`limit.is_some()`) stay on
+    /// plain EM so whole-genome and truncated callers preserve existing
+    /// behavior.
+    pub(crate) fn fit_with_init_squarem(hist: &[f64], limit: Option<usize>, init: Option<Geometrics>) -> Self {
+        Self::fit_with_init_inner(hist, limit, init, limit.is_none()).0
+    }
+
+    /// Fit by EM, returning `(model, em_steps)`. When `use_squarem` is true,
+    /// accelerates slow linear tails with Varadhan–Roland SQUAREM (S3;
+    /// *Scand. J. Stat.* 35(2): 335–353, 2008), falling back to the plain
+    /// second EM iterate whenever extrapolation leaves the valid domain or
+    /// decreases the log-likelihood beyond numerical tolerance.
+    fn fit_with_init_inner(
+        hist: &[f64],
+        limit: Option<usize>,
+        init: Option<Geometrics>,
+        use_squarem: bool,
+    ) -> (Self, usize) {
+        const MAX_EM_STEPS: usize = 1000;
+        const TOL: f64 = 1e-10;
+        const MIN_PI: f64 = 1e-12;
+        // Match `s_of(1.0 + 1e-6)` exactly in IEEE 754 arithmetic (differs by
+        // ~6e-17 from `1e-6 / (1.0 + 1e-6)`).
+        let min_s = 1.0 - 1.0 / (1.0 + 1e-6);
+
         let nz: Vec<(f64, f64)> = hist
             .iter()
             .enumerate()
@@ -93,15 +123,10 @@ impl Geometrics {
         let total: f64 = nz.iter().map(|&(_, h)| h).sum();
         assert!(total > 0.0, "no overlaps to fit");
         let s_of = |m: f64| 1.0 - 1.0 / m.max(1.0 + 1e-6);
-        let mut g = match init {
-            Some(g0) => g0,
-            None => {
-                let mean = nz.iter().map(|&(o, h)| o * h).sum::<f64>() / total;
-                // Start from one short and one long component around the mean.
-                Geometrics { pi: [0.5, 0.5], s: [s_of(0.5 * mean), s_of(2.0 * mean)] }
-            }
+        let param_change = |a: &Geometrics, b: &Geometrics| {
+            (0..2).map(|k| (b.pi[k] - a.pi[k]).abs() + (b.s[k] - a.s[k]).abs()).fold(0.0, f64::max)
         };
-        for _ in 0..1000 {
+        let em_step = |g: &Geometrics| -> Geometrics {
             let z = [0, 1].map(|k| limit.map_or(1.0, |l| 1.0 - g.s[k].powi(l as i32)));
             // Hoist loop-invariant logs out of the histogram scan.
             let (ln_c0, ln_c1, ln_s0, ln_s1) = g.ln_params();
@@ -138,14 +163,123 @@ impl Geometrics {
                 }
             }
             let all = w[0] + w[1];
-            let next = Geometrics {
-                pi: [0, 1].map(|k| (w[k] / all).max(1e-12)),
+            Geometrics {
+                pi: [0, 1].map(|k| (w[k] / all).max(MIN_PI)),
                 s: [0, 1].map(|k| if w[k] > 0.0 { s_of(wo[k] / w[k]) } else { g.s[k] }),
+            }
+        };
+
+        let mut g = match init {
+            Some(g0) => g0,
+            None => {
+                let mean = nz.iter().map(|&(o, h)| o * h).sum::<f64>() / total;
+                // Start from one short and one long component around the mean.
+                Geometrics { pi: [0.5, 0.5], s: [s_of(0.5 * mean), s_of(2.0 * mean)] }
+            }
+        };
+        let mut steps = 0usize;
+        if !use_squarem {
+            for _ in 0..MAX_EM_STEPS {
+                let next = em_step(&g);
+                steps += 1;
+                let change = param_change(&g, &next);
+                g = next;
+                if change < TOL {
+                    break;
+                }
+            }
+        } else {
+            let log_lik = |m: &Geometrics| -> f64 {
+                let psum = m.pi[0] + m.pi[1];
+                let (ln_c0, ln_c1, ln_s0, ln_s1) = m.ln_params();
+                let mut ll = 0.0;
+                for &(o, h) in &nz {
+                    let om1 = o - 1.0;
+                    ll += h * log_sum_exp2(ln_c0 + om1 * ln_s0, ln_c1 + om1 * ln_s1);
+                }
+                ll -= total * psum.ln();
+                if let Some(l) = limit {
+                    let z: f64 = (0..2).map(|k| (m.pi[k] / psum) * (1.0 - m.s[k].powi(l as i32))).sum();
+                    ll -= total * z.ln();
+                }
+                ll
             };
-            let change = (0..2).map(|k| (next.pi[k] - g.pi[k]).abs() + (next.s[k] - g.s[k]).abs()).fold(0.0, f64::max);
-            g = next;
-            if change < 1e-10 {
-                break;
+            let valid_domain = |m: &Geometrics| -> bool {
+                let ok = m.pi[0].is_finite()
+                    && m.pi[1].is_finite()
+                    && m.s[0].is_finite()
+                    && m.s[1].is_finite()
+                    && m.pi[0] >= MIN_PI
+                    && m.pi[1] >= MIN_PI
+                    && m.s[0] >= min_s
+                    && m.s[1] >= min_s
+                    && m.s[0] < 1.0
+                    && m.s[1] < 1.0;
+                if !ok {
+                    return false;
+                }
+                if let Some(l) = limit {
+                    let seen: f64 = (0..2).map(|k| m.pi[k] * (1.0 - m.s[k].powi(l as i32))).sum();
+                    seen.is_finite() && seen > 0.0
+                } else {
+                    true
+                }
+            };
+            // Tight numerical tolerance for `sigmoid_fast` rounding noise
+            // while rejecting any genuine objective decrease.
+            let ll_tol = 1e-9 * total.max(1.0);
+            let mut g_ll: Option<f64> = None;
+            while steps < MAX_EM_STEPS {
+                let g1 = em_step(&g);
+                steps += 1;
+                if param_change(&g, &g1) < TOL || steps >= MAX_EM_STEPS {
+                    g = g1;
+                    break;
+                }
+                let g2 = em_step(&g1);
+                steps += 1;
+                if param_change(&g1, &g2) < TOL {
+                    g = g2;
+                    break;
+                }
+                // Varadhan–Roland SQUAREM (S3) on (pi0, s0, s1) with pi1 = 1 - pi0.
+                let r = [g1.pi[0] - g.pi[0], g1.s[0] - g.s[0], g1.s[1] - g.s[1]];
+                let v = [
+                    (g2.pi[0] - g1.pi[0]) - r[0],
+                    (g2.s[0] - g1.s[0]) - r[1],
+                    (g2.s[1] - g1.s[1]) - r[2],
+                ];
+                let r2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+                let v2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                if steps < MAX_EM_STEPS && v2 > 0.0 && r2 > 0.0 && r2.is_finite() && v2.is_finite() {
+                    let alpha = -(r2 / v2).sqrt().max(1.0);
+                    let a2 = alpha * alpha;
+                    let pi0 = g.pi[0] - 2.0 * alpha * r[0] + a2 * v[0];
+                    let g_ext = Geometrics {
+                        pi: [pi0, 1.0 - pi0],
+                        s: [
+                            g.s[0] - 2.0 * alpha * r[1] + a2 * v[1],
+                            g.s[1] - 2.0 * alpha * r[2] + a2 * v[2],
+                        ],
+                    };
+                    if valid_domain(&g_ext) {
+                        let g_new = em_step(&g_ext);
+                        steps += 1;
+                        let ll_0 = *g_ll.get_or_insert_with(|| log_lik(&g));
+                        let ll_new = log_lik(&g_new);
+                        if valid_domain(&g_new) && ll_0.is_finite() && ll_new.is_finite() && ll_new >= ll_0 - ll_tol {
+                            g = g_new;
+                            g_ll = Some(ll_new);
+                            if param_change(&g_ext, &g) < TOL {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                // Fallback to the already-computed second plain EM iterate.
+                g = g2;
+                g_ll = None;
             }
         }
         // Short component first, so the fit does not depend on the start.
@@ -153,7 +287,7 @@ impl Geometrics {
             g.pi.swap(0, 1);
             g.s.swap(0, 1);
         }
-        g
+        (g, steps)
     }
 }
 
@@ -529,5 +663,152 @@ mod tests {
             let expected = best_concentration_naive(counts, total, &shape, seen_mass);
             assert_eq!(got.to_bits(), expected.to_bits(), "{name}: got={got} expected={expected}");
         }
+    }
+
+    fn geom_log_lik(hist: &[f64], limit: Option<usize>, g: &Geometrics) -> f64 {
+        let psum = g.pi[0] + g.pi[1];
+        let (ln_c0, ln_c1, ln_s0, ln_s1) = g.ln_params();
+        let mut total = 0.0;
+        let mut ll = 0.0;
+        for (i, &h) in hist.iter().enumerate() {
+            if h > 0.0 {
+                let om1 = i as f64;
+                total += h;
+                ll += h * log_sum_exp2(ln_c0 + om1 * ln_s0, ln_c1 + om1 * ln_s1);
+            }
+        }
+        ll -= total * psum.ln();
+        if let Some(l) = limit {
+            let z: f64 = (0..2).map(|k| (g.pi[k] / psum) * (1.0 - g.s[k].powi(l as i32))).sum();
+            ll -= total * z.ln();
+        }
+        ll
+    }
+
+    fn assert_valid_sorted(g: &Geometrics) {
+        let min_s = 1.0 - 1.0 / (1.0 + 1e-6);
+        assert!(g.pi[0].is_finite() && g.pi[1].is_finite(), "{g:?}");
+        assert!(g.s[0].is_finite() && g.s[1].is_finite(), "{g:?}");
+        assert!(g.pi[0] >= 1e-12 && g.pi[1] >= 1e-12, "{g:?}");
+        assert!(g.s[0] >= min_s && g.s[0] < 1.0 && g.s[1] >= min_s && g.s[1] < 1.0, "{g:?}");
+        assert!(g.s[0] <= g.s[1], "{g:?}");
+    }
+
+    #[test]
+    fn squarem_matches_plain_em_on_normal_mixture() {
+        let mut rng = Rng(23);
+        let h = histogram(&sample(&mut rng, 10_000));
+        let warm = Geometrics { pi: [0.65, 0.35], s: [0.6, 0.96] };
+        for init in [None, Some(warm)] {
+            let (plain, plain_steps) = Geometrics::fit_with_init_inner(&h, None, init.clone(), false);
+            let (sq, sq_steps) = Geometrics::fit_with_init_inner(&h, None, init, true);
+            let pub_sq = Geometrics::fit_with_init_squarem(&h, None, None);
+            assert_valid_sorted(&sq);
+            assert_valid_sorted(&pub_sq);
+            assert!(sq_steps <= 1000 && sq_steps < plain_steps, "sq={sq_steps} plain={plain_steps}");
+            let total: f64 = h.iter().sum();
+            let ll_plain = geom_log_lik(&h, None, &plain);
+            let ll_sq = geom_log_lik(&h, None, &sq);
+            assert!(ll_sq >= ll_plain - 1e-9 * total.max(1.0), "ll_sq={ll_sq} ll_plain={ll_plain}");
+            for k in 0..2 {
+                assert!((sq.pi[k] - plain.pi[k]).abs() < 1e-4, "{sq:?} vs {plain:?}");
+                assert!((sq.s[k] - plain.s[k]).abs() < 1e-4, "{sq:?} vs {plain:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn squarem_handles_degenerate_components() {
+        let single_spike = vec![0.0, 0.0, 0.0, 100.0];
+        let two_spikes = vec![50.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 50.0];
+        let equal_init = Geometrics { pi: [0.5, 0.5], s: [0.5, 0.5] };
+        let cases: &[(&str, &[f64], Option<Geometrics>)] = &[
+            ("single_spike_cold", &single_spike, None),
+            ("single_spike_equal_init", &single_spike, Some(equal_init.clone())),
+            ("two_spikes_cold", &two_spikes, None),
+            ("two_spikes_equal_init", &two_spikes, Some(equal_init)),
+        ];
+        for (name, h, init) in cases {
+            let (plain, _) = Geometrics::fit_with_init_inner(h, None, init.clone(), false);
+            let (sq, sq_steps) = Geometrics::fit_with_init_inner(h, None, init.clone(), true);
+            assert_valid_sorted(&sq);
+            assert!(sq_steps <= 1000, "{name}: steps={sq_steps}");
+            let total: f64 = h.iter().sum();
+            let ll_plain = geom_log_lik(h, None, &plain);
+            let ll_sq = geom_log_lik(h, None, &sq);
+            assert!(
+                ll_sq >= ll_plain - 1e-9 * total.max(1.0),
+                "{name}: ll_sq={ll_sq} ll_plain={ll_plain}"
+            );
+        }
+    }
+
+    #[test]
+    fn squarem_handles_boundary_params_and_fallback() {
+        let mut h = vec![0.0; 120];
+        h[0] = 200.0;
+        h[3] = 50.0;
+        h[15] = 8.0;
+        h[119] = 1.0;
+        let min_s = 1.0 - 1.0 / (1.0 + 1e-6);
+        let inits = [
+            Geometrics { pi: [1e-12, 1.0 - 1e-12], s: [min_s, 0.99999] },
+            Geometrics { pi: [1.0 - 1e-12, 1e-12], s: [0.99999, min_s] },
+            Geometrics { pi: [0.5, 0.5], s: [min_s, min_s + 1e-9] },
+            Geometrics { pi: [0.999, 0.001], s: [0.99, 0.9995] },
+        ];
+        let total: f64 = h.iter().sum();
+        for init in inits {
+            let ll_init = geom_log_lik(&h, None, &init);
+            let (plain, _) = Geometrics::fit_with_init_inner(&h, None, Some(init.clone()), false);
+            let (sq, sq_steps) = Geometrics::fit_with_init_inner(&h, None, Some(init), true);
+            assert_valid_sorted(&sq);
+            assert!(sq_steps <= 1000, "steps={sq_steps}");
+            let ll_sq = geom_log_lik(&h, None, &sq);
+            let ll_plain = geom_log_lik(&h, None, &plain);
+            assert!(ll_sq >= ll_init - 1e-9 * total.max(1.0), "ll_sq={ll_sq} ll_init={ll_init}");
+            assert!(ll_sq >= ll_plain - 1e-9 * total.max(1.0), "ll_sq={ll_sq} ll_plain={ll_plain}");
+        }
+    }
+
+    #[test]
+    fn squarem_respects_iteration_cap_on_slow_mixture() {
+        // Closely spaced means produce a slow linear EM tail that hits the
+        // 1,000-step cap under plain EM.
+        let mut h = vec![0.0; 200];
+        for (i, slot) in h.iter_mut().enumerate() {
+            let o = i as f64;
+            *slot = 5000.0 * (0.5 * 0.25 * 0.75f64.powf(o) + 0.5 * 0.2 * 0.8f64.powf(o));
+        }
+        let (plain, plain_steps) = Geometrics::fit_with_init_inner(&h, None, None, false);
+        let (sq, sq_steps) = Geometrics::fit_with_init_inner(&h, None, None, true);
+        assert_valid_sorted(&sq);
+        assert_eq!(plain_steps, 1000);
+        assert!(sq_steps <= 1000, "sq={sq_steps}");
+        let total: f64 = h.iter().sum();
+        let ll_plain = geom_log_lik(&h, None, &plain);
+        let ll_sq = geom_log_lik(&h, None, &sq);
+        assert!(ll_sq >= ll_plain - 1e-9 * total.max(1.0), "ll_sq={ll_sq} ll_plain={ll_plain}");
+    }
+
+    #[test]
+    fn squarem_truncated_fit_keeps_plain_em_and_inner_is_safe() {
+        let mut rng = Rng(29);
+        let seen: Vec<usize> = sample(&mut rng, 50_000).into_iter().filter(|&o| o <= 60).collect();
+        let h = histogram(&seen);
+        let plain = Geometrics::fit_with_init(&h, Some(60), None);
+        let via_squarem = Geometrics::fit_with_init_squarem(&h, Some(60), None);
+        for k in 0..2 {
+            assert_eq!(via_squarem.pi[k].to_bits(), plain.pi[k].to_bits());
+            assert_eq!(via_squarem.s[k].to_bits(), plain.s[k].to_bits());
+        }
+        // Verify the inner truncated SQUAREM branch directly as well.
+        let (inner_sq, inner_steps) = Geometrics::fit_with_init_inner(&h, Some(60), None, true);
+        assert_valid_sorted(&inner_sq);
+        assert!(inner_steps <= 1000);
+        let total: f64 = h.iter().sum();
+        let ll_plain = geom_log_lik(&h, Some(60), &plain);
+        let ll_sq = geom_log_lik(&h, Some(60), &inner_sq);
+        assert!(ll_sq >= ll_plain - 1e-9 * total.max(1.0), "ll_sq={ll_sq} ll_plain={ll_plain}");
     }
 }

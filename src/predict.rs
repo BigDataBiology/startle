@@ -1706,7 +1706,17 @@ fn adapt_discordant_contig(
         Vec::new()
     };
     let adapt_prior = AdaptPrior::new(&prior_model, None, None);
-    let new_genes = adapt_contig_core(p, &local_counts, &adapt_prior, code, stops, old_genes.clone(), old_scores, DISCORDANT_ADAPT_ROUNDS);
+    let new_genes = adapt_contig_core(
+        p,
+        &local_counts,
+        &adapt_prior,
+        code,
+        stops,
+        old_genes.clone(),
+        old_scores,
+        DISCORDANT_ADAPT_ROUNDS,
+        false,
+    );
     let changed = new_genes.len() != old_genes.len()
         || new_genes.iter().zip(&old_genes).any(|(a, b)| a.gene != b.gene);
     let raw_genes: Vec<Gene> = new_genes.iter().map(|s| s.gene.clone()).collect();
@@ -1938,7 +1948,7 @@ fn adapt_contig(
     rounds: usize,
 ) -> Vec<Scored> {
     let ap = winner.ensure_adapt_prior(adapt_prior_genes);
-    adapt_contig_core(p, local_counts, ap, &winner.code, &winner.stops, genes, prev_scores, rounds)
+    adapt_contig_core(p, local_counts, ap, &winner.code, &winner.stops, genes, prev_scores, rounds, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1951,6 +1961,7 @@ fn adapt_contig_core(
     mut genes: Vec<Scored>,
     mut prev_scores: StartScores,
     rounds: usize,
+    use_squarem: bool,
 ) -> Vec<Scored> {
     p.ensure_orf_by_end();
     let max_codons = p.orfs.iter().map(|o| (o.end - o.begin) / 3).max().unwrap_or(0);
@@ -2030,7 +2041,11 @@ fn adapt_contig_core(
             Some(pairs.model_any_overlap_with(prior.overlap_limit, adapt_prior.prior_overlap_dists.as_ref(), None))
         } else {
             let shape_init = adapt_prior.prior_overlap_dists.as_ref().map(|d| d[0].shape.clone());
-            Some(pairs.model_any_overlap_with(prior.overlap_limit, None, shape_init))
+            if use_squarem && prior.overlap_limit.is_none() {
+                Some(pairs.model_any_overlap_with_squarem(None, None, shape_init))
+            } else {
+                Some(pairs.model_any_overlap_with(prior.overlap_limit, None, shape_init))
+            }
         };
         let model = build_model_parts(
             prior.features,
@@ -2405,7 +2420,7 @@ fn predict_bank_contig(
                 .and_then(Adjacency::overlap_dists)
                 .map(|d| d[0].shape.clone());
             let ap = AdaptPrior::new(winner.trained, opts.adapt_prior_genes, shape_init);
-            adapt_contig_core(p, local_counts, &ap, &winner.code, &winner.stops, best_genes, best_start_scores, rounds)
+            adapt_contig_core(p, local_counts, &ap, &winner.code, &winner.stops, best_genes, best_start_scores, rounds, true)
         };
         scratch.best_start_scores = Vec::new();
     } else {
