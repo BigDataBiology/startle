@@ -438,14 +438,17 @@ enum BankCommand {
         /// Optional default GC pre-filter window stored in the bank header (e.g. `0.08`).
         #[arg(long = "gc-window", value_name = "FLOAT")]
         gc_window: Option<f64>,
+        /// Write compact binary bank format (`STBK v1`) for faster startup (auto-detected on load).
+        #[arg(long)]
+        binary: bool,
         /// Direct model files (`path` or `cluster_name=path`), combined with `--spec` if given.
         #[arg(value_name = "MODEL", value_hint = clap::ValueHint::FilePath)]
         models: Vec<String>,
     },
-    /// Edit metadata (comments or default `gc_window`) in an existing `startle-bank v1`
-    /// file (comment-only edits preserve the CRC32 checksum).
+    /// Edit metadata (comments, `gc_window`, or text/binary format) in an existing
+    /// model bank (comment-only edits preserve the canonical CRC32 checksum).
     Edit {
-        /// Input bank file (optionally compressed).
+        /// Input bank file (text or binary, optionally compressed).
         #[arg(value_name = "BANK")]
         bank: PathBuf,
         /// Output bank path (`.bank`, or e.g. `.bank.gz` / `.bank.zst`).
@@ -466,6 +469,9 @@ enum BankCommand {
         /// Remove the bank's default `gc_window` header.
         #[arg(long = "clear-gc-window")]
         clear_gc_window: bool,
+        /// Write compact binary bank format (`STBK v1`) for faster startup (auto-detected on load).
+        #[arg(long)]
+        binary: bool,
     },
     /// Print summary information about a `startle-bank v1` file (optionally compressed).
     Info {
@@ -1763,7 +1769,7 @@ fn weak_model_flag(prediction: &predict::Prediction, seqs: &[&[u8]]) -> Option<F
 
 fn run_bank(args: BankArgs) -> Result<()> {
     match args.command {
-        BankCommand::Build { output, comment, spec, base_dir, strip_member_comments, gc_window, models } => {
+        BankCommand::Build { output, comment, spec, base_dir, strip_member_comments, gc_window, binary, models } => {
             if spec.is_none() && models.is_empty() {
                 bail!("provide --spec CLUSTER_SPEC.tsv and/or model file paths");
             }
@@ -1822,11 +1828,15 @@ fn run_bank(args: BankArgs) -> Result<()> {
             }
             let bank_comment = comment.unwrap_or_else(|| format!("clusters={} members={total_members}", bank_models.len()));
             let bank = TrainedBank { comment: Some(bank_comment), gc_window, models: bank_models };
-            startle::save_bank(&bank, &output)?;
+            if binary {
+                startle::save_bank_binary(&bank, &output)?;
+            } else {
+                startle::save_bank(&bank, &output)?;
+            }
             log!("startle: wrote {} cluster models to {}", bank.models.len(), output.display());
             Ok(())
         }
-        BankCommand::Edit { bank, output, comment, strip_comments, strip_member_comments, gc_window, clear_gc_window } => {
+        BankCommand::Edit { bank, output, comment, strip_comments, strip_member_comments, gc_window, clear_gc_window, binary } => {
             let mut loaded = startle::load_bank(&bank)?;
             if strip_comments || strip_member_comments {
                 for (_, m) in &mut loaded.models {
@@ -1844,7 +1854,11 @@ fn run_bank(args: BankArgs) -> Result<()> {
             } else if let Some(gw) = gc_window {
                 loaded.gc_window = Some(gw);
             }
-            startle::save_bank(&loaded, &output)?;
+            if binary {
+                startle::save_bank_binary(&loaded, &output)?;
+            } else {
+                startle::save_bank(&loaded, &output)?;
+            }
             log!("startle: wrote {} cluster models to {} (crc32:{:08x})", loaded.models.len(), output.display(), loaded.crc32());
             Ok(())
         }

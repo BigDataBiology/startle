@@ -11,7 +11,7 @@
 //! (`startle-model v1`) with full `f64` precision (`{:.17e}`) and no
 //! external dependencies, keeping the core library I/O-free and WASM-safe.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 
 use anyhow::{Context, Result, bail};
 
@@ -25,6 +25,8 @@ use crate::starts::StartCounts;
 
 const HEADER: &str = "startle-model v1";
 const BANK_HEADER: &str = "startle-bank v1";
+/// Magic + version prefix for the compact binary bank encoding (`STBK\x01`).
+const BINARY_BANK_MAGIC: &[u8; 5] = b"STBK\x01";
 
 /// Largest total accepted for a list of counts in a file: up to it `f64`, in
 /// which the models are computed, holds every integer exactly.
@@ -86,7 +88,120 @@ impl TrainedBank {
         cw.finish_crc()
     }
 
-    pub fn from_reader<R: BufRead>(r: R) -> Result<Self> {
+    /// Serialize the bank in the compact binary `STBK\x01` format into an owned
+    /// byte buffer (little-endian counts and IEEE-754 `f64`s with a trailing
+    /// IEEE CRC32 checksum).
+    pub fn to_binary_vec(&self) -> Result<Vec<u8>> {
+        let mut buf = Vec::with_capacity(self.models.len().saturating_mul(68 * 1024).min(8 * 1024 * 1024));
+        buf.extend_from_slice(BINARY_BANK_MAGIC);
+        let mut bank_flags = 0u8;
+        if self.comment.is_some() {
+            bank_flags |= 0x01;
+        }
+        if self.gc_window.is_some() {
+            bank_flags |= 0x02;
+        }
+        buf.push(bank_flags);
+        let n = u32::try_from(self.models.len()).context("too many models for binary bank")?;
+        buf.extend_from_slice(&n.to_le_bytes());
+        if let Some(c) = &self.comment {
+            write_bin_str(&mut buf, c)?;
+        }
+        if let Some(gw) = self.gc_window {
+            validate_gc_window(gw)?;
+            buf.extend_from_slice(&gw.to_le_bytes());
+        }
+        for (name, m) in &self.models {
+            write_bin_str(&mut buf, name)?;
+            m.write_binary(&mut buf)?;
+        }
+        let mut crc = flate2::Crc::new();
+        crc.update(&buf);
+        buf.extend_from_slice(&crc.sum().to_le_bytes());
+        Ok(buf)
+    }
+
+    /// Serialize the bank in the compact binary `STBK\x01` format (little-endian
+    /// counts and IEEE-754 `f64`s with a trailing IEEE CRC32 checksum). Pair with
+    /// [`crate::compress::Writer`] (e.g. `.bank.bin.zst`) for small size and
+    /// fast loading; auto-detected by [`Self::from_reader`] and [`Self::from_bytes`].
+    pub fn to_binary_writer<W: Write>(&self, w: &mut W) -> Result<()> {
+        let buf = self.to_binary_vec()?;
+        w.write_all(&buf)?;
+        Ok(())
+    }
+
+    /// Deserialize a bank from uncompressed `STBK\x01` binary bytes, verifying
+    /// its trailing IEEE CRC32 checksum and all count/range invariants.
+    pub fn from_binary_bytes(data: &[u8]) -> Result<Self> {
+        if data.len() < BINARY_BANK_MAGIC.len() + 1 + 4 + 4 || !data.starts_with(BINARY_BANK_MAGIC) {
+            bail!("invalid binary model bank header");
+        }
+        let (payload, cs_bytes) = data.split_at(data.len() - 4);
+        let expected_crc = u32::from_le_bytes(cs_bytes.try_into().expect("4 bytes"));
+        let mut crc = flate2::Crc::new();
+        crc.update(payload);
+        let actual_crc = crc.sum();
+        if expected_crc != actual_crc {
+            bail!("binary bank checksum mismatch: expected crc32:{expected_crc:08x}, computed crc32:{actual_crc:08x}");
+        }
+        let mut r = BinReader::new(&payload[BINARY_BANK_MAGIC.len()..]);
+        let bank_flags = r.read_u8()?;
+        if bank_flags & !0x03 != 0 {
+            bail!("unsupported binary bank flags {bank_flags:#x}");
+        }
+        let n = r.read_u32()? as usize;
+        let comment = if bank_flags & 0x01 != 0 { Some(r.read_string()?) } else { None };
+        let gc_window = if bank_flags & 0x02 != 0 {
+            let gw = r.read_f64()?;
+            validate_gc_window(gw)?;
+            Some(gw)
+        } else {
+            None
+        };
+        // Bound initial capacity so malformed counts cannot trigger OOM.
+        let mut models = Vec::with_capacity(n.min(1024));
+        for _ in 0..n {
+            let name = r.read_string()?;
+            let model = TrainedModel::read_binary(&mut r)?;
+            models.push((name, model));
+        }
+        if !r.is_empty() {
+            bail!("unexpected {} trailing bytes in binary model bank", r.remaining());
+        }
+        Ok(TrainedBank { comment, gc_window, models })
+    }
+
+    pub fn from_reader<R: BufRead>(mut r: R) -> Result<Self> {
+        let peek = r.fill_buf()?;
+        if peek.len() >= BINARY_BANK_MAGIC.len() {
+            if peek.starts_with(BINARY_BANK_MAGIC) {
+                let mut data = Vec::new();
+                r.read_to_end(&mut data)?;
+                return Self::from_binary_bytes(&data);
+            }
+            return Self::from_text_reader(r);
+        }
+        // Small initial buffer (e.g. chunked stream): read up to 5 bytes to sniff magic.
+        let mut head = [0u8; BINARY_BANK_MAGIC.len()];
+        let mut n = 0usize;
+        while n < head.len() {
+            let got = r.read(&mut head[n..])?;
+            if got == 0 {
+                break;
+            }
+            n += got;
+        }
+        if n == BINARY_BANK_MAGIC.len() && &head == BINARY_BANK_MAGIC {
+            let mut data = head.to_vec();
+            r.read_to_end(&mut data)?;
+            return Self::from_binary_bytes(&data);
+        }
+        let chained = std::io::Cursor::new(head[..n].to_vec()).chain(r);
+        Self::from_text_reader(std::io::BufReader::new(chained))
+    }
+
+    fn from_text_reader<R: BufRead>(r: R) -> Result<Self> {
         let mut r = CrcBufRead::new(r);
         let mut line = String::new();
         let hdr = loop {
@@ -190,24 +305,35 @@ impl TrainedBank {
     /// Deserialize a bank from raw bytes, optionally compressed (see
     /// [`crate::compress`]).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        Self::from_reader(crate::compress::reader(bytes)?)
+        Self::from_bytes_threads(bytes, 1)
     }
 
     /// As [`Self::from_bytes`], parsing member models in parallel across up to
     /// `threads` worker threads while preserving identical validation and CRC32
     /// verification.
     pub fn from_bytes_threads(bytes: &[u8], threads: usize) -> Result<Self> {
-        Self::from_reader_threads(crate::compress::reader(bytes)?, threads)
+        let data = crate::compress::decompress_bytes(bytes)?;
+        if data.starts_with(BINARY_BANK_MAGIC) {
+            return Self::from_binary_bytes(&data);
+        }
+        if threads > 1 && !cfg!(target_arch = "wasm32") {
+            return Self::from_plain_bytes_parallel(&data, threads);
+        }
+        Self::from_text_reader(std::io::Cursor::new(&*data))
     }
 
     /// As [`Self::from_reader`], parsing member models in parallel across up to
-    /// `threads` worker threads.
+    /// `threads` worker threads (for text banks; binary `STBK\x01` banks already
+    /// deserialize in a few milliseconds on one thread).
     pub fn from_reader_threads<R: BufRead>(mut r: R, threads: usize) -> Result<Self> {
         if threads <= 1 || cfg!(target_arch = "wasm32") {
             return Self::from_reader(r);
         }
         let mut data = Vec::new();
         r.read_to_end(&mut data)?;
+        if data.starts_with(BINARY_BANK_MAGIC) {
+            return Self::from_binary_bytes(&data);
+        }
         Self::from_plain_bytes_parallel(&data, threads)
     }
 
@@ -912,6 +1038,437 @@ impl TrainedModel {
             eb_prior,
             comment,
         })
+    }
+
+    fn write_binary(&self, out: &mut Vec<u8>) -> Result<()> {
+        let coding = self.hexamers.coding_counts();
+        let background = self.hexamers.background_counts();
+        let max_hex = coding.iter().chain(background.iter()).copied().max().unwrap_or(0);
+        let width_bits: u8 = if max_hex <= u16::MAX as u64 {
+            0x00
+        } else if max_hex <= u32::MAX as u64 {
+            0x40
+        } else {
+            0x80
+        };
+        let mut flags = width_bits;
+        if self.learned {
+            flags |= 0x01;
+        }
+        if self.overlap_limit.is_some() {
+            flags |= 0x02;
+        }
+        if self.typical_share.is_some() {
+            flags |= 0x04;
+        }
+        if self.context.is_some() {
+            flags |= 0x08;
+        }
+        if self.eb_prior.is_some() {
+            flags |= 0x10;
+        }
+        if self.comment.is_some() {
+            flags |= 0x20;
+        }
+        out.push(flags);
+        out.push(self.table);
+        let f = &self.features;
+        let fbits: u16 = u16::from(f.start_prior)
+            | (u16::from(f.context) << 1)
+            | (u16::from(f.context_mix) << 2)
+            | (u16::from(f.length) << 3)
+            | (u16::from(f.adjacency) << 4)
+            | (u16::from(f.seed_coding) << 5)
+            | (u16::from(f.any_overlap) << 6)
+            | (u16::from(f.generative) << 7)
+            | (u16::from(f.stopfree) << 8);
+        out.extend_from_slice(&fbits.to_le_bytes());
+
+        if let Some(c) = &self.comment {
+            write_bin_str(out, c)?;
+        }
+        if let Some(l) = self.overlap_limit {
+            out.extend_from_slice(&(l as u32).to_le_bytes());
+        }
+        if let Some(pi) = self.typical_share {
+            out.extend_from_slice(&pi.to_le_bytes());
+        }
+
+        for slice in [coding, background] {
+            match width_bits {
+                0x00 => {
+                    for &v in slice {
+                        out.extend_from_slice(&(v as u16).to_le_bytes());
+                    }
+                }
+                0x40 => {
+                    for &v in slice {
+                        out.extend_from_slice(&(v as u32).to_le_bytes());
+                    }
+                }
+                _ => {
+                    for &v in slice {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+        }
+        for v in self.hexamers.bg_bases() {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for row in self.hexamers.bg_dinucs() {
+            for v in row {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        for v in self.stop_counts {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        let (sc, su, sd) = self.starts.raw();
+        for v in [sc[0], sc[1], sc[2], su[0], su[1], su[2], sd[0], sd[1], sd[2]] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        let (ac, au, ad) = self.all_starts.raw();
+        for v in [ac[0], ac[1], ac[2], au[0], au[1], au[2], ad[0], ad[1], ad[2]] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        let (ln, lsum, lsq) = self.length.raw();
+        out.extend_from_slice(&(ln as u64).to_le_bytes());
+        out.extend_from_slice(&lsum.to_le_bytes());
+        out.extend_from_slice(&lsq.to_le_bytes());
+
+        if let Some(ctx) = &self.context {
+            out.extend_from_slice(&ctx.n_chosen.to_le_bytes());
+            out.push(ctx.classes.len() as u8);
+            out.extend_from_slice(&ctx.offset.to_le_bytes());
+            for grid in [&ctx.chosen, &ctx.upstream, &ctx.downstream] {
+                for row in grid {
+                    for &v in row {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+            for (share, slots) in &ctx.classes {
+                out.extend_from_slice(&share.to_le_bytes());
+                for row in slots {
+                    for &v in row {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+        }
+
+        let (bins, pairs, sum_x, strands, all_pairs, overlaps, apart, apart_sum) = self.adjacency.raw();
+        out.extend_from_slice(&(pairs as u64).to_le_bytes());
+        out.extend_from_slice(&sum_x.to_le_bytes());
+        out.extend_from_slice(&(strands[0] as u64).to_le_bytes());
+        out.extend_from_slice(&(strands[1] as u64).to_le_bytes());
+        out.extend_from_slice(&(all_pairs as u64).to_le_bytes());
+        out.extend_from_slice(&(apart as u64).to_le_bytes());
+        out.extend_from_slice(&apart_sum.to_le_bytes());
+        for row in bins {
+            for &v in row {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        for row in overlaps {
+            let len = u32::try_from(row.len()).context("adj_overlaps too long")?;
+            out.extend_from_slice(&len.to_le_bytes());
+            for &v in row {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        if let Some(eb) = self.eb_prior {
+            for v in [eb.hexamer_transitions, eb.starts_genes, eb.context_genes, eb.structure_genes] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    fn read_binary(r: &mut BinReader<'_>) -> Result<Self> {
+        let flags = r.read_u8()?;
+        let width_bits = flags & 0xc0;
+        if width_bits == 0xc0 {
+            bail!("invalid hexamer count width in binary model");
+        }
+        let learned = flags & 0x01 != 0;
+        let table = r.read_u8()?;
+        crate::GeneticCode::new(table)?;
+        let fbits = r.read_u16()?;
+        if fbits & !0x01ff != 0 {
+            bail!("unsupported feature bits {fbits:#x} in binary model");
+        }
+        let features = Features {
+            start_prior: fbits & (1 << 0) != 0,
+            context: fbits & (1 << 1) != 0,
+            context_mix: fbits & (1 << 2) != 0,
+            length: fbits & (1 << 3) != 0,
+            adjacency: fbits & (1 << 4) != 0,
+            seed_coding: fbits & (1 << 5) != 0,
+            any_overlap: fbits & (1 << 6) != 0,
+            generative: fbits & (1 << 7) != 0,
+            stopfree: fbits & (1 << 8) != 0,
+        };
+        let comment = if flags & 0x20 != 0 { Some(r.read_string()?) } else { None };
+        let overlap_limit = if flags & 0x02 != 0 {
+            let l = r.read_u32()? as usize;
+            if !(1..=MAX_OVERLAP).contains(&l) {
+                bail!("overlap_limit must be 1 to {MAX_OVERLAP}, not {l}");
+            }
+            Some(l)
+        } else {
+            None
+        };
+        let typical_share = if flags & 0x04 != 0 {
+            let pi = r.read_amount("typical_share")?;
+            if pi > 1.0 {
+                bail!("typical_share must be a proportion, not {pi}");
+            }
+            Some(pi)
+        } else {
+            None
+        };
+
+        let read_hex = |r: &mut BinReader<'_>, name: &str| -> Result<Vec<u64>> {
+            let out: Vec<u64> = match width_bits {
+                0x00 => {
+                    let raw = r.take(N_HEXAMERS * 2)?;
+                    let (chunks, _) = raw.as_chunks::<2>();
+                    chunks.iter().map(|c| u16::from_le_bytes(*c) as u64).collect()
+                }
+                0x40 => {
+                    let raw = r.take(N_HEXAMERS * 4)?;
+                    let (chunks, _) = raw.as_chunks::<4>();
+                    chunks.iter().map(|c| u32::from_le_bytes(*c) as u64).collect()
+                }
+                _ => {
+                    let raw = r.take(N_HEXAMERS * 8)?;
+                    let (chunks, _) = raw.as_chunks::<8>();
+                    chunks.iter().map(|c| u64::from_le_bytes(*c)).collect()
+                }
+            };
+            check_total(&out, name)?;
+            Ok(out)
+        };
+        let coding = read_hex(r, "hexamers_coding")?;
+        let background = read_hex(r, "hexamers_background")?;
+
+        let mut bg_bases = [0u64; 4];
+        for v in &mut bg_bases {
+            *v = r.read_u64()?;
+        }
+        check_total(&bg_bases, "bg_bases")?;
+
+        let mut bg_dinucs = [[0u64; 4]; 4];
+        let mut bg_d_flat = [0u64; 16];
+        for i in 0..4 {
+            for j in 0..4 {
+                let v = r.read_u64()?;
+                bg_dinucs[i][j] = v;
+                bg_d_flat[4 * i + j] = v;
+            }
+        }
+        check_total(&bg_d_flat, "bg_dinucs")?;
+        let hexamers = HexamerCounts::from_raw(coding, background, bg_bases, bg_dinucs);
+
+        let mut stop_counts = [0u64; 64];
+        for v in &mut stop_counts {
+            *v = r.read_u64()?;
+        }
+        check_total(&stop_counts, "stop_counts")?;
+
+        let read_starts = |r: &mut BinReader<'_>, name: &str| -> Result<StartCounts> {
+            let mut v = [0u64; 9];
+            for slot in &mut v {
+                *slot = r.read_u64()?;
+            }
+            check_total(&v, name)?;
+            Ok(StartCounts::from_raw([v[0], v[1], v[2]], [v[3], v[4], v[5]], [v[6], v[7], v[8]]))
+        };
+        let starts = read_starts(r, "starts")?;
+        let all_starts = read_starts(r, "all_starts")?;
+
+        let ln = r.read_count("length")?;
+        let lsum = r.read_amount("length")?;
+        let lsq = r.read_amount("length")?;
+        let length = LengthCounts::from_raw(ln, lsum, lsq);
+
+        let context = if flags & 0x08 != 0 {
+            let n_chosen = r.read_count("context")? as u64;
+            let n_classes = r.read_u8()? as usize;
+            if n_classes != 0 && n_classes != UPSTREAM_CLASSES {
+                bail!("context: expected 0 or {UPSTREAM_CLASSES} classes, got {n_classes}");
+            }
+            let offset = r.read_f64()?;
+            if !offset.is_finite() {
+                bail!("context: invalid offset {offset}");
+            }
+            let read_u64_grid4 = |r: &mut BinReader<'_>| -> Result<Vec<[u64; 4]>> {
+                let mut rows = Vec::with_capacity(CTX_LEN);
+                for _ in 0..CTX_LEN {
+                    let row = [r.read_u64()?, r.read_u64()?, r.read_u64()?, r.read_u64()?];
+                    check_total(&row, "context")?;
+                    rows.push(row);
+                }
+                Ok(rows)
+            };
+            let chosen = read_u64_grid4(r)?;
+            let upstream = read_u64_grid4(r)?;
+            let downstream = read_u64_grid4(r)?;
+            let mut classes = Vec::with_capacity(n_classes);
+            for _ in 0..n_classes {
+                let share = r.read_amount("class")?;
+                let mut slots = Vec::with_capacity(CTX_UP);
+                for _ in 0..CTX_UP {
+                    slots.push([
+                        r.read_amount("class")?,
+                        r.read_amount("class")?,
+                        r.read_amount("class")?,
+                        r.read_amount("class")?,
+                    ]);
+                }
+                classes.push((share, slots));
+            }
+            Some(ContextStats { chosen, upstream, downstream, n_chosen, classes, offset })
+        } else {
+            None
+        };
+
+        let pairs = r.read_count("adjacency")?;
+        let sum_x = r.read_amount("adjacency")?;
+        let strands = [r.read_count("adjacency")?, r.read_count("adjacency")?];
+        let all_pairs = r.read_count("adjacency")?;
+        let apart = r.read_count("adjacency")?;
+        let apart_sum = r.read_amount("adjacency")?;
+        let read_amounts = |r: &mut BinReader<'_>, len: usize, name: &str| -> Result<Vec<f64>> {
+            let raw = r.take(len.checked_mul(8).context("count overflow")?)?;
+            let (chunks, _) = raw.as_chunks::<8>();
+            let mut row = Vec::with_capacity(len);
+            for c in chunks {
+                let v = f64::from_le_bytes(*c);
+                if !v.is_finite() || v < 0.0 || v > MAX_TOTAL as f64 {
+                    bail!("{name}: invalid amount {v}");
+                }
+                row.push(v);
+            }
+            Ok(row)
+        };
+        let mut bins_vec = Vec::with_capacity(3);
+        for _ in 0..3 {
+            bins_vec.push(read_amounts(r, N_BINS + 1, "adj_bins")?);
+        }
+        let bins: [Vec<f64>; 3] = bins_vec.try_into().expect("3 arrangements");
+        let mut ov_vec = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let len = r.read_u32()? as usize;
+            ov_vec.push(read_amounts(r, len, "adj_overlaps")?);
+        }
+        let overlaps: [Vec<f64>; 3] = ov_vec.try_into().expect("3 arrangements");
+        let adjacency = AdjacencyCounts::from_raw(bins, pairs, sum_x, strands, all_pairs, overlaps, apart, apart_sum);
+
+        let eb_prior = if flags & 0x10 != 0 {
+            Some(EmpiricalPrior {
+                hexamer_transitions: r.read_amount("eb_prior")?,
+                starts_genes: r.read_amount("eb_prior")?,
+                context_genes: r.read_amount("eb_prior")?,
+                structure_genes: r.read_amount("eb_prior")?,
+            })
+        } else {
+            None
+        };
+
+        Ok(TrainedModel {
+            table,
+            features,
+            learned,
+            hexamers,
+            stop_counts,
+            starts,
+            all_starts,
+            context,
+            length,
+            adjacency,
+            overlap_limit,
+            typical_share,
+            eb_prior,
+            comment,
+        })
+    }
+}
+
+fn write_bin_str(out: &mut Vec<u8>, s: &str) -> Result<()> {
+    let len = u32::try_from(s.len()).context("string too long for binary bank")?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+struct BinReader<'a> {
+    data: &'a [u8],
+}
+
+impl<'a> BinReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        BinReader { data }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len()
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        if self.data.len() < n {
+            bail!("unexpected EOF in binary model bank");
+        }
+        let (head, tail) = self.data.split_at(n);
+        self.data = tail;
+        Ok(head)
+    }
+
+    fn read_u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn read_u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().expect("2 bytes")))
+    }
+
+    fn read_u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
+    }
+
+    fn read_u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
+    }
+
+    fn read_f64(&mut self) -> Result<f64> {
+        Ok(f64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
+    }
+
+    fn read_amount(&mut self, what: &str) -> Result<f64> {
+        let v = self.read_f64()?;
+        if !(0.0..=MAX_TOTAL as f64).contains(&v) {
+            bail!("{what}: {v} is out of range");
+        }
+        Ok(v)
+    }
+
+    fn read_count(&mut self, what: &str) -> Result<usize> {
+        let v = self.read_u64()?;
+        check_total(&[v], what)?;
+        Ok(usize::try_from(v)?)
+    }
+
+    fn read_string(&mut self) -> Result<String> {
+        let len = self.read_u32()? as usize;
+        let bytes = self.take(len)?;
+        let s = std::str::from_utf8(bytes).context("invalid UTF-8 in binary model bank")?;
+        Ok(s.to_string())
     }
 }
 
@@ -1644,5 +2201,87 @@ mod tests {
         let ovf_max = replace_first_bg_base("9007199254740993");
         let err_max = TrainedModel::from_reader(std::io::Cursor::new(ovf_max.as_bytes())).unwrap_err();
         assert!(err_max.to_string().contains("out of range"), "{err_max}");
+    }
+
+    #[test]
+    fn binary_bank_roundtrip_widths_and_validation() {
+        let mut seq = Vec::new();
+        for _ in 0..30 {
+            seq.extend_from_slice(b"TTAATTAATTAAATG");
+            seq.extend_from_slice(&b"GCCGCTGCG".repeat(25));
+            seq.extend_from_slice(b"TAA");
+        }
+        let code = GeneticCode::new(11).unwrap();
+        let m_small = predict::predict(&[&seq], &code, Features::full(), 3).model.unwrap();
+
+        // Exercise u16, u32, and u64 hexamer count widths.
+        let mut m_u32 = m_small.clone();
+        let mut c32 = m_u32.hexamers.coding_counts().to_vec();
+        c32[0] = u16::MAX as u64 + 17;
+        m_u32.hexamers = HexamerCounts::from_raw(c32, m_u32.hexamers.background_counts().to_vec(), m_u32.hexamers.bg_bases(), m_u32.hexamers.bg_dinucs());
+        m_u32.comment = Some("u32-width".into());
+
+        let mut m_u64 = m_small.clone();
+        let mut c64 = m_u64.hexamers.coding_counts().to_vec();
+        c64[1] = u32::MAX as u64 + 99;
+        m_u64.hexamers = HexamerCounts::from_raw(c64, m_u64.hexamers.background_counts().to_vec(), m_u64.hexamers.bg_bases(), m_u64.hexamers.bg_dinucs());
+        m_u64.comment = None;
+
+        let bank = TrainedBank {
+            comment: Some("binary-test\nline2".into()),
+            gc_window: Some(0.08),
+            models: vec![("c_u16".into(), m_small), ("c_u32".into(), m_u32), ("c_u64".into(), m_u64)],
+        };
+        let mut txt_ref = Vec::new();
+        bank.to_writer(&mut txt_ref).unwrap();
+
+        // Raw binary roundtrip (serial, parallel, and chunked 2-byte reader).
+        let mut bin = Vec::new();
+        bank.to_binary_writer(&mut bin).unwrap();
+        assert!(bin.starts_with(BINARY_BANK_MAGIC));
+
+        for rt in [
+            TrainedBank::from_bytes(&bin).unwrap(),
+            TrainedBank::from_bytes_threads(&bin, 4).unwrap(),
+        ] {
+            assert_eq!(rt.comment, bank.comment);
+            assert_eq!(rt.gc_window, bank.gc_window);
+            assert_eq!(rt.crc32(), bank.crc32());
+            let mut txt_rt = Vec::new();
+            rt.to_writer(&mut txt_rt).unwrap();
+            assert_eq!(txt_rt, txt_ref);
+        }
+
+        // Compressed zstd binary roundtrip.
+        let mut zbuf = Vec::new();
+        {
+            let mut zw = crate::compress::Writer::new(&mut zbuf, Some(crate::compress::Format::Zstd)).unwrap();
+            bank.to_binary_writer(&mut zw).unwrap();
+            zw.finish().unwrap();
+        }
+        let zrt = TrainedBank::from_bytes_threads(&zbuf, 4).unwrap();
+        assert_eq!(zrt.crc32(), bank.crc32());
+
+        // Chunked 2-byte BufRead sniffing works for binary magic.
+        struct TinyRead<'a>(&'a [u8]);
+        impl std::io::Read for TinyRead<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.len().min(2).min(buf.len());
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let tiny_rt = TrainedBank::from_reader(std::io::BufReader::with_capacity(2, TinyRead(&bin))).unwrap();
+        assert_eq!(tiny_rt.crc32(), bank.crc32());
+
+        // Corrupt checksum, truncated input, and trailing bytes all rejected cleanly.
+        let mut bad_crc = bin.clone();
+        bad_crc[10] ^= 0xff;
+        assert!(TrainedBank::from_bytes(&bad_crc).unwrap_err().to_string().contains("binary bank checksum mismatch"));
+        assert!(TrainedBank::from_bytes(&bin[..bin.len() / 2]).is_err());
+        let mut trailing = bin.clone();
+        trailing.push(0);
+        assert!(TrainedBank::from_bytes(&trailing).is_err());
     }
 }

@@ -4,9 +4,11 @@
 //! output format is chosen by the file extension. Works on any `Read`/`Write`;
 //! opening files is left to the caller.
 
+use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::path::Path;
 
+use structured_zstd::decoding::errors::FrameDecoderError;
 use structured_zstd::decoding::{ContentChecksum, FrameDecoder, StreamingDecoder};
 use structured_zstd::encoding::{CompressionLevel, StreamingEncoder};
 
@@ -77,6 +79,43 @@ pub fn reader<'a, R: Read + Send + 'a>(mut input: R) -> io::Result<Box<dyn BufRe
     Ok(out)
 }
 
+/// Decompress an in-memory byte slice, borrowing it directly when uncompressed.
+/// For single-frame zstd streams that declare a content size (<= 512 MiB), uses
+/// `FrameDecoder::decode_all` directly into a single pre-sized buffer,
+/// bypassing streaming ring-buffer and `BufReader` copies.
+pub fn decompress_bytes(bytes: &[u8]) -> io::Result<Cow<'_, [u8]>> {
+    const DIRECT_ZSTD_LIMIT: u64 = 512 * 1024 * 1024;
+    match Format::from_magic(bytes) {
+        None => Ok(Cow::Borrowed(bytes)),
+        Some(Format::Zstd) => {
+            let mut decoder = FrameDecoder::new();
+            decoder.set_content_checksum(ContentChecksum::Verify);
+            if decoder.init(bytes).is_ok() {
+                let sz = decoder.content_size();
+                if sz > 0 && sz <= DIRECT_ZSTD_LIMIT {
+                    let mut out = vec![0u8; (sz as usize).saturating_add(32)];
+                    match decoder.decode_all(bytes, &mut out) {
+                        Ok(written) => {
+                            out.truncate(written);
+                            return Ok(Cow::Owned(out));
+                        }
+                        Err(FrameDecoderError::TargetTooSmall) => {}
+                        Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            reader(bytes)?.read_to_end(&mut out)?;
+            Ok(Cow::Owned(out))
+        }
+        Some(_) => {
+            let mut out = Vec::new();
+            reader(bytes)?.read_to_end(&mut out)?;
+            Ok(Cow::Owned(out))
+        }
+    }
+}
+
 /// Compressing writer. Call [`Writer::finish`] at the end: `flush` alone does
 /// not complete a compressed stream. The output depends only on the data (no
 /// timestamps).
@@ -93,6 +132,13 @@ enum Encoder<W: Write> {
 impl<W: Write> Writer<W> {
     /// Write to `out` in `format` (`None`: uncompressed).
     pub fn new(out: W, format: Option<Format>) -> io::Result<Self> {
+        Self::with_content_size(out, format, None)
+    }
+
+    /// As [`Self::new`], optionally recording `content_size` in the container
+    /// header (currently used for zstd frames so decoders can pre-allocate and
+    /// use the single-pass direct decode path).
+    pub fn with_content_size(out: W, format: Option<Format>, content_size: Option<u64>) -> io::Result<Self> {
         Ok(Writer(match format {
             None => Encoder::Plain(out),
             Some(Format::Gzip) => {
@@ -106,6 +152,10 @@ impl<W: Write> Writer<W> {
             Some(Format::Zstd) => {
                 let mut e = StreamingEncoder::new(out, CompressionLevel::Default);
                 e.set_content_checksum(true)?;
+                if let Some(sz) = content_size {
+                    e.set_pledged_content_size(sz)?;
+                    e.set_content_size_flag(true)?;
+                }
                 Encoder::Zstd(Box::new(e))
             }
         }))
@@ -216,6 +266,31 @@ mod tests {
         let mut z = compress(&data, Format::Zstd);
         *z.last_mut().unwrap() ^= 1;
         assert!(decompress(&z).is_err());
+        assert!(decompress_bytes(&z).is_err());
+    }
+
+    #[test]
+    fn decompress_bytes_fast_paths_and_fallback() {
+        let data = bases(200_000);
+        // Uncompressed slice is borrowed with zero copies.
+        assert!(matches!(decompress_bytes(&data).unwrap(), Cow::Borrowed(_)));
+        assert_eq!(&*decompress_bytes(&data).unwrap(), data.as_slice());
+
+        // Single-frame zstd with pledged content size takes the direct path.
+        let mut w = Writer::with_content_size(Vec::new(), Some(Format::Zstd), Some(data.len() as u64)).unwrap();
+        w.write_all(&data).unwrap();
+        let z_sized = w.finish().unwrap();
+        assert_eq!(&*decompress_bytes(&z_sized).unwrap(), data.as_slice());
+
+        // Corrupted checksum on sized zstd frame is caught.
+        let mut bad = z_sized.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(decompress_bytes(&bad).is_err());
+
+        // Multi-frame concatenated zstd with content sizes falls back cleanly.
+        let multi = [z_sized.clone(), z_sized].concat();
+        let expected = [data.clone(), data].concat();
+        assert_eq!(&*decompress_bytes(&multi).unwrap(), expected.as_slice());
     }
 
     #[test]

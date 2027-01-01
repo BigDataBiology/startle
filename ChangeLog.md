@@ -5,6 +5,12 @@ first release is in `docs/model-history.md`.
 
 ## 0.2.0 (unreleased)
 
+- Compact binary model bank format (`STBK\x01`, `--binary` on `startle bank build`
+  and `startle bank edit`, auto-detected on load) and direct single-pass zstd
+  decompression for in-memory banks: release builds now embed the default `k=75`
+  bank as `.bank.bin.zst` (`2.33 MB` vs `2.72 MB` for `.bank.gz`), cutting bank
+  load time by ~5–6× (~5× less CPU) while remaining bit-for-bit identical in
+  memory, `crc32`, and predictions.
 - Faster metagenomic (`--meta`) prediction: reuse per-worker scratch buffers
   across contigs and Stage-2 candidate models (background hexamer counts,
   screening lists, context weights, suffix-score arena, DP arrays, and start

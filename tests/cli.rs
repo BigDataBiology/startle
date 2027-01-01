@@ -1063,6 +1063,49 @@ fn bundled_k5_test_bank_loads_and_predicts() {
     let text = std::fs::read_to_string(&gff).unwrap();
     assert!(text.contains("\tCDS\t"), "expected CDS predictions using test_k5 bank");
 
+    // Convert to compact binary format (both zstd-compressed and raw) and verify
+    // identical bank metadata, canonical crc32, and bit-for-bit identical predictions.
+    for ext in ["bank.bin.zst", "bank.bin"] {
+        let bin_bank = dir.join(format!("test_k5.{ext}"));
+        let conv = Command::new(env!("CARGO_BIN_EXE_startle"))
+            .args(["bank", "edit", "--binary", bank_path.to_str().unwrap(), "-o", bin_bank.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(conv.status.success(), "stderr: {}", String::from_utf8_lossy(&conv.stderr));
+
+        let loaded_bin = startle::load_bank(&bin_bank).unwrap();
+        assert_eq!(loaded_bin.crc32(), loaded.crc32());
+        assert_eq!(loaded_bin.models.len(), loaded.models.len());
+
+        let info_txt = Command::new(env!("CARGO_BIN_EXE_startle"))
+            .args(["bank", "info", bank_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let info_bin = Command::new(env!("CARGO_BIN_EXE_startle"))
+            .args(["bank", "info", bin_bank.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(info_txt.status.success() && info_bin.status.success());
+        assert_eq!(info_bin.stdout, info_txt.stdout, "bank info mismatch for {ext}");
+
+        for threads in ["1", "4"] {
+            let gff_bin = dir.join(format!("out_{ext}_j{threads}.gff"));
+            let pred = Command::new(env!("CARGO_BIN_EXE_startle"))
+                .args([
+                    "predict", "--meta",
+                    "-j", threads,
+                    "--bank", bin_bank.to_str().unwrap(),
+                    "-i", fa.to_str().unwrap(),
+                    "-o", gff_bin.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(pred.status.success(), "stderr: {}", String::from_utf8_lossy(&pred.stderr));
+            let bin_text = std::fs::read_to_string(&gff_bin).unwrap();
+            assert_eq!(bin_text, text, "GFF mismatch for {ext} at -j {threads}");
+        }
+    }
+
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

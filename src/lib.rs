@@ -577,12 +577,24 @@ pub fn create_output(path: Option<&Path>) -> Result<Output> {
     Ok(Output(BufWriter::with_capacity(64 * 1024, compress::Writer::new(out, format)?)))
 }
 
-/// Write a model bank to `path`, compressed (deterministically) according to
-/// its extension, as in [`create_output`].
+/// Write a model bank to `path` in `startle-bank v1` text format, compressed
+/// (deterministically) according to its extension, as in [`create_output`].
 pub fn save_bank(bank: &TrainedBank, path: &Path) -> Result<()> {
     let mut w = create_output(Some(path))?;
     bank.to_writer(&mut w)?;
     w.finish()
+}
+
+/// Write a model bank to `path` in the compact `STBK\x01` binary format,
+/// compressed (deterministically) according to its extension (e.g. `.bank.bin.zst`).
+pub fn save_bank_binary(bank: &TrainedBank, path: &Path) -> Result<()> {
+    let buf = bank.to_binary_vec()?;
+    let format = compress::Format::from_path(path);
+    let f = File::create(path).with_context(|| format!("cannot create {}", path.display()))?;
+    let mut w = compress::Writer::with_content_size(BufWriter::new(f), format, Some(buf.len() as u64))?;
+    w.write_all(&buf)?;
+    w.finish()?;
+    Ok(())
 }
 
 /// Load a model bank (`startle-bank v1`, optionally compressed) from `path`.

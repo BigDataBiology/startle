@@ -36,11 +36,14 @@ jobs:
   fetch-bank:
     needs: check-version
     # GitHub Linux runners use Azure IPs, which Zenodo's WAF blocks with HTTP 403.
-    # Fetch once from a non-Azure runner via Zenodo's API and share as an artifact.
+    # Fetch once from a non-Azure runner via Zenodo's API, verify its SHA-256,
+    # and preprocess into a compact zstd-compressed binary bank (`STBK v1`) for
+    # faster startup and smaller embedded binaries.
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch default model bank from Zenodo
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch and preprocess default model bank from Zenodo
         shell: bash
         run: |
           set -euo pipefail
@@ -49,11 +52,14 @@ jobs:
           file=$(parse file)
           sha256=$(parse sha256)
           mkdir -p "$RUNNER_TEMP/bank"
-          dest="$RUNNER_TEMP/bank/$file"
+          raw="$RUNNER_TEMP/$file"
           curl -fsSL --retry 3 --retry-delay 5 \
             -H "User-Agent: startle-release-ci (https://github.com/BigDataBiology/startle)" \
-            "$url" -o "$dest"
-          echo "$sha256  $dest" | shasum -a 256 -c -
+            "$url" -o "$raw"
+          echo "$sha256  $raw" | shasum -a 256 -c -
+          dest="$RUNNER_TEMP/bank/embedded.bank.bin.zst"
+          cargo run --locked --bin startle -- bank edit --binary "$raw" -o "$dest"
+          (cd "$RUNNER_TEMP/bank" && shasum -a 256 embedded.bank.bin.zst > embedded.bank.bin.zst.sha256)
       - uses: actions/upload-artifact@v4
         with:
           name: default-bank
@@ -90,11 +96,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          parse() { sed -n "s/^$1 = \"\(.*\)\"$/\1/p" bank.toml; }
-          file=$(parse file)
-          sha256=$(parse sha256)
-          dest="$RUNNER_TEMP/bank/$file"
-          echo "$sha256  $dest" | shasum -a 256 -c -
+          dest="$RUNNER_TEMP/bank/embedded.bank.bin.zst"
+          (cd "$RUNNER_TEMP/bank" && shasum -a 256 -c embedded.bank.bin.zst.sha256)
           echo "STARTLE_EMBED_BANK=$dest" >> "$GITHUB_ENV"
       - name: Test
         if: matrix.test
