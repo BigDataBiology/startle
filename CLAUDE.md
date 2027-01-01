@@ -14,7 +14,9 @@ adding one feature, kept for the ablation in the benchmark.
 
 Documents (keep each fact in one of them):
 - `docs/index.md`, `install.md`, `usage.md`, `banks.md`: for users, published on
-  Read the Docs, with `docs/design-notes.md` (how the model works and why).
+  Read the Docs, with `docs/design-notes.md` (how the model works and why) and
+  `docs/model.md` (every term of the default model as computed: update it with
+  every change to the model).
 - `docs/roadmap.md`: what is left to do. `docs/model-history.md`: what was done and
   tried, with results; look there before trying an idea. Neither is published.
 - `GOALS.md`: the aims. `ChangeLog.md`: changes that users see; add an entry with

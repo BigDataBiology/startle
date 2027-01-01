@@ -71,6 +71,7 @@ lives in [`docs/`](docs/index.md) and is configured for Read the Docs
 - [Usage, flags & Prodigal compatibility](docs/usage.md)
 - [Metagenomic model banks](docs/banks.md)
 - [Design notes](docs/design-notes.md): how the model works
+- [The full model](docs/model.md): every term, as computed
 
 For development: [goals](GOALS.md), [roadmap](docs/roadmap.md),
 [model history](docs/model-history.md) (what was tried, with results) and

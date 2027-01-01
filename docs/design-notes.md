@@ -1,7 +1,7 @@
 # Design notes
 
 How startle's model works, why it is built this way, and how it differs from
-Prodigal's.
+Prodigal's. [The full model](model.md) has every term as it is computed.
 
 ## The model
 
