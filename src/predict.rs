@@ -30,8 +30,10 @@
 //!
 //! Each round's statistics come back as a [`Round`], for diagnostics.
 //!
-//! As in the baselines, an ORF open at its 5' end gives only a 5'-partial gene
-//! from the edge, and genes are at least [`MIN_GENE_LEN`] bp in full mode.
+//! An ORF open at its 5' end emits both the 5'-partial gene from the edge and
+//! its internal start candidates (letting the generative score decide between a
+//! true 5' cut and an internal start behind a stop-free 5' UTR), and genes are
+//! at least [`MIN_GENE_LEN`] bp in full mode.
 //! `Prepared` unrolls circular contigs first, and `adjacency::decode_circle`
 //! links the last gene back to the first. Everything else runs unchanged.
 
@@ -403,8 +405,8 @@ struct Prepared<'a> {
     orf_by_end: [[Vec<(usize, u32)>; 3]; 2],
     orf_by_end_built: bool,
     /// Where each ORF's start scores go in a [`StartScores`] buffer: ORF `k`'s
-    /// at `start_offsets[k]..start_offsets[k + 1]`, one per start giving a
-    /// candidate (none if the ORF is open at its 5' end).
+    /// at `start_offsets[k]..start_offsets[k + 1]`, one per internal start
+    /// giving a candidate.
     start_offsets: Vec<usize>,
     /// The start context windows of those starts, laid out the same way.
     start_windows: Vec<Window>,
@@ -482,22 +484,18 @@ impl<'a> Prepared<'a> {
         let mut total = 0usize;
         self.start_offsets.push(0);
         for o in &self.orfs {
-            if !o.open_5p {
-                total += o.starts.iter().take_while(|s| o.end - s.pos >= self.min_len).count();
-            }
+            total += o.starts.iter().take_while(|s| o.end - s.pos >= self.min_len).count();
             self.start_offsets.push(total);
         }
         self.start_windows.clear();
         self.start_windows.reserve(total);
         for o in &self.orfs {
-            if !o.open_5p {
-                let bases = match o.strand {
-                    Strand::Forward => &self.enc[0].bases,
-                    Strand::Reverse => &self.enc[1].bases,
-                };
-                for s in o.starts.iter().take_while(|s| o.end - s.pos >= self.min_len) {
-                    self.start_windows.push(context::window_encoded(bases, s.pos));
-                }
+            let bases = match o.strand {
+                Strand::Forward => &self.enc[0].bases,
+                Strand::Reverse => &self.enc[1].bases,
+            };
+            for s in o.starts.iter().take_while(|s| o.end - s.pos >= self.min_len) {
+                self.start_windows.push(context::window_encoded(bases, s.pos));
             }
         }
     }
@@ -627,10 +625,11 @@ fn score_begin(o: &Orf) -> Option<usize> {
     }
 }
 
-/// The candidate genes of one ORF, each with its score: one per start codon
-/// (genes from the edge if the ORF is open at its 5' end), at least `min_len`
-/// bp long, given the context weights of those starts (in order). The scores
-/// of the candidates with a start codon are also appended to `start_scores`.
+/// The candidate genes of one ORF, each with its score: the 5'-partial edge
+/// candidate (when the ORF is open at its 5' end) plus one candidate per
+/// internal start codon, each at least `min_len` bp long, given the context
+/// weights of those internal starts (in order). The scores of the candidates
+/// with a start codon are also appended to `start_scores`.
 #[allow(clippy::too_many_arguments)]
 fn orf_candidates(o: &Orf, seq: &Encoded, model: &Model, n: usize, min_len: usize, sf_rate: Option<(f64, f64)>, context: &[f64], start_scores: &mut StartScores) -> Vec<Scored> {
     let Some(sb) = score_begin(o) else { return Vec::new() };
@@ -659,35 +658,32 @@ fn orf_candidates_scored(
     out: &mut Vec<Scored>,
 ) {
     let be = body_end(o);
-    let gene = |begin: usize, start_codon| {
+    let gene = |begin: usize, start_codon: Option<crate::code::StartCodon>| {
         let (left, right) = orfs::to_contig(o.strand, begin, o.end, n);
-        Gene { strand: o.strand, left, right, partial_5p: o.open_5p, partial_3p: o.open_3p, start_codon }
+        Gene { strand: o.strand, left, right, partial_5p: start_codon.is_none(), partial_3p: o.open_3p, start_codon }
     };
-    if o.open_5p {
-        if o.end - o.begin >= min_len {
-            let codons = (be - o.begin) / 3;
-            let score = if model.generative_active {
-                let stop_w = if !o.open_3p {
-                    seq.codon(o.end - 3).map_or(0.0, |c| model.stop_w[c])
-                } else {
-                    0.0
-                };
-                let length_w = if o.open_3p {
-                    model.length.ln_expected_excess(codons)
-                } else {
-                    model.length.ln_prob_ge(codons)
-                };
-                model.gene_prior
-                    + model.saved_ig_per_bp * (o.end - o.begin) as f64
-                    + scores.score_at(0)
-                    + stop_w
-                    + length_w
+    if o.open_5p && o.end - o.begin >= min_len {
+        let codons = (be - o.begin) / 3;
+        let score = if model.generative_active {
+            let stop_w = if !o.open_3p {
+                seq.codon(o.end - 3).map_or(0.0, |c| model.stop_w[c])
             } else {
-                scores.score_at(0) + model.length.weight(codons, true)
+                0.0
             };
-            out.push(Scored { gene: gene(o.begin, None), score });
-        }
-        return;
+            let length_w = if o.open_3p {
+                model.length.ln_expected_excess(codons)
+            } else {
+                model.length.ln_prob_ge(codons)
+            };
+            model.gene_prior
+                + model.saved_ig_per_bp * (o.end - o.begin) as f64
+                + scores.score_at(0)
+                + stop_w
+                + length_w
+        } else {
+            scores.score_at(0) + model.length.weight(codons, true)
+        };
+        out.push(Scored { gene: gene(o.begin, None), score });
     }
     // The starts giving a candidate come first (5' to 3').
     for (s, &context) in o.starts.iter().take_while(|s| o.end - s.pos >= min_len).zip(context) {
@@ -3296,5 +3292,42 @@ mod tests {
             let genes = placed(&genes, before, seq.len());
             assert_eq!(whole.get_or_insert_with(|| genes.clone()), &genes, "{before} N at the end");
         }
+    }
+
+    #[test]
+    fn open_5p_orf_considers_internal_starts_and_keeps_true_partials() {
+        let code = GeneticCode::new(11).unwrap();
+        let (mut seq, truth) = synthetic_genome(&mut 7);
+        // Plant a Shine-Dalgarno motif upstream of every gene so the model
+        // learns realistic start context (as in bacterial genomes).
+        for &(l, _) in &truth {
+            seq[l - 12..l - 6].copy_from_slice(b"AGGAGG");
+        }
+        let trained = predict(&[&seq], &code, Features::full(), DEFAULT_MAX_ROUNDS).model.unwrap();
+
+        // Slice a planted forward gene with a 30 bp stop-free 5' UTR
+        // (open_5p = true): the internal ATG + SD should beat the 5'-edge call.
+        let (l, r) = truth[5];
+        let mut utr = seq[l - 30..l].to_vec();
+        for chunk in utr.as_chunks_mut::<3>().0 {
+            if code.is_stop_at(chunk, 0) {
+                *chunk = *b"TTT";
+            }
+        }
+        let mut tx = utr;
+        tx.extend_from_slice(&seq[l..r + 30]);
+        let tx_pred = predict_with_model(&[&tx], &trained).unwrap();
+        let called = tx_pred.genes[0].iter().find(|s| s.gene.right == 30 + (r - l)).expect("gene called on transcript");
+        assert!(!called.gene.partial_5p, "expected internal start rather than 5'-edge extension, got {called:?}");
+        assert_eq!(called.gene.left, 30);
+        assert_eq!(called.gene.start_codon, Some(Atg));
+
+        // Cut 150 bp into the gene body: should stay a 5'-partial edge call.
+        let trunc = &seq[l + 150..r + 30];
+        let trunc_pred = predict_with_model(&[trunc], &trained).unwrap();
+        let tcalled = trunc_pred.genes[0].iter().find(|s| s.gene.right == r - (l + 150)).expect("truncated gene called");
+        assert!(tcalled.gene.partial_5p, "expected 5'-partial edge call on truncated gene, got {tcalled:?}");
+        assert_eq!(tcalled.gene.left, 0);
+        assert_eq!(tcalled.gene.start_codon, None);
     }
 }

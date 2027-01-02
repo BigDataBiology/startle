@@ -14,8 +14,10 @@ All logarithms are natural, so scores are in nats. `#x` is a count, and
   TAA, TAG and TGA (table 11), or TAA and TAG (tables 4 and 25).
 - A contig edge, or a run of at least 50 ambiguous bases, leaves an ORF *open* at that
   end. Contigs are linear.
-- Each start of an ORF gives one candidate gene. An ORF open at its 5′ end gives only
-  the partial gene from the edge, not its internal starts.
+- Each start of an ORF gives one candidate gene. An ORF open at its 5′ end gives
+  both the partial gene from the edge and its internal start candidates, so the
+  model chooses between a 5′-truncated gene and an internal start behind a
+  stop-free 5′ leader.
 - Candidates are at least 90 bp long, stop codon included.
 
 ## 2. Objective
@@ -187,9 +189,11 @@ Other rules:
 
 - The visible part must be at least 90 bp long and `α` positive, and `β` applies, as for
   any gene.
-- An ORF open at its 5′ end gives only the gene from the edge (section 1). So a gene
-  that really starts just inside the contig, with no stop codon upstream of it, is
-  called partial and too long.
+- An ORF open at its 5′ end emits both the 5′-partial gene from the edge and its
+  internal start candidates (section 1). Under the semi-Markov model, a genuine
+  5′ cut beats internal starts via `ln P(length ≥ L)` plus the upstream coding
+  score, while a gene starting shortly inside the contig behind non-coding
+  sequence can win via its start codon and upstream context.
 - Training learns the coding, start, stop and length terms from complete genes only.
   Adapting a model to one contig (sections 7 and 8) also counts the visible codons of
   partial genes, and the start or stop they have.

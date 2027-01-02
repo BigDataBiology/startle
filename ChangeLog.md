@@ -5,6 +5,13 @@ first release is in `docs/model-history.md`.
 
 ## 0.2.0 (unreleased)
 
+- Evaluate internal start codons alongside the 5′-edge partial candidate on
+  5′-open ORFs (`open_5p`), instead of forcing all 5′-open ORFs to extend to the
+  contig edge. Cuts false 5′-partial calls on complete genes by ~56–62% across
+  500 bp–20 kb metagenomic fragments (+0.1–1.0 pp 3′ sensitivity, +8.9 pp
+  verified start accuracy on 500 bp contigs, and +23–33 pp exact start accuracy
+  on transcripts with 15–60 bp 5′ UTRs) while preserving >99.1% of genuine
+  5′-partial calls and leaving whole-genome accuracy unchanged.
 - Faster metagenomic (`--meta`) overlap-shape fitting during adaptation:
   accelerate untruncated `Geometrics::fit_with_init` calls with
   Varadhan–Roland SQUAREM (S3), domain checks, and a monotone log-likelihood
